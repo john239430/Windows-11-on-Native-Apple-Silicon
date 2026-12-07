@@ -2080,6 +2080,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     status = AgxwSelectHardwareProfile(Adapter);
     if (!NT_SUCCESS(status))
         return status;
+    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J715)
+        return AgxwJ715StartDevice(Adapter); /* the M4 boot probe (AppleAgxWddmJ715.c) */
     if (AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813)
         return STATUS_NOT_SUPPORTED;
 

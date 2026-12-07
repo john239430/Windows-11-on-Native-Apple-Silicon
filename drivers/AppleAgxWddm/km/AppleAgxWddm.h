@@ -5488,6 +5488,9 @@ BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKRNL_INTERFACE *DxgkInterface);
+/* J715 (M4) boot probe (AppleAgxWddmJ715.c): reached from AgxwG17StartDevice
+ * with the J715 profile; always fails the start on purpose. PASSIVE_LEVEL. */
+NTSTATUS AgxwJ715StartDevice(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwLoadTunables(_Inout_ PAGXW_ADAPTER Adapter);
 /* Option A: validate provenance, clean/invalidate UEFI WB lines (K1), and
  * publish the 17th AURA8171 reserved pool as G17 Local Segment 2. PASSIVE. */

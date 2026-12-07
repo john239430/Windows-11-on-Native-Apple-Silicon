@@ -75,7 +75,7 @@ flowchart LR
 
 | Phase | State |
 | :--- | :--- |
-| A · Boot | 🟡 Profile, identity, KMD ranges and the agx3 boot glue build; the KMD backend and the hardware probe are next |
+| A · Boot | 🟡 Profile, identity, KMD ranges, the agx3 boot glue and the KMD backend (`km/AppleAgxWddmJ715*.c`, a one-shot boot probe) build; the first run on hardware is next |
 | B · Compute | ❌ |
 | C · Render | ❌ |
 | D · Display | ❌ |

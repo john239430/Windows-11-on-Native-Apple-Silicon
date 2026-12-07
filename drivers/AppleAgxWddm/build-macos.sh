@@ -166,6 +166,13 @@ sources=(
     "$driver_dir/km/AppleAgxWddmProcess.c"
     "$driver_dir/km/AppleAgxWddmProbe.c"
     "$driver_dir/km/AppleAgxWddmProfile.c"
+    "$driver_dir/km/AppleAgxWddmJ715.c"
+    "$driver_dir/km/AppleAgxWddmJ715Gpu.c"
+    "$driver_dir/g16/agx16_initdata.c"
+    "$driver_dir/g16/agx16_session.c"
+    "$driver_dir/g16/agx16_rtkit.c"
+    "$driver_dir/g16/agx16_render.c"
+    "$driver_dir/g16/agx16_graph_compute.c"
     "$driver_dir/km/AppleAgxWddmQueue.c"
     "$driver_dir/km/AppleAgxWddmRecovery.c"
     "$driver_dir/km/AppleAgxWddmRender.c"
@@ -317,6 +324,14 @@ for src in $sources; do
         # lifecycle boundaries.
         extra_flags=(/DAPPLE_DISPLAY_EMBEDDED_LIBRARY=1
                      /clang:-Wno-unused-function)
+    fi
+    # J715 (M4): the agx16 G16G core (g16/, our MIT copy, written for /W3) and
+    # the KMD file that runs it, which needs the core's headers.
+    if [[ $src == "$driver_dir/km/AppleAgxWddmJ715Gpu.c" ]]; then
+        extra_flags=(/I "$driver_dir/g16")
+    fi
+    if [[ $src == "$driver_dir"/g16/*.c ]]; then
+        extra_flags=(/I "$driver_dir/g16" /W3 /WX-)
     fi
     "$CLANG_CL" $cflags $extra_flags /Fo"$obj" -- "$src"
     objs+=("$obj")

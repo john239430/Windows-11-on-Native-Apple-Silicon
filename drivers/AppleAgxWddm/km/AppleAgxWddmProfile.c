@@ -53,9 +53,14 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
         !(Adapter->StartMode == AGXW_START_MODE_FULL &&
           Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified))
         return STATUS_NOT_SUPPORTED;
+    /* J715 (M4) runs only the boot probe so far (AppleAgxWddmJ715.c). */
+    if (id == AGXW_PROFILE_J715 && Adapter->StartMode != AGXW_START_MODE_CAPS_PROBE &&
+        Adapter->StartMode != AGXW_START_MODE_G17_BOOT_PROBE)
+        return STATUS_NOT_SUPPORTED;
     /* The G17 startup is meaningless on any other profile; unified PDOs must
      * match their exact hardware profile (AURA8171 -> J813, AURA6031 -> J516C). */
-    if (id != AGXW_PROFILE_J813 && (Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE ||
+    if (id != AGXW_PROFILE_J813 && id != AGXW_PROFILE_J715 &&
+        (Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE ||
                                     Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
                                     (Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified)))
         return STATUS_NOT_SUPPORTED;
