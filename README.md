@@ -52,6 +52,9 @@ Click a ● to get that driver. On the MacBook Air 15″ (M4), Wi‑Fi and Bluet
 and its other ● need no Windows driver; it needs the J715 boot stack
 ([targets/j715](targets/j715/README.md)). On the other Macs, a ● opens the driver's source in upstream Glass.
 
+Have another Mac with M4? The MacBook Air 13″ and MacBook Pro 14″ are ready to test, and the iMac and
+Mac mini can run a hardware check: [help test](targets/m4/README.md).
+
 ## Every Mac with Apple silicon
 
 <details>
@@ -73,7 +76,7 @@ and its other ● need no Windows driver; it needs the J715 boot stack
 | MacBook Air 15″ (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Air 13″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Air 15″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
-| MacBook Air 13″ (M4, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Air 13″ (M4, 2025) | Ready to test · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  |  |  |
 | MacBook Air 15″ (M4, 2025) | In progress · [this fork](targets/j715/README.md) | [●](targets/j715/windows/README.md) | ◐ | ◐ | [●](targets/j715/windows/README.md) | [●](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/releases/download/j715-drivers-2026.12.07/bcm4388wcx-j715-1.0.0.22.zip) | [●](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/releases/download/j715-drivers-2026.12.07/bcm4388bt-j715-1.0.0.6.zip) | ○ | ○ | ◐ | ○ |
 | MacBook Air 13″ (M5, 2026) | Works | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriWifi) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriBluetooth) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleIsp) | ○ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | ○ |
 | MacBook Air 15″ (M5, 2026) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
@@ -102,7 +105,7 @@ and its other ● need no Windows driver; it needs the J715 boot stack
 | MacBook Pro 16″ (M3 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 16″ (M3 Max, 14‑core CPU, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 16″ (M3 Max, 16‑core CPU, 2023) | Works | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleBcmWifi) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleBcmBluetooth) | ◐ | ○ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | ○ |
-| MacBook Pro 14″ (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M4, 2024) | Ready to test · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 14″ (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 14″ (M4 Max, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 16″ (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
@@ -124,7 +127,7 @@ and its other ● need no Windows driver; it needs the J715 boot stack
 | Mac mini (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 | Mac mini (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 | Mac mini (M2 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
-| Mac mini (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac mini (M4, 2024) | Hardware check · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  | — |  |
 | Mac mini (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 
 </details>
@@ -138,8 +141,8 @@ and its other ● need no Windows driver; it needs the J715 boot stack
 | iMac 24″ (M1, four ports, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 | iMac 24″ (M3, two ports, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 | iMac 24″ (M3, four ports, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
-| iMac 24″ (M4, two ports, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
-| iMac 24″ (M4, four ports, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| iMac 24″ (M4, two ports, 2024) | Hardware check · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  | — |  |
+| iMac 24″ (M4, four ports, 2024) | Hardware check · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  | — |  |
 
 </details>
 
