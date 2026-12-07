@@ -25,20 +25,20 @@ Windows 11 drivers for Mac computers with Apple silicon.
 
 | | MacBook Air<br>13″ M5 | MacBook Pro<br>16″ M3 Max | MacBook Pro<br>14″ M6 | MacBook Air<br>15″ M4 | MacBook Pro<br>14″ M5 Pro | MacBook Pro<br>14″ M2 Pro |
 | :--- | :-: | :-: | :-: | :-: | :-: | :-: |
-| Starts from the internal SSD | ● | ● | ● | ● | ◐ | ● |
-| All CPU cores | ● | ● | ● | ● | ◐ | ● |
-| Graphics: DirectX 12, DirectX 11, Vulkan | ● | ● | ● | ◐ | ○ | ◐ |
-| Built-in display | ● | ● | ● | ◐ | ◐ | ◐ |
-| Keyboard and trackpad | ● | ● | ● | ● | ● | ● |
-| Wi‑Fi | ● | ● | ○ | ● | ○ | ◐ |
-| Bluetooth | ● | ● | ○ | ● | ○ | ◐ |
-| FaceTime HD camera | ● | ◐ | ○ | ○ | ○ | ○ |
-| Neural Engine | ● | ◐ | ○ | ○ | ○ | ○ |
+| Starts from the internal SSD | [●](drivers/AppleNvme) | [●](drivers/AppleNvme) | [●](targets/j804/windows/README.md) | [●](targets/j715/windows/README.md) | ◐ | [●](drivers/AppleNvme) |
+| All CPU cores | [●](drivers/AicHal) | [●](drivers/AicHal) | [●](targets/j804/windows/README.md) | [●](targets/j715/windows/README.md) | ◐ | [●](drivers/AicHal) |
+| Graphics: DirectX 12, DirectX 11, Vulkan | [●](drivers/AppleAgxWddm) | [●](drivers/AppleAgxWddm) | [●](targets/j804/windows/README.md) | ◐ | ○ | ◐ |
+| Built-in display | [●](drivers/AppleDisplay) | [●](drivers/AppleDisplay) | [●](targets/j804/windows/README.md) | ◐ | ◐ | ◐ |
+| Keyboard and trackpad | [●](drivers/AppleMtpHid) | [●](drivers/AppleMtpHid) | [●](targets/j804/windows/drivers/m6input) | [●](targets/j715/windows/README.md) | [●](drivers/AppleMtpHid) | [●](drivers/AppleMtpHid) |
+| Wi‑Fi | [●](drivers/AppleCentauriWifi) | [●](drivers/AppleBcmWifi) | ○ | [●](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/releases/download/j715-drivers-2026.12.07/bcm4388wcx-j715-1.0.0.22.zip) | ○ | ◐ |
+| Bluetooth | [●](drivers/AppleCentauriBluetooth) | [●](drivers/AppleBcmBluetooth) | ○ | [●](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/releases/download/j715-drivers-2026.12.07/bcm4388bt-j715-1.0.0.6.zip) | ○ | ◐ |
+| FaceTime HD camera | [●](drivers/AppleIsp) | ◐ | ○ | ○ | ○ | ○ |
+| Neural Engine | [●](drivers/AppleAne) | ◐ | ○ | ○ | ○ | ○ |
 | Video encode and decode | ◐ | ◐ | ○ | ○ | ○ | ○ |
-| Battery | ● | ● | ○ | ◐ | ◐ | ● |
-| Keyboard backlight | ● | ● | ○ | ○ | ○ | ● |
-| Sensors, fans and lid | ● | ● | ○ | ○ | ○ | ● |
-| CPU speed control | ● | ● | ○ | ◐ | ◐ | ○ |
+| Battery | [●](drivers/AppleSmcBattery) | [●](drivers/AppleSmcBattery) | ○ | ◐ | ◐ | [●](drivers/AppleSmcBattery) |
+| Keyboard backlight | [●](drivers/AppleKbdBacklight) | [●](drivers/AppleKbdBacklight) | ○ | ○ | ○ | [●](drivers/AppleKbdBacklight) |
+| Sensors, fans and lid | [●](drivers/AppleSmcSensors) | [●](drivers/AppleSmcSensors) | ○ | ○ | ○ | [●](drivers/AppleSmc) |
+| CPU speed control | [●](drivers/AppleCpuFreqPep) | [●](drivers/AppleCpuFreqPep) | ○ | ◐ | ◐ | ○ |
 | USB‑C | ◐ | ◐ | ○ | ◐ | ◐ | ◐ |
 | Thunderbolt and USB4 | ◐ | ◐ | ○ | ○ | ○ | ◐ |
 | SD card slot | — | ◐ | ○ | — | ○ | ◐ |
@@ -46,8 +46,9 @@ Windows 11 drivers for Mac computers with Apple silicon.
 | Sleep | ○ | ○ | ○ | ○ | ○ | ○ |
 | Starts without test signing | ○ | ○ | ○ | ○ | ○ | ○ |
 
-The MacBook Air 15″ (M4) column includes drivers that are not in this repository yet;
-see [targets/j715](targets/j715/README.md).
+Click a ● to get that driver. On the MacBook Air 15″ (M4), Wi‑Fi and Bluetooth are downloads
+and its other ● need no Windows driver; it needs the J715 boot stack
+([targets/j715](targets/j715/README.md)). On the other Macs, a ● opens the driver's source in Glass.
 
 ## Every Mac with Apple silicon
 
