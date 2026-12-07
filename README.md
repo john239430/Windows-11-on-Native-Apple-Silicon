@@ -52,8 +52,8 @@ Click a ● to get that driver. On the MacBook Air 15″ (M4), Wi‑Fi and Bluet
 and its other ● need no Windows driver; it needs the J715 boot stack
 ([targets/j715](targets/j715/README.md)). On the other Macs, a ● opens the driver's source in upstream Glass.
 
-Have another Mac with M4? The MacBook Air 13″ and MacBook Pro 14″ are ready to test, and the iMac and
-Mac mini can run a hardware check: [help test](targets/m4/README.md).
+Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac mini are ready to test:
+[help test](targets/m4/README.md).
 
 ## Every Mac with Apple silicon
 
@@ -127,7 +127,7 @@ Mac mini can run a hardware check: [help test](targets/m4/README.md).
 | Mac mini (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 | Mac mini (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 | Mac mini (M2 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
-| Mac mini (M4, 2024) | Hardware check · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  | — |  |
+| Mac mini (M4, 2024) | Ready to test · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  | — |  |
 | Mac mini (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 
 </details>
@@ -141,8 +141,8 @@ Mac mini can run a hardware check: [help test](targets/m4/README.md).
 | iMac 24″ (M1, four ports, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 | iMac 24″ (M3, two ports, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 | iMac 24″ (M3, four ports, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
-| iMac 24″ (M4, two ports, 2024) | Hardware check · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  | — |  |
-| iMac 24″ (M4, four ports, 2024) | Hardware check · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  | — |  |
+| iMac 24″ (M4, two ports, 2024) | Ready to test · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  | — |  |
+| iMac 24″ (M4, four ports, 2024) | Ready to test · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  | — |  |
 
 </details>
 

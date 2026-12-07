@@ -9,8 +9,8 @@ Mac works, someone who owns it has to try it. This page is for you if you have o
 | MacBook Air 15″ (M4, 2025) | J715 | Runs Windows: see [targets/j715](../j715/README.md) |
 | MacBook Air 13″ (M4, 2025) | J713 | **Ready to test**: step 1, then step 2 |
 | MacBook Pro 14″ (M4, 2024) | J604 | **Ready to test**: step 1, then step 2 |
-| iMac 24″ (M4, 2024), two or four ports | J623, J624 | Step 1. Windows needs a USB keyboard at start-up; that build comes next |
-| Mac mini (M4, 2024) | J773g | Step 1. Windows needs an external display and a USB keyboard; that build comes next |
+| iMac 24″ (M4, 2024), two or four ports | J623, J624 | **Ready to test**: step 1, then step 2 with a USB keyboard |
+| Mac mini (M4, 2024) | J773g | **Ready to test**: step 1, then step 2 with a USB keyboard and a display on HDMI |
 
 M4 Pro and M4 Max Macs use a different chip and are not part of this yet.
 
@@ -67,25 +67,32 @@ What differs:
 5. [Open an issue](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/issues/new) titled
    "M4 check: <your Mac>" and attach the report. Hold the power button to leave aura.
 
-## Step 2: Windows (MacBook Air 13″ and MacBook Pro 14″)
+## Step 2: Windows
 
-The test build for these two Macs is the J715's, changed only where your Mac differs:
+The test build for these Macs is the J715's, changed only where your Mac differs:
 
 | Piece | What changed for your Mac |
 | :--- | :--- |
-| aura (hypervisor) | Accepts boards J713 (0x2c) and J604 (0x22) for the keyboard and trackpad. Skips the GPU memory reserve on 16 GB Macs. Finds Windows' partition on the SSD by itself (read only), instead of the J715's built-in one |
-| Mu (UEFI) | Your Mac's name and model number. Takes its memory size from your Mac at start-up |
+| aura (hypervisor) | Accepts boards J713 (0x2c) and J604 (0x22) for the built-in keyboard and trackpad, and the iMac J623 (0x24), J624 (0x26) and Mac mini J773g (0x2a) without them. Skips the GPU memory reserve on 16 GB Macs. Finds Windows' partition on the SSD by itself (read only), instead of the J715's built-in one |
+| Mu (UEFI) | Your Mac's name and model number. Takes its memory size from your Mac at start-up. On the iMac and Mac mini: no battery, lid or built-in keyboard |
 | Wi‑Fi and Bluetooth | The same drivers. `copy-firmware.sh` copies your module's firmware from your own macOS |
-| Trackpad firmware | Made from your own Mac's firmware with [`tools/make_tpmtfw.py`](tools/make_tpmtfw.py). Never shipped here |
+| Trackpad firmware (MacBooks) | Made from your own Mac's firmware with [`tools/make_tpmtfw.py`](tools/make_tpmtfw.py). Never shipped here |
+
+**iMac and Mac mini:** they have no built-in keyboard, so Windows takes a USB keyboard (or a hub with a
+keyboard and mouse) on one USB-C port, the one the device tree calls `hpm1`: on the iMac with two ports the
+back-left one, on the iMac with four ports the back-right-middle one, on the Mac mini the back-left one. A
+Magic Keyboard works there on its cable. Bluetooth keyboards work once Windows' Bluetooth driver is
+installed. On the Mac mini, connect a display to HDMI before turning it on: Windows should appear on
+the screen the Mac starts on (untested).
 
 Windows lives in one partition of the internal SSD, with aura and Mu loading from that partition's own
 EFI folder. Setting that partition up still takes the J715 tools on a second Mac. If you finished step 1
 and want to go on, say so in your issue and we'll walk you through it.
 
 Downloads ([release m4-test-2026.12.07](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/releases/tag/m4-test-2026.12.07)):
-- `m4-test-j713-2026.12.07.zip` (MacBook Air 13″) or `m4-test-j604-2026.12.07.zip` (MacBook Pro 14″): aura's
-  Stage 2 for your Mac's EFI partition, and Mu and the loader for Windows' EFI partition. Its README says
-  where each file goes.
+- `m4-test-<board>-2026.12.07.zip` for your Mac: `j713` (MacBook Air 13″), `j604` (MacBook Pro 14″), `j623`
+  (iMac, two ports), `j624` (iMac, four ports) or `j773g` (Mac mini). aura's Stage 2 for your Mac's EFI
+  partition, and Mu and the loader for Windows' EFI partition. Its README says where each file goes.
 - `bcm4388wcx-m4-1.0.0.22.zip` and `bcm4388bt-m4-1.0.0.6.zip`: the Wi‑Fi and Bluetooth drivers, with the
   scripts that copy your module's firmware.
 
@@ -93,7 +100,8 @@ Downloads ([release m4-test-2026.12.07](https://github.com/john239430/Windows-11
 
 - Step 1's report.
 - In step 2: whether Windows starts, then each item as it works or fails (keyboard, trackpad, Wi‑Fi,
-  Bluetooth, battery, the left USB-C port) and aura's log from the second computer.
+  Bluetooth, battery, the USB-C port Windows uses, on the Mac mini the display) and aura's log from the
+  second computer.
 
 ## For developers
 

@@ -75,9 +75,9 @@ BOARDS = {  # T8132 board-id -> (board, Mac, status in this port)
     0x2e: ("J715", "MacBook Air 15\" (M4, 2025)", "runs Windows"),
     0x2c: ("J713", "MacBook Air 13\" (M4, 2025)", "test build"),
     0x22: ("J604", "MacBook Pro 14\" (M4, 2024)", "test build"),
-    0x24: ("J623", "iMac 24\" (M4, two ports, 2024)", "in progress"),
-    0x26: ("J624", "iMac 24\" (M4, four ports, 2024)", "in progress"),
-    0x2a: ("J773g", "Mac mini (M4, 2024)", "in progress"),
+    0x24: ("J623", "iMac 24\" (M4, two ports, 2024)", "test build"),
+    0x26: ("J624", "iMac 24\" (M4, four ports, 2024)", "test build"),
+    0x2a: ("J773g", "Mac mini (M4, 2024)", "test build"),
 }
 
 # The boot stub's iBoot whose GPU firmware (macOS 26.6.2, 25G83) the GPU code runs on the J715.
