@@ -2141,6 +2141,8 @@ StartCrashDumpHardware(
     static const struct ntasi_asc_ops ascOps = {
         CpuRead32, CpuWrite32, MailboxRead32, MailboxRead64, MailboxWrite64,
         DmaBarrier, DmaBarrier, PollPause,
+        NULL, /* mailbox_read_pair: postoffice (ASC v8) transports only */
+        NULL, /* mailbox_write_pair */
     };
     static const struct ntasi_sart_runtime_ops sartOps = {
         SartRead32, SartWrite32, DmaBarrier,
@@ -2401,6 +2403,8 @@ StartHardware(
     static const struct ntasi_asc_ops ascOps = {
         CpuRead32, CpuWrite32, MailboxRead32, MailboxRead64, MailboxWrite64,
         DmaBarrier, DmaBarrier, PollPause,
+        NULL, /* mailbox_read_pair: postoffice (ASC v8) transports only */
+        NULL, /* mailbox_write_pair */
     };
     static const struct ntasi_sart_runtime_ops sartOps = {
         SartRead32, SartWrite32, DmaBarrier,

@@ -1341,6 +1341,8 @@ static const struct ntasi_asc_ops AgxwAscOps = {
     AgxwAscBarrier,
     AgxwAscBarrier,
     AgxwAscService,
+    NULL, /* mailbox_read_pair: postoffice (ASC v8) transports only */
+    NULL, /* mailbox_write_pair */
 };
 
 _Use_decl_annotations_

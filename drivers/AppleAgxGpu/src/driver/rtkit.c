@@ -462,6 +462,8 @@ AgxkmdRtkitPlatformStartAsc(PAGXKMD_DEVICE_CONTEXT Dev)
         AgxkmdRtkitBarrier,
         AgxkmdRtkitBarrier,
         AgxkmdRtkitServicePause,
+        NULL, /* mailbox_read_pair: postoffice (ASC v8) transports only */
+        NULL, /* mailbox_write_pair */
     };
     NTSTATUS status = AgxkmdRtkitValidateResources(Dev);
     int rc;

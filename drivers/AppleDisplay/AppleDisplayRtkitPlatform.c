@@ -311,6 +311,8 @@ static const struct ntasi_asc_ops AppleDisplayAscOps = {
     AppleDisplayAscReadBarrier,
     AppleDisplayAscWriteBarrier,
     AppleDisplayAscService,
+    NULL, /* mailbox_read_pair: postoffice (ASC v8) transports only */
+    NULL, /* mailbox_write_pair */
 };
 
 static uint64_t AppleDisplayRtkitHighestPhysical(
