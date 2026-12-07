@@ -55,107 +55,112 @@ and its other ● need no Windows driver; it needs the J715 boot stack
 <details>
 <summary><strong>MacBook Neo</strong> · 1 model</summary>
 
-| Mac | Windows 11 |
-| :--- | :--- |
-| MacBook Neo (A18 Pro) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac | Windows 11 | SSD | Graphics | Display | Keyboard and trackpad | Wi‑Fi | Bluetooth | Camera | Speakers and mics | Battery | Sleep |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| MacBook Neo (A18 Pro) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 
 </details>
 
 <details>
 <summary><strong>MacBook Air</strong> · 9 models</summary>
 
-| Mac | Windows 11 |
-| :--- | :--- |
-| MacBook Air (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 13″ (M2, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 15″ (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 13″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 15″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 13″ (M4, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 15″ (M4, 2025) | In progress · [this fork](targets/j715/README.md) |
-| MacBook Air 13″ (M5, 2026) | Works |
-| MacBook Air 15″ (M5, 2026) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac | Windows 11 | SSD | Graphics | Display | Keyboard and trackpad | Wi‑Fi | Bluetooth | Camera | Speakers and mics | Battery | Sleep |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| MacBook Air (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Air 13″ (M2, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Air 15″ (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Air 13″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Air 15″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Air 13″ (M4, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Air 15″ (M4, 2025) | In progress · [this fork](targets/j715/README.md) | [●](targets/j715/windows/README.md) | ◐ | ◐ | [●](targets/j715/windows/README.md) | [●](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/releases/download/j715-drivers-2026.12.07/bcm4388wcx-j715-1.0.0.22.zip) | [●](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/releases/download/j715-drivers-2026.12.07/bcm4388bt-j715-1.0.0.6.zip) | ○ | ○ | ◐ | ○ |
+| MacBook Air 13″ (M5, 2026) | Works | [●](drivers/AppleNvme) | [●](drivers/AppleAgxWddm) | [●](drivers/AppleDisplay) | [●](drivers/AppleMtpHid) | [●](drivers/AppleCentauriWifi) | [●](drivers/AppleCentauriBluetooth) | [●](drivers/AppleIsp) | ○ | [●](drivers/AppleSmcBattery) | ○ |
+| MacBook Air 15″ (M5, 2026) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 
 </details>
 
 <details>
-<summary><strong>MacBook Pro</strong> · 26 models</summary>
+<summary><strong>MacBook Pro</strong> · 28 models</summary>
 
-| Mac | Windows 11 |
-| :--- | :--- |
-| MacBook Pro 13″ (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M1 Pro, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M1 Max, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M1 Pro, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M1 Max, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 13″ (M2, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M2 Pro, 2023) | In progress |
-| MacBook Pro 14″ (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M2 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M3, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M3 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M3 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M3 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M3 Max, 2023) | Works |
-| MacBook Pro 14″ (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M4 Max, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M4 Max, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M5, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M5 Pro) | In progress |
-| MacBook Pro 14″ (M5 Max) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M5 Pro) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16″ (M5 Max) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14″ (M6) | Works |
+| Mac | Windows 11 | SSD | Graphics | Display | Keyboard and trackpad | Wi‑Fi | Bluetooth | Camera | Speakers and mics | Battery | Sleep |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| MacBook Pro 13″ (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M1 Pro, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M1 Max, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M1 Pro, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M1 Max, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 13″ (M2, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M2 Pro, 2023) | In progress | [●](drivers/AppleNvme) | ◐ | ◐ | [●](drivers/AppleMtpHid) | ◐ | ◐ | ○ | ○ | [●](drivers/AppleSmcBattery) | ○ |
+| MacBook Pro 14″ (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M2 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M3, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M3 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M3 Max, 14‑core CPU, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M3 Max, 16‑core CPU, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M3 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M3 Max, 14‑core CPU, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M3 Max, 16‑core CPU, 2023) | Works | [●](drivers/AppleNvme) | [●](drivers/AppleAgxWddm) | [●](drivers/AppleDisplay) | [●](drivers/AppleMtpHid) | [●](drivers/AppleBcmWifi) | [●](drivers/AppleBcmBluetooth) | ◐ | ○ | [●](drivers/AppleSmcBattery) | ○ |
+| MacBook Pro 14″ (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M4 Max, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M4 Max, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M5, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M5 Pro) | In progress | ◐ | ○ | ◐ | [●](drivers/AppleMtpHid) | ○ | ○ | ○ | ○ | ◐ | ○ |
+| MacBook Pro 14″ (M5 Max) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M5 Pro) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M5 Max) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M6) | Works | [●](targets/j804/windows/README.md) | [●](targets/j804/windows/README.md) | [●](targets/j804/windows/README.md) | [●](targets/j804/windows/drivers/m6input) | ○ | ○ | ○ | ○ | ○ | ○ |
 
 </details>
 
 <details>
 <summary><strong>Mac mini</strong> · 5 models</summary>
 
-| Mac | Windows 11 |
-| :--- | :--- |
-| Mac mini (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac mini (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac mini (M2 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac mini (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac mini (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac | Windows 11 | SSD | Graphics | Display | Keyboard and trackpad | Wi‑Fi | Bluetooth | Camera | Speakers and mics | Battery | Sleep |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| Mac mini (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac mini (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac mini (M2 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac mini (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac mini (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 
 </details>
 
 <details>
-<summary><strong>iMac</strong> · 3 models</summary>
+<summary><strong>iMac</strong> · 6 models</summary>
 
-| Mac | Windows 11 |
-| :--- | :--- |
-| iMac 24″ (M1, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| iMac 24″ (M3, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| iMac 24″ (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac | Windows 11 | SSD | Graphics | Display | Keyboard and trackpad | Wi‑Fi | Bluetooth | Camera | Speakers and mics | Battery | Sleep |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| iMac 24″ (M1, two ports, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| iMac 24″ (M1, four ports, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| iMac 24″ (M3, two ports, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| iMac 24″ (M3, four ports, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| iMac 24″ (M4, two ports, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| iMac 24″ (M4, four ports, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 
 </details>
 
 <details>
 <summary><strong>Mac Studio</strong> · 6 models</summary>
 
-| Mac | Windows 11 |
-| :--- | :--- |
-| Mac Studio (M1 Max, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M1 Ultra, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M2 Ultra, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M4 Max, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M3 Ultra, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac | Windows 11 | SSD | Graphics | Display | Keyboard and trackpad | Wi‑Fi | Bluetooth | Camera | Speakers and mics | Battery | Sleep |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| Mac Studio (M1 Max, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac Studio (M1 Ultra, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac Studio (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac Studio (M2 Ultra, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac Studio (M4 Max, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
+| Mac Studio (M3 Ultra, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 
 </details>
 
 <details>
 <summary><strong>Mac Pro</strong> · 1 model</summary>
 
-| Mac | Windows 11 |
-| :--- | :--- |
-| Mac Pro (M2 Ultra, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac | Windows 11 | SSD | Graphics | Display | Keyboard and trackpad | Wi‑Fi | Bluetooth | Camera | Speakers and mics | Battery | Sleep |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| Mac Pro (M2 Ultra, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  | — |  |
 
 </details>
 
