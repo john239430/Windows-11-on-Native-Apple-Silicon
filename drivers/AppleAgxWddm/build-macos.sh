@@ -191,6 +191,7 @@ sources=(
     "$driver_dir/core/agxw_agx3_graph.c"
     "$driver_dir/core/agxw_agx3_boot.c"
     "$driver_dir/core/agxw_g15_boot.c"
+    "$driver_dir/core/agxw_g16_boot.c"
     "$driver_dir/core/agxw_agx3_render.c"
     "$driver_dir/core/agxw_agx3_sksm.c"
     "$driver_dir/core/agxw_agx3_bundle.c"

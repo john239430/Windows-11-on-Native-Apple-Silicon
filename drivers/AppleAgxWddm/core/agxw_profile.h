@@ -10,7 +10,10 @@ enum agxw_profile_id
 {
     AGXW_PROFILE_G14 = 0,
     AGXW_PROFILE_J813 = 1,
-    AGXW_PROFILE_J516C = 2
+    AGXW_PROFILE_J516C = 2,
+    /* J715 (MacBook Air 15" M4, T8132, G16G, firmware 25G83): single ASC
+     * like J516c; KMD ranges as Mesa reserves them on every native AGX3 chip. */
+    AGXW_PROFILE_J715 = 3
 };
 struct agxw_hardware_profile
 {

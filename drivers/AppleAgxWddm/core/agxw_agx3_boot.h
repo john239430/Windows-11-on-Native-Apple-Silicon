@@ -27,6 +27,7 @@
 #include "agxw_agx3_graph.h"
 #include "agxw_kernel_uat.h"
 #include "agxw_kmd_wait.h"
+#include "agxw_g16_boot.h"
 
 #if defined(__cplusplus)
 extern "C" {
@@ -224,6 +225,9 @@ struct agxw_g17_boot_config {
     uint32_t g15c_reserved;
     struct agxw_g17_memory_region g15c_text;
     struct agxw_g17_memory_region g15c_shared_ro;
+    /* Non-NULL selects J715 (T8132 G16G 25G83): the KMD's agx16 session
+     * behind agxw_g16_boot.c. Checked before is_g15c (which stays 0). */
+    const struct agxw_g16_backend *g16;
 };
 
 /* Waits measured in time (stage B, waits design 1a-1j). Deadlines are read on
@@ -520,6 +524,8 @@ struct agxw_g17_boot {
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
      * agxw_g15_boot_run when config.is_g15c != 0; NULL on J813 G17). */
     void *g15;
+    /* The KMD's J715 agx16 session (config.g16 != NULL), owned by the KMD. */
+    void *g16;
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items

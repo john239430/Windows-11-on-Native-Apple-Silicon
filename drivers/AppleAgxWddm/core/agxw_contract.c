@@ -169,6 +169,11 @@ int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
         drv_end = AGXW_J516C_DRIVER_END;
         drv2_start = AGXW_J516C_DRIVER2_START;
         drv2_end = AGXW_J516C_DRIVER2_END;
+    } else if (gpu_generation == 16u) {
+        drv_start = AGXW_J715_DRIVER_START;
+        drv_end = AGXW_J715_DRIVER_END;
+        drv2_start = AGXW_J715_DRIVER2_START;
+        drv2_end = AGXW_J715_DRIVER2_END;
     } else {
         drv_start = AGXW_J813_DRIVER_START;
         drv_end = AGXW_J813_DRIVER_END;

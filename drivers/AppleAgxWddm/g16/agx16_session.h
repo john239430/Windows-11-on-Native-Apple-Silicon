@@ -1,0 +1,217 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * agx16 session: the hardware-validated G16 (T8132 / M4) 25G83 bring-up sequence (prepare host
+ * objects, publish the stopped UAT epoch, boot, InitData to READY, register the scheduling context,
+ * run a compute job) over a small platform interface, so aura and a Windows kernel driver share it.
+ * Port of tools/gpu_initdata_probe.py (itself aurora-silicon/linux g16/boot.rs, uat.rs, channel.rs,
+ * engine.rs; GPL-2.0-only OR MIT, used under MIT).
+ */
+#ifndef AGX16_SESSION_H
+#define AGX16_SESSION_H
+
+#include "agx16.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct agx16_platform_ops {
+   uint32_t (*rd32)(void *ctx, uint64_t pa);           /* GPU MMIO */
+   void (*wr32)(void *ctx, uint64_t pa, uint32_t value);
+   uint64_t (*rd64)(void *ctx, uint64_t pa);
+   void (*wr64)(void *ctx, uint64_t pa, uint64_t value);
+   /* Zeroed, 16 KiB aligned RAM the GPU can reach (not necessarily contiguous between calls). */
+   int (*alloc)(void *ctx, uint64_t bytes, uint64_t *pa, uint8_t **cpu);
+   uint8_t *(*ram)(void *ctx, uint64_t pa, uint64_t bytes); /* CPU view of a reserved RAM range */
+   void (*clean)(void *ctx, void *cpu, uint64_t bytes);     /* write back to the point of coherency */
+   void (*invalidate)(void *ctx, void *cpu, uint64_t bytes);/* before reading what the GPU wrote */
+   void (*udelay)(void *ctx, uint32_t usec);
+   uint64_t (*now_us)(void *ctx);
+   /* RUN, RTKit HELLO/EPMAP/power and the inherited EP1 crash buffer; then start EP 0x20/0x21.
+    * Leave fw_boot, send and recv NULL to use agx16's own RTKit client (agx16_rtkit.c) over
+    * rd32/wr32/rd64/wr64 at regions.asc. */
+   int (*fw_boot)(void *ctx);
+   int (*send)(void *ctx, uint8_t ep, uint64_t msg);
+   int (*recv)(void *ctx, uint8_t *ep, uint64_t *msg); /* 1: message, 0: none, <0: crashed */
+   void (*log)(void *ctx, const char *msg);
+   /* Give back what alloc returned (the same pa, cpu and bytes), once the GPU can no longer
+    * reach it. NULL: memory is never given back (it lasts until reboot). */
+   void (*free)(void *ctx, uint64_t pa, uint8_t *cpu, uint64_t bytes);
+   /* Optional, for buffer objects larger than contiguous RAM comes in: bytes of zeroed RAM as
+    * 16 KiB-aligned 16 KiB pages, not necessarily contiguous, with one contiguous CPU view.
+    * *token names it to page_pa (the page at a 16 KiB-aligned offset) and free_pages.
+    * NULL: alloc serves every buffer object. */
+   int (*alloc_pages)(void *ctx, uint64_t bytes, void **token, uint8_t **cpu);
+   uint64_t (*page_pa)(void *ctx, void *token, uint64_t offset);
+   void (*free_pages)(void *ctx, void *token);
+};
+
+struct agx16_regions {
+   uint64_t handoff, ttbat, tables, shared_l2; /* sgx gfx-handoff, gpu-region, gfx-shared(-l2)-region */
+   uint64_t data_pa, data_size;                /* loaded firmware DATA */
+   uint64_t sgx;                               /* GPU MMIO base */
+   uint64_t asc;                               /* gfx-asc (firmware coprocessor) MMIO base */
+};
+
+struct agx16_rtkit {
+   uint32_t version, iop_power, ap_power, unexpected;
+   uint32_t endpoints[8]; /* offered endpoints, bit per endpoint, 32 per word */
+   uint64_t crash_buffer, crash_message;
+   uint32_t crash_buffer_bytes;
+   bool crashed;
+};
+
+/* A firmware/GPU object: host-window VA (0: client-only), CPU view, PA, client and lower GVAs. */
+struct agx16_obj {
+   uint64_t va, pa, size, bytes, pte, client, lower;
+   uint8_t *cpu;
+};
+
+enum agx16_gobj { /* queue graphs and compute unit 0, in the hardware-validated allocation order */
+   G_C_NOTIFIER, G_C_THRESHOLD, G_C_JOB_LIST, G_C_QINFO, G_C_QSTATE, G_C_USER_STAMP,
+   G_TA_QINFO, G_TA_QSTATE, G_TA_USER_STAMP, G_TA_FW_STAMP, G_FS_QINFO, G_FS_QSTATE,
+   G_FS_USER_STAMP, G_R_NOTIFIER, G_R_FS_NOTIFIER, G_R_THRESHOLD, G_TA_JOB_LIST, G_FS_JOB_LIST,
+   G_LEGACY_EMPTY, G_REGISTRATION_BARRIER, G_SCHED_CTX, G_C_FW_STAMP, G_C_RING, G_TA_RING,
+   G_FS_FW_STAMP, G_FS_RING,
+   G_CU_UMA_PAGE, G_CU_POOL, G_CU_POOL_STATE, G_CU_PAGE_LIST, G_CU_ITS, G_CU_PREEMPT,
+   G_CU_CONTEXT_STORE, G_CU_AUX, G_CU_WORK, G_CU_SEQ, G_CU_BARRIER,
+   G_CDM_STREAM, G_USC_BASE_PAGE, G_IOTO_PROGRAM, G_CODE_CONTAINER, G_OUT_BUFFER,
+   /* render (only with agx16_session.render set; appended so compute VAs never move): render
+    * allocator unit 0, PB record set and heap, render pass slot 0 (aurora pools.rs, resources.rs
+    * PbRecordSet, slots.rs PassSlot/PassCmds) */
+   G_RU_DESCRIPTOR, G_RU_SUBMITTED, G_RU_AUX, G_RU_POOL, G_RU_STATE, G_RU_LIST,
+   G_PB_CACHED, G_PB_BLOCKS, G_PB_PAGES, G_PB_NC, G_PB_HEAP,
+   G_PS_FS_WORK, G_PS_TA_WORK, G_PS_TA_SEQ, G_PS_FS_SEQ, G_PS_BARRIERS, G_PS_AUX, G_PS_PRE0,
+   G_PS_PRE1, G_PS_PRE2, G_PS_TPC, G_PS_TILEMAP, G_PS_HEAP, G_PS_SCENE_USER, G_PS_SCENE_LIST,
+   G_PS_FS_SCRATCH, G_PS_TA_SCRATCH, G_PS_SCENE, G_PS_ITS, G_PS_UTS,
+   G_COUNT,
+};
+
+/* One compute job's user-mode bytes (what a UMD would hand the kernel). NULL blobs: Borealis's
+ * no-launch timestamp-carrier stream. */
+struct agx16_job_blobs {
+   const uint8_t *usc_base_page, *ioto_program, *code_container, *cdm_stream;
+   uint32_t usc_base_page_len, ioto_program_len, code_container_len, cdm_stream_len;
+};
+
+#define AGX16_CLIENT_CTX 5
+#define AGX16_CDM_GVA    0x7040000000ull
+#define AGX16_OUT_GVA    0x7041000000ull
+
+struct agx16_session {
+   const struct agx16_platform_ops *ops;
+   void *ctx;
+   struct agx16_regions r;
+   struct agx16_perf perf;
+   uint32_t power_sample_clks;
+   struct agx16_layout lay;
+   struct agx16_obj obj[AGX16_OBJECT_COUNT];
+   struct agx16_obj chan_state[AGX16_CHANNELS], chan_ring[AGX16_CHANNELS];
+   struct agx16_obj g[G_COUNT];
+   struct { uint16_t index; uint64_t pa; uint8_t *cpu; } l3[16];
+   int l3_count;
+   struct agx16_obj lower_root, lower_l2, lower_l3;
+   struct { uint32_t key; uint64_t pa; uint8_t *cpu; } ctab[64]; /* client tree tables */
+   int ctab_count;
+   struct agx16_obj client_root;
+   uint8_t loader[AGX16_LOADER_RECORDS * AGX16_LOADER_STRIDE];
+   uint32_t devctl_producer, producer[AGX16_CHANNELS];
+   uint64_t root_va;
+   struct agx16_rtkit rtkit;
+   /* diagnostics */
+   uint32_t ring_service, events, fwlog_lines, last_event[18];
+   uint32_t c_jobs; /* compute jobs retired on pipe 0 (the next one is c_jobs + 1) */
+   /* A later job's completion wait (the first keeps its 50 ms settle): how long every completion
+    * sign must hold, and the poll step. 0: 1000 us each, the bring-up values. */
+   uint32_t settle_us, poll_us;
+   bool render;      /* set before prepare: allocate the render objects too */
+   uint32_t client_ctx; /* GPU context of render work (0: AGX16_CLIENT_CTX); agx16_uapi sets it */
+   uint32_t pb_heap_blocks; /* PB heap in 128 KiB blocks (0: aurora's 512 = 64 MiB) */
+   uint32_t r_draws; /* renders retired on render pair 0 */
+   uint8_t *rscratch; /* 32 KiB of render encoding scratch (heap) */
+   uint64_t r_submitted;               /* the render UMA descriptor's submitted count */
+   uint64_t r_tilemap_dirty, r_heap_dirty; /* pass slot 0 spans the last render dirtied */
+   /* the package whose mappings are installed (agx16_session_run_package replays it) */
+   uint32_t pkg_backings;
+   uint64_t pkg_size[64];
+   uint8_t *pkg_cpu[64];
+   char why[96];
+};
+
+/* Allocate and encode every host object and table (host-only; nothing published). */
+int agx16_session_prepare(struct agx16_session *s, const struct agx16_job_blobs *job);
+/* The stopped-epoch publication: PPL handoff words, shared L2, root[2], TTBAT 0 and the client
+ * context. Call with the firmware cold (RUN clear). */
+int agx16_session_publish(struct agx16_session *s);
+/* fw_boot, then InitData to READY (boot controls 1-3). */
+int agx16_session_ready(struct agx16_session *s);
+/* Register the scheduling context through render pair 0's TA queue. */
+int agx16_session_register(struct agx16_session *s, uint32_t *context_word);
+/* Run the prepared compute job on pipe 0; returns 0 once its stamps retire.  Callable again for
+ * the next job (aurora engine.rs: job n takes ring slot n-1, counter/threshold n, stamp(n)); the
+ * caller may rewrite the stream, code or buffers in between, while the pipe is idle. */
+/* A client's compute command (asahi CMD_COMPUTE): its control stream [cdm_base, cdm_end) and
+ * attachments ({pointer, size} pairs) in the client VM of context ctx (0: AGX16_CLIENT_CTX), with
+ * that queue's USC base; retired before returning, as agx16_session_compute's jobs. */
+int agx16_session_compute_cmd(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end,
+                              const uint64_t (*att)[2], unsigned n_att, uint64_t usc_base, uint32_t ctx,
+                              uint32_t *its_ticks);
+int agx16_session_compute(struct agx16_session *s, uint64_t usc_base, uint32_t *its_ticks);
+/* Replace the job's user bytes (USC base page, Ioto program, code container, CDM stream) while
+ * compute pipe 0 is idle; the next agx16_session_compute runs them. */
+int agx16_session_load_job(struct agx16_session *s, const struct agx16_job_blobs *job);
+/* Map [pa, pa+bytes) at client GPU VA gva (all 16 KiB aligned; the range must be unmapped) in the
+ * job's address space (context AGX16_CLIENT_CTX), uncached like the other client leaves.  Usable after
+ * publish: a new leaf replaces an invalid entry, which the GPU does not cache. */
+int agx16_session_map(struct agx16_session *s, uint64_t gva, uint64_t pa, uint64_t bytes);
+#define AGX16_DATA_GVA 0x7042000000ull /* the user data window of agx16test.sys */
+/* Render (render pair 0, PB slot 0, pass slot 0), after agx16_session_register and with every
+ * user mapping in place (agx16_session_map): the TA and FS work of one drm_asahi_cmd_render
+ * (struct agx16_cmd_render in agx16_render.h), published the way aurora g16 engine.rs
+ * prefix_render/publish_prefix_body does for a first render. Returns 0 once both stages retire. */
+struct agx16_cmd_render;
+struct agx16_attachment;
+struct agx16_render_status {
+   uint32_t ta_stamp, fs_stamp, ta_fw_stamp, fs_fw_stamp; /* service and firmware stamps */
+   uint32_t ta_read, ta_write, fs_read, fs_write;         /* queue cursors */
+   uint32_t target, phase, elapsed_us;
+};
+/* The render command and attachment counts are within what agx16_session_render handles: 0, or
+ * -82. */
+int agx16_render_check(const struct agx16_cmd_render *cmd, unsigned n_vertex_att, unsigned n_fragment_att);
+int agx16_session_render(struct agx16_session *s, const struct agx16_cmd_render *cmd,
+                         const struct agx16_attachment *vertex_att, unsigned n_vertex_att,
+                         const struct agx16_attachment *fragment_att, unsigned n_fragment_att,
+                         uint64_t usc_base, struct agx16_render_status *st);
+/* A captured Borealis render as one byte package (tools/agx16_render_run.py build_package):
+ *   u64 magic AGX16_RPKG_MAGIC, n_maps, n_backings, n_vertex_att, n_fragment_att, usc_base;
+ *   the 320-byte drm_asahi_cmd_render; attachments (24 bytes each, vertex then fragment);
+ *   maps {u64 va, size, backing, offset}; backings {u64 size, data offset from the package
+ *   start}; the backings' bytes.
+ * agx16_session_run_package gives every backing RAM (the one the USC window's first page names
+ * is the session's own USC base page), copies its bytes, maps every mapping into the client
+ * context and runs agx16_session_render. *target and *target_bytes then name the CPU view of the
+ * first fragment attachment (the render target) for the caller to read back. Called again with a
+ * package of the same layout (backing count and sizes), it copies the bytes into the installed
+ * backings and renders again without mapping anything. */
+#define AGX16_RPKG_MAGIC 0x31524e4452584741ull /* "AGXRNDR1" */
+int agx16_session_run_package(struct agx16_session *s, const uint8_t *pkg, uint64_t len,
+                              struct agx16_render_status *st, const uint8_t **target,
+                              uint64_t *target_bytes);
+
+/* Client GVA of the render PB page list (inside aurora's DYNAMIC window, clear of the CDM,
+ * output and data windows). */
+#define AGX16_PB_PAGES_GVA 0x7050000000ull
+
+/* Service the mailbox and drain the receive rings once. */
+int agx16_session_service(struct agx16_session *s);
+
+/* agx16's own RTKit client (used when the platform leaves fw_boot NULL). */
+int agx16_rtkit_boot(struct agx16_session *s);
+int agx16_rtkit_send(struct agx16_session *s, uint8_t ep, uint64_t msg);
+int agx16_rtkit_recv(struct agx16_session *s, uint8_t *ep, uint64_t *msg);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

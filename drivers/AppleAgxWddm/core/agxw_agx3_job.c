@@ -5453,6 +5453,8 @@ int agxw_g17_job_open_ex(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
                          const struct agxw_g17_job_vm *vm, const void *first, size_t bytes,
                          const struct agxw_g17_render_resource_plan *render_plan)
 {
+    if (boot != NULL && boot->config.g16 != NULL)
+        return AGXW_G17_JOB_ERR_UNSUPPORTED; /* J715 G16G jobs: phase B/C of GLASS-M4-PORT.md */
     if (boot != NULL && boot->config.is_g15c != 0u)
         return agxw_g15_job_open(j, boot, ops, gfx, vm, first, bytes);
     return job_open(j, boot, ops, gfx, vm, first, bytes, render_plan, 0);
@@ -5462,6 +5464,8 @@ int agxw_g17_job_open(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
                        const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
                        const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
 {
+    if (boot != NULL && boot->config.g16 != NULL)
+        return AGXW_G17_JOB_ERR_UNSUPPORTED;
     if (boot != NULL && boot->config.is_g15c != 0u)
         return agxw_g15_job_open(j, boot, ops, gfx, vm, first, bytes);
     return job_open(j, boot, ops, gfx, vm, first, bytes, NULL, 0);
@@ -5471,6 +5475,8 @@ int agxw_g17_job_open_compute(struct agxw_g17_job *j, struct agxw_g17_boot *boot
                                const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
                                const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
 {
+    if (boot != NULL && boot->config.g16 != NULL)
+        return AGXW_G17_JOB_ERR_UNSUPPORTED;
     if (boot != NULL && boot->config.is_g15c != 0u)
         return agxw_g15_job_open_compute(j, boot, ops, gfx, vm, first, bytes);
     return job_open(j, boot, ops, gfx, vm, first, bytes, NULL, 1);
@@ -5488,6 +5494,8 @@ int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *bo
     if (job == NULL || boot == NULL || bundle == NULL || ops == NULL || ops->allocate == NULL ||
         !pb_blocks_valid(ops->pb_block_count) || gfx_data_view == NULL || expect == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    if (boot->config.g16 != NULL)
+        return AGXW_G17_JOB_ERR_UNSUPPORTED;
     if (job->attempted)
         return AGXW_G17_JOB_ERR_STATE; /* single-shot: a second job needs a reboot */
     memset(job, 0, sizeof(*job));

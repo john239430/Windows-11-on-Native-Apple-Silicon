@@ -1,0 +1,264 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * J715 (T8132, G16G, 25G83) single-ASC GPU firmware startup behind the agx3
+ * boot API. See agxw_g16_boot.h. The context publication follows
+ * agxw_g15_boot.c's write_context_locked (the same Peterson handoff lock, a
+ * G13..G16 constant), with ttb1 = 0 admitted: the agx16 client contexts run
+ * with an empty ttb1, measured on J715.
+ */
+#include <string.h>
+
+#include "agxw_agx3_boot.h"
+#include "agxw_g16_boot.h"
+
+#define HANDOFF_LOCK_AP 0x10u
+#define HANDOFF_LOCK_FW 0x11u
+#define HANDOFF_TURN 0x14u
+#define TTB_VALID UINT64_C(1)
+#define CONTEXT_MIN 1u
+#define CONTEXT_MAX 63u
+/* 20 ms, as the G15C handoff lock (wait class 1j). */
+#define WAIT_HANDOFF_LOCK_US 20000u
+
+static void enter(struct agxw_g17_boot *b, enum agxw_g17_stage stage)
+{
+    b->trace.stage = (uint32_t)stage;
+}
+
+static int fail(struct agxw_g17_boot *b, int status, uint64_t detail)
+{
+    if (b->trace.failed_stage == 0u) {
+        b->trace.failed_stage = b->trace.stage;
+        b->trace.status = status;
+        b->trace.detail = detail;
+    }
+    return status;
+}
+
+static uint64_t ticks(const struct agxw_g17_boot *b)
+{
+    return b->ops.counter != NULL ? b->ops.counter(b->ops.context) : 0u;
+}
+
+static void clean_poc(struct agxw_g17_boot *b, const void *ptr, size_t len)
+{
+    if (b->ops.clean_poc != NULL)
+        b->ops.clean_poc(b->ops.context, ptr, len);
+}
+
+static void barrier(struct agxw_g17_boot *b)
+{
+    b->ops.barrier(b->ops.context);
+}
+
+int agxw_g16_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
+                      const struct agxw_g17_boot_config *config)
+{
+    int status;
+
+    if (b == NULL || ops == NULL || config == NULL || config->g16 == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    if (b->attempted)
+        return AGXW_G17_BOOT_ERR_STATE;
+    b->attempted = 1u;
+    b->ops = *ops;
+    b->config = *config;
+    b->roles[0].window = AGXW_G17_WINDOW_GFX;
+    b->trace.magic = AGXW_G17_TRACE_MAGIC;
+    b->trace.version = AGXW_G17_TRACE_VERSION;
+    b->trace.size = (uint32_t)sizeof(b->trace);
+
+    enter(b, AGXW_G17_STAGE_ADMIT);
+    if (ops->read32 == NULL || ops->write32 == NULL || ops->barrier == NULL ||
+        ops->tlbi_all == NULL || ops->counter == NULL || ops->stall_us == NULL ||
+        config->g16->run == NULL || config->g16->poll == NULL || config->g16->stop == NULL)
+        return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT, 1u);
+    if (config->regions[AGXW_G17_REGION_HANDOFF].cpu == NULL ||
+        config->regions[AGXW_G17_REGION_HANDOFF].size < 0x4000u ||
+        config->regions[AGXW_G17_REGION_TTBS].cpu == NULL ||
+        config->regions[AGXW_G17_REGION_TTBS].size < 0x400u)
+        return fail(b, AGXW_G17_BOOT_ERR_REGION, 2u);
+    /* The counter's rate (the G15C/G17 admits measure it against QPC; the
+     * agx16 session times itself, so only the waits here use it). */
+    {
+        uint64_t hz = config->counter_hz;
+        uint32_t tpu = hz >= 1000000u ? (uint32_t)(hz / 1000000u) : 0u;
+        if (tpu == 0u || tpu > AGXW_G17_COUNTER_MAX_TICKS_PER_US)
+            return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT, 3u);
+        b->ticks_per_us = tpu;
+    }
+
+    /* Power, identity, UAT publication, RTKit, InitData READY and the
+     * scheduling-context registration: the KMD's agx16 session. It enters
+     * the stages itself so a failure names the step. */
+    status = config->g16->run(b);
+    if (status != 0) {
+        b->faulted = 1u;
+        return fail(b, status, b->trace.detail);
+    }
+    b->running = 1u;
+    enter(b, AGXW_G17_STAGE_RUNNING);
+    return 0;
+}
+
+int agxw_g16_boot_poll(struct agxw_g17_boot *b)
+{
+    if (b == NULL || !b->running || b->faulted)
+        return AGXW_G17_BOOT_ERR_STATE;
+    return b->config.g16->poll(b);
+}
+
+/* ---- TTBAT under the PPL handoff lock ------------------------------------------------- */
+
+static int handoff_lock(struct agxw_g17_boot *b)
+{
+    volatile uint8_t *h = b->config.regions[AGXW_G17_REGION_HANDOFF].cpu;
+    uint64_t start = ticks(b), iters = 0;
+
+    h[HANDOFF_LOCK_AP] = 1u;
+    clean_poc(b, (const void *)(h + HANDOFF_LOCK_AP), 8u);
+    barrier(b);
+    *(volatile uint32_t *)(h + HANDOFF_TURN) = 1u;
+    clean_poc(b, (const void *)(h + HANDOFF_LOCK_AP), 8u);
+    barrier(b);
+    while (h[HANDOFF_LOCK_FW] != 0u && *(volatile uint32_t *)(h + HANDOFF_TURN) == 1u) {
+        uint64_t now = ticks(b);
+        if ((now > start && now - start >= (uint64_t)WAIT_HANDOFF_LOCK_US * b->ticks_per_us) ||
+            iters++ >= 2000000u) {
+            h[HANDOFF_LOCK_AP] = 0u;
+            clean_poc(b, (const void *)(h + HANDOFF_LOCK_AP), 8u);
+            barrier(b);
+            return AGXW_G17_BOOT_ERR_TIMEOUT;
+        }
+        b->ops.stall_us(b->ops.context, 1u);
+    }
+    return 0;
+}
+
+static void handoff_unlock(struct agxw_g17_boot *b)
+{
+    volatile uint8_t *h = b->config.regions[AGXW_G17_REGION_HANDOFF].cpu;
+    barrier(b);
+    h[HANDOFF_LOCK_AP] = 0u;
+    clean_poc(b, (const void *)(h + HANDOFF_LOCK_AP), 8u);
+    barrier(b);
+}
+
+static int valid_context(uint32_t ctx, uint64_t ttb0, uint64_t ttb1, int allow_zero)
+{
+    if (ctx < CONTEXT_MIN || ctx > CONTEXT_MAX)
+        return 0;
+    if (allow_zero && ttb0 == 0u && ttb1 == 0u)
+        return 1;
+    if ((ttb0 & TTB_VALID) == 0u || (ttb0 >> 48) != ctx)
+        return 0;
+    if (ttb1 != 0u && ((ttb1 & TTB_VALID) == 0u || (ttb1 >> 48) != ctx))
+        return 0;
+    return 1;
+}
+
+static int write_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0, uint64_t ttb1,
+                         int require_empty)
+{
+    volatile uint8_t *ttbs = b->config.regions[AGXW_G17_REGION_TTBS].cpu;
+    volatile uint64_t *slot = (volatile uint64_t *)(ttbs + (size_t)ctx * 16u);
+    int st;
+
+    if (ttb0 == 0u && ttb1 == 0u && (b->job_contexts & (UINT64_C(1) << ctx)) != 0u)
+        return AGXW_G17_BOOT_ERR_BUSY;
+    if ((st = handoff_lock(b)) != 0)
+        return st;
+    if (require_empty && (slot[0] != 0u || slot[1] != 0u)) {
+        handoff_unlock(b);
+        return AGXW_G17_BOOT_ERR_BUSY;
+    }
+    slot[0] = ttb0;
+    slot[1] = ttb1;
+    clean_poc(b, (const void *)slot, 16u);
+    barrier(b);
+    handoff_unlock(b);
+    if (b->ops.tlbi_asid != NULL)
+        b->ops.tlbi_asid(b->ops.context, ctx);
+    else
+        b->ops.tlbi_all(b->ops.context);
+    return 0;
+}
+
+int agxw_g16_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
+                                  uint64_t ttb1)
+{
+    if (b == NULL || !b->running || b->faulted)
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (!valid_context(ctx, ttb0, ttb1, 0))
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    return write_context(b, ctx, ttb0, ttb1, 1);
+}
+
+int agxw_g16_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
+                                  uint64_t ttb1)
+{
+    if (b == NULL || !b->running || b->faulted)
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (!valid_context(ctx, ttb0, ttb1, 1))
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    return write_context(b, ctx, ttb0, ttb1, 0);
+}
+
+int agxw_g16_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
+                                   uint64_t ttb1)
+{
+    if (b == NULL || !b->running || b->faulted)
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (!valid_context(ctx, ttb0, ttb1, 0))
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    return write_context(b, ctx, ttb0, ttb1, 0);
+}
+
+/* ---- fault and stop ------------------------------------------------------------------- */
+
+void agxw_g16_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
+{
+    if (b == NULL)
+        return;
+    b->faulted = 1u;
+    b->running = 0u;
+    (void)fail(b, status, detail);
+    if (b->config.g16 != NULL && b->config.g16->stop != NULL)
+        b->config.g16->stop(b);
+}
+
+int agxw_g16_boot_stop_retained(struct agxw_g17_boot *b)
+{
+    if (b == NULL || b->config.g16 == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    b->running = 0u;
+    b->retained_stop = 1u;
+    b->config.g16->stop(b);
+    b->retained_stop = 2u;
+    if (b->ops.on_power_state != NULL)
+        b->ops.on_power_state(b->ops.context, 0u);
+    return 0;
+}
+
+void agxw_g16_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out)
+{
+    uint32_t control = 0, status = 0, power = 0;
+    if (out == NULL)
+        return;
+    memset(out, 0, sizeof(*out));
+    out->magic = AGXW_G17_STOPPED_MAGIC;
+    out->version = AGXW_G17_STOPPED_VERSION;
+    out->size = (uint32_t)sizeof(*out);
+    if (b == NULL || !b->faulted) {
+        out->flags = AGXW_G17_STOPPED_NOT_FAULTED;
+        return;
+    }
+    if (b->config.g16 != NULL && b->config.g16->read_asc != NULL)
+        b->config.g16->read_asc(b, &control, &status, &power);
+    out->cpu_control[0] = control;
+    out->cpu_status[0] = status;
+    out->power[1] = power;
+    /* The G17 slot/queue register list is not established for G16G: only the
+     * ASC and power words are read. */
+    out->flags = AGXW_G17_STOPPED_QUEUE_SKIPPED;
+}

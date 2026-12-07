@@ -1,0 +1,1238 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * agx16 session: the G16 25G83 bring-up sequence over agx16_platform_ops. Port of the
+ * hardware-validated tools/gpu_initdata_probe.py (aurora-silicon/linux g16/boot.rs start()/run(),
+ * uat.rs Window::bootstrap, channel.rs, engine.rs register_context()/prefix_compute(); GPL-2.0-only
+ * OR MIT, used under MIT).
+ */
+#include "agx16_session.h"
+#include "agx16_render.h"
+
+#define PAGE AGX16_PAGE
+#define ROUND_PAGE(x) (((x) + PAGE - 1) & ~(PAGE - 1))
+#define LEAF_NC 0x00c0000000000c8bull
+
+struct gdesc {
+   uint32_t size;
+   uint64_t pte;    /* 0: client-only, no firmware mapping */
+   uint64_t client; /* client GVA in AGX16_CLIENT_CTX, or 0 */
+   uint64_t lower;  /* context-0 lower GVA, or 0 */
+};
+
+#define CU_BASE 0x7001000000ull
+#define RU_BASE 0x7010000000ull       /* aurora client::render_base(0) */
+#define PASS_BASE 0x7020000000ull     /* aurora client::pass_base(0) */
+#define RENDER_LOWER 0x7000140000ull  /* pass slot 0 FS/TA work lower aliases (bootstrap window) */
+static const struct gdesc gdesc[G_COUNT] = {
+   [G_C_NOTIFIER] = {0x1000, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_C_THRESHOLD] = {24, AGX16_PTE_FW, 0, 0},
+   [G_C_JOB_LIST] = {0x18, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_C_QINFO] = {AGX16_QINFO_SIZE, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_C_QSTATE] = {AGX16_QSTATE_SIZE, AGX16_PTE_FW, 0, 0},
+   [G_C_USER_STAMP] = {8, AGX16_PTE_SHARED, 0, 0},
+   [G_TA_QINFO] = {AGX16_QINFO_SIZE, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_TA_QSTATE] = {AGX16_QSTATE_SIZE, AGX16_PTE_FW, 0, 0},
+   [G_TA_USER_STAMP] = {8, AGX16_PTE_SHARED, 0, 0},
+   [G_TA_FW_STAMP] = {8, AGX16_PTE_SHARED, 0, 0},
+   [G_FS_QINFO] = {AGX16_QINFO_SIZE, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_FS_QSTATE] = {AGX16_QSTATE_SIZE, AGX16_PTE_FW, 0, 0},
+   [G_FS_USER_STAMP] = {8, AGX16_PTE_SHARED, 0, 0},
+   [G_R_NOTIFIER] = {0x1000, AGX16_PTE_FW, 0, 0},
+   [G_R_FS_NOTIFIER] = {0x1000, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_R_THRESHOLD] = {24, AGX16_PTE_FW, 0, 0},
+   [G_TA_JOB_LIST] = {0x18, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_FS_JOB_LIST] = {0x18, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_LEGACY_EMPTY] = {0x40, AGX16_PTE_SHARED, 0, 0},
+   [G_REGISTRATION_BARRIER] = {AGX16_BARRIER_SIZE, AGX16_PTE_FW, 0, 0},
+   [G_SCHED_CTX] = {AGX16_SCHED_CTX_SIZE, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_C_FW_STAMP] = {8, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_C_RING] = {AGX16_QUEUE_CAP * 8, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_TA_RING] = {AGX16_QUEUE_CAP * 8, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_FS_FW_STAMP] = {8, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_FS_RING] = {AGX16_QUEUE_CAP * 8, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_CU_UMA_PAGE] = {0x200, AGX16_PTE_FW, 0, 0},
+   [G_CU_POOL] = {(uint32_t)AGX16_POOL_BYTES, AGX16_PTE_SHARED, CU_BASE, 0},
+   [G_CU_POOL_STATE] = {AGX16_FREELIST_BYTES, AGX16_PTE_SHARED, CU_BASE + 0x2000000, 0},
+   [G_CU_PAGE_LIST] = {0x4000, AGX16_PTE_SHARED, CU_BASE + 0x2020000, 0},
+   [G_CU_ITS] = {16, AGX16_PTE_SHARED, 0, 0},
+   [G_CU_PREEMPT] = {0x4000, AGX16_PTE_SHARED, CU_BASE + 0x2030000, 0},
+   [G_CU_CONTEXT_STORE] = {0x40000, AGX16_PTE_SHARED, CU_BASE + 0x2080000, 0},
+   [G_CU_AUX] = {0x4000, AGX16_PTE_SHARED, CU_BASE + 0x2040000, 0},
+   [G_CU_WORK] = {AGX16_WORK_SIZE, AGX16_PTE_FW_CACHED, 0, AGX16_WORK_PAGE},
+   [G_CU_SEQ] = {AGX16_SEQ_SIZE, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_CU_BARRIER] = {0x40 * 17, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_CDM_STREAM] = {0x4000, 0, AGX16_CDM_GVA, 0},
+   [G_USC_BASE_PAGE] = {0x4000, 0, AGX16_USC_WINDOW, 0},
+   [G_IOTO_PROGRAM] = {0x4000, 0, AGX16_USC_WINDOW + 0x20000, 0},
+   [G_CODE_CONTAINER] = {0x4000, 0, AGX16_USC_WINDOW + 0x40000, 0},
+   [G_OUT_BUFFER] = {0x4000, 0, AGX16_OUT_GVA, 0},
+   /* render allocator unit 0 (aurora client::render_base(0) layout) */
+   [G_RU_DESCRIPTOR] = {AGX16_UMA_DESCRIPTOR_SIZE, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_RU_SUBMITTED] = {8, AGX16_PTE_FW, 0, 0},
+   [G_RU_AUX] = {0x4000, AGX16_PTE_SHARED, RU_BASE + 0x2030000, 0},
+   [G_RU_POOL] = {(uint32_t)AGX16_POOL_BYTES, AGX16_PTE_SHARED, RU_BASE, 0},
+   [G_RU_STATE] = {AGX16_FREELIST_BYTES, AGX16_PTE_SHARED, RU_BASE + 0x2000000, 0},
+   [G_RU_LIST] = {0x4000, AGX16_PTE_SHARED, RU_BASE + 0x2020000, 0},
+   /* PB record set and heap (resources.rs PbRecordSet, pools.rs PoolSet) */
+   [G_PB_CACHED] = {AGX16_PB_CACHED_SIZE, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_PB_BLOCKS] = {AGX16_PB_BLOCK_LIST_SIZE, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_PB_PAGES] = {AGX16_PB_PAGE_LIST_SIZE, AGX16_PTE_SHARED, AGX16_PB_PAGES_GVA, 0},
+   [G_PB_NC] = {AGX16_PB_NC_SIZE, AGX16_PTE_FW, 0, 0},
+   [G_PB_HEAP] = {AGX16_PB_HEAP_BLOCKS * (uint32_t)AGX16_PB_BLOCK_BYTES, AGX16_PTE_SHARED, 0x70c0000000ull, 0},
+   /* render pass slot 0 (slots.rs PassSlot/PassCmds; client::pass_base(0) layout, the work
+    * images' lower aliases in the bootstrap window, TPC and tilemap 1 MiB each) */
+   [G_PS_FS_WORK] = {AGX16_FS_WORK_SIZE, AGX16_PTE_FW_CACHED, 0, RENDER_LOWER},
+   [G_PS_TA_WORK] = {AGX16_TA_WORK_SIZE, AGX16_PTE_FW_CACHED, 0, RENDER_LOWER + 0x4000},
+   [G_PS_TA_SEQ] = {0x1000, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_PS_FS_SEQ] = {0x1000, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_PS_BARRIERS] = {AGX16_RENDER_BARRIER_SIZE * 36, AGX16_PTE_FW_CACHED, 0, 0},
+   [G_PS_AUX] = {0x20000, AGX16_PTE_SHARED, PASS_BASE + 0x160000, 0},
+   [G_PS_PRE0] = {0x4000, AGX16_PTE_SHARED, PASS_BASE + 0x80000, 0},
+   [G_PS_PRE1] = {0x4000, AGX16_PTE_SHARED, PASS_BASE + 0xa0000, 0},
+   [G_PS_PRE2] = {0x4000, AGX16_PTE_SHARED, PASS_BASE + 0xc0000, 0},
+   [G_PS_TPC] = {0x100000, AGX16_PTE_SHARED, PASS_BASE + 0x400000, 0},
+   [G_PS_TILEMAP] = {0x100000, AGX16_PTE_SHARED, PASS_BASE + 0x1400000, 0},
+   [G_PS_HEAP] = {0x4000, AGX16_PTE_SHARED, PASS_BASE + 0x100000, 0},
+   [G_PS_SCENE_USER] = {0x10000, AGX16_PTE_SHARED, PASS_BASE + 0x120000, 0},
+   [G_PS_SCENE_LIST] = {AGX16_SCENE_LIST_SIZE, AGX16_PTE_SHARED, PASS_BASE + 0x180000, 0},
+   [G_PS_FS_SCRATCH] = {0x10000, AGX16_PTE_SHARED, PASS_BASE + 0x140000, 0},
+   [G_PS_TA_SCRATCH] = {0x10000, AGX16_PTE_SHARED, 0, 0},
+   [G_PS_SCENE] = {AGX16_SCENE_SIZE, AGX16_PTE_SHARED, 0, 0},
+   [G_PS_ITS] = {32, AGX16_PTE_SHARED, 0, 0},
+   [G_PS_UTS] = {32, AGX16_PTE_FW, 0, 0},
+};
+
+static bool render_object(int i) { return i >= G_RU_DESCRIPTOR && i < G_COUNT; }
+/* PB heap blocks of this session (aurora's 512 unless the platform asks for fewer). */
+static uint32_t pb_blocks(const struct agx16_session *s)
+{
+   return s->pb_heap_blocks && s->pb_heap_blocks <= AGX16_PB_MAX_BLOCKS ? s->pb_heap_blocks
+                                                                         : AGX16_PB_HEAP_BLOCKS;
+}
+static uint64_t gsize(const struct agx16_session *s, int i)
+{
+   return i == G_PB_HEAP ? pb_blocks(s) * AGX16_PB_BLOCK_BYTES : gdesc[i].size;
+}
+/* Objects too large to write back in full at prepare (zeroed by alloc; the GPU fills them). */
+static bool bulk_object(int i) { return i == G_CU_POOL || i == G_RU_POOL || i == G_PB_HEAP; }
+
+/* ---- small helpers ---------------------------------------------------------------------- */
+
+static int fw_send(struct agx16_session *s, uint8_t ep, uint64_t msg)
+{
+   return s->ops->send ? s->ops->send(s->ctx, ep, msg) : agx16_rtkit_send(s, ep, msg);
+}
+
+static int fw_recv(struct agx16_session *s, uint8_t *ep, uint64_t *msg)
+{
+   return s->ops->recv ? s->ops->recv(s->ctx, ep, msg) : agx16_rtkit_recv(s, ep, msg);
+}
+
+static void say(struct agx16_session *s, const char *what)
+{
+   if (s->ops->log)
+      s->ops->log(s->ctx, what);
+}
+
+static int fail(struct agx16_session *s, const char *why, int code)
+{
+   int i = 0;
+   for (; why[i] && i < (int)sizeof(s->why) - 1; i++)
+      s->why[i] = why[i];
+   s->why[i] = 0;
+   say(s, why);
+   return code;
+}
+
+static uint32_t o32(struct agx16_session *s, const struct agx16_obj *o, uint64_t off)
+{
+   s->ops->invalidate(s->ctx, o->cpu + (off & ~63ull), 64);
+   return agx16_get32(o->cpu, off);
+}
+
+static void w32(struct agx16_session *s, const struct agx16_obj *o, uint64_t off, uint32_t v)
+{
+   agx16_put32(o->cpu, off, v);
+   s->ops->clean(s->ctx, o->cpu + (off & ~63ull), 64);
+}
+
+static void wbytes(struct agx16_session *s, const struct agx16_obj *o, uint64_t off, const void *src, uint64_t n)
+{
+   agx16_memcpy(o->cpu + off, src, n);
+   s->ops->clean(s->ctx, o->cpu + off, n);
+}
+
+static int alloc_obj(struct agx16_session *s, struct agx16_obj *o, uint64_t size)
+{
+   o->size = size;
+   o->bytes = ROUND_PAGE(size);
+   return s->ops->alloc(s->ctx, o->bytes, &o->pa, &o->cpu);
+}
+
+static uint8_t *l3_table(struct agx16_session *s, uint64_t va)
+{
+   uint16_t index = (uint16_t)((va >> 25) & 2047);
+   for (int i = 0; i < s->l3_count; i++)
+      if (s->l3[i].index == index)
+         return s->l3[i].cpu;
+   if (s->l3_count == (int)(sizeof(s->l3) / sizeof(s->l3[0])))
+      return 0;
+   if (s->ops->alloc(s->ctx, PAGE, &s->l3[s->l3_count].pa, &s->l3[s->l3_count].cpu))
+      return 0;
+   s->l3[s->l3_count].index = index;
+   return s->l3[s->l3_count++].cpu;
+}
+
+static int map_host(struct agx16_session *s, uint64_t va, uint64_t pa, uint64_t bytes, uint64_t pte)
+{
+   if (((va & ((1ull << 42) - 1)) >> 36) != 2)
+      return -1;
+   for (uint64_t off = 0; off < bytes; off += PAGE) {
+      uint8_t *t = l3_table(s, va + off);
+      if (!t)
+         return -2;
+      uint64_t i2 = ((va + off) >> 14) & 2047;
+      if (agx16_get32(t, i2 * 8) || agx16_get32(t, i2 * 8 + 4))
+         return -3;
+      agx16_put64(t, i2 * 8, ((pa + off) & AGX16_PA_MASK) | pte);
+   }
+   return 0;
+}
+
+static uint8_t *client_table(struct agx16_session *s, uint32_t key, uint8_t *parent, uint64_t index)
+{
+   for (int i = 0; i < s->ctab_count; i++)
+      if (s->ctab[i].key == key)
+         return s->ctab[i].cpu;
+   if (s->ctab_count == (int)(sizeof(s->ctab) / sizeof(s->ctab[0])))
+      return 0;
+   int n = s->ctab_count;
+   if (s->ops->alloc(s->ctx, PAGE, &s->ctab[n].pa, &s->ctab[n].cpu))
+      return 0;
+   s->ctab[n].key = key;
+   s->ctab_count++;
+   agx16_put64(parent, index * 8, s->ctab[n].pa | 3);
+   return s->ctab[n].cpu;
+}
+
+static int map_client(struct agx16_session *s, uint64_t gva, uint64_t pa, uint64_t bytes)
+{
+   for (uint64_t off = 0; off < bytes; off += PAGE) {
+      uint64_t v = gva + off;
+      uint64_t i0 = (v >> 36) & 63, i1 = (v >> 25) & 2047, i2 = (v >> 14) & 2047;
+      uint8_t *l2 = client_table(s, 0x80000000u | (uint32_t)i0, s->client_root.cpu, i0);
+      uint8_t *l3 = l2 ? client_table(s, (uint32_t)(i0 << 16 | i1), l2, i1) : 0;
+      if (!l3)
+         return -1;
+      if (agx16_get32(l3, i2 * 8) || agx16_get32(l3, i2 * 8 + 4))
+         return -2;
+      agx16_put64(l3, i2 * 8, ((pa + off) & AGX16_PA_MASK) | LEAF_NC);
+   }
+   return 0;
+}
+
+static int lower_map(struct agx16_session *s, uint64_t gva, uint64_t pa, uint64_t bytes)
+{
+   for (uint64_t off = 0; off < bytes; off += PAGE) {
+      uint64_t v = gva + off;
+      if ((v >> 25) != (AGX16_BOOTSTRAP_START >> 25))
+         return -1;
+      agx16_put64(s->lower_l3.cpu, ((v >> 14) & 2047) * 8, ((pa + off) & AGX16_PA_MASK) | AGX16_PTE_LOWER);
+   }
+   return 0;
+}
+
+/* ---- prepare ------------------------------------------------------------------------------ */
+
+int agx16_session_prepare(struct agx16_session *s, const struct agx16_job_blobs *job)
+{
+   struct agx16_layout *lay = &s->lay;
+   agx16_layout_build(lay);
+   for (int i = 0; i < G_COUNT; i++) {
+      struct agx16_obj *o = &s->g[i];
+      agx16_memset(o, 0, sizeof(*o));
+      if (render_object(i) && !s->render)
+         continue;
+      o->pte = gdesc[i].pte;
+      o->client = gdesc[i].client;
+      o->lower = gdesc[i].lower;
+      o->va = gdesc[i].pte ? agx16_layout_alloc(lay, gsize(s, i)) : 0;
+   }
+   /* backing */
+   for (int i = 0; i < AGX16_OBJECT_COUNT; i++) {
+      if (alloc_obj(s, &s->obj[i], agx16_object_size[i]))
+         return fail(s, "agx16: object allocation failed", -10);
+      s->obj[i].va = lay->object[i].va;
+      s->obj[i].pte = lay->object[i].pte;
+      s->obj[i].lower = lay->object[i].lower;
+   }
+   for (int c = 0; c < AGX16_CHANNELS; c++) {
+      if (alloc_obj(s, &s->chan_state[c], AGX16_STATE_SIZE) ||
+          alloc_obj(s, &s->chan_ring[c], AGX16_CHANNEL_RING_SIZE))
+         return fail(s, "agx16: channel allocation failed", -11);
+      s->chan_state[c].va = lay->channel[c].state_va;
+      s->chan_ring[c].va = lay->channel[c].ring_va;
+      s->chan_state[c].pte = AGX16_PTE_FW;
+      s->chan_ring[c].pte = AGX16_PTE_FW_CACHED;
+   }
+   for (int i = 0; i < G_COUNT; i++)
+      if (!(render_object(i) && !s->render) && alloc_obj(s, &s->g[i], gsize(s, i)))
+         return fail(s, "agx16: graph allocation failed", -12);
+   /* host window */
+   int rc = 0;
+   for (int i = 0; i < AGX16_OBJECT_COUNT && !rc; i++)
+      rc = map_host(s, s->obj[i].va, s->obj[i].pa, s->obj[i].bytes, s->obj[i].pte);
+   for (int c = 0; c < AGX16_CHANNELS && !rc; c++) {
+      rc = map_host(s, s->chan_state[c].va, s->chan_state[c].pa, s->chan_state[c].bytes, AGX16_PTE_FW);
+      if (!rc)
+         rc = map_host(s, s->chan_ring[c].va, s->chan_ring[c].pa, s->chan_ring[c].bytes, AGX16_PTE_FW_CACHED);
+   }
+   for (int m = 0; m < lay->mmio_count && !rc; m++) {
+      const struct agx16_mmio_span *sp = &lay->mmio[m];
+      rc = map_host(s, sp->va, sp->scratch ? s->r.sgx + AGX16_SCRATCH_REGISTER : sp->pa, sp->size, sp->pte);
+   }
+   for (int i = 0; i < G_COUNT && !rc; i++)
+      if (s->g[i].pte && s->g[i].bytes)
+         rc = map_host(s, s->g[i].va, s->g[i].pa, s->g[i].bytes, s->g[i].pte);
+   if (rc)
+      return fail(s, "agx16: host-window mapping failed", -13);
+   /* context-0 lower tree */
+   if (alloc_obj(s, &s->lower_root, PAGE) || alloc_obj(s, &s->lower_l2, PAGE) ||
+       alloc_obj(s, &s->lower_l3, PAGE))
+      return fail(s, "agx16: lower tree allocation failed", -14);
+   agx16_put64(s->lower_root.cpu, ((AGX16_BOOTSTRAP_START >> 36) & 63) * 8, s->lower_l2.pa | 3);
+   agx16_put64(s->lower_l2.cpu, ((AGX16_BOOTSTRAP_START >> 25) & 2047) * 8, s->lower_l3.pa | 3);
+   rc = lower_map(s, AGX16_BOOTSTRAP_START, s->obj[AGX16_UMA].pa, PAGE);
+   rc |= lower_map(s, AGX16_BOOTSTRAP_START + 0x8000, s->obj[AGX16_PARAMETER].pa, PAGE);
+   rc |= lower_map(s, AGX16_WORK_PAGE, s->g[G_CU_WORK].pa, s->g[G_CU_WORK].bytes);
+   if (s->render) {
+      rc |= lower_map(s, s->g[G_PS_FS_WORK].lower, s->g[G_PS_FS_WORK].pa, s->g[G_PS_FS_WORK].bytes);
+      rc |= lower_map(s, s->g[G_PS_TA_WORK].lower, s->g[G_PS_TA_WORK].pa, s->g[G_PS_TA_WORK].bytes);
+   }
+   if (rc)
+      return fail(s, "agx16: lower alias outside the bootstrap table", -15);
+   /* client context tree */
+   if (alloc_obj(s, &s->client_root, PAGE))
+      return fail(s, "agx16: client root allocation failed", -16);
+   for (int i = 0; i < G_COUNT && !rc; i++)
+      if (s->g[i].client && s->g[i].bytes)
+         rc = map_client(s, s->g[i].client, s->g[i].pa, s->g[i].bytes);
+   if (rc)
+      return fail(s, "agx16: client mapping failed", -17);
+
+   /* InitData */
+   struct agx16_initdata_input in;
+   agx16_memset(&in, 0, sizeof(in));
+   for (int i = 0; i < AGX16_OBJECT_COUNT; i++)
+      in.va[i] = s->obj[i].va;
+   for (int c = 0; c < AGX16_CHANNELS; c++) {
+      in.channel_state[c] = s->chan_state[c].va;
+      in.channel_ring[c] = s->chan_ring[c].va;
+   }
+   agx16_memcpy(in.loader_va, lay->loader_va, sizeof(in.loader_va));
+   in.scratch = lay->scratch_va;
+   in.perf = s->perf;
+   in.power_sample_clks = s->power_sample_clks;
+   in.progress_recovery = 1;
+   uint8_t *objects[AGX16_OBJECT_COUNT];
+   for (int i = 0; i < AGX16_OBJECT_COUNT; i++)
+      objects[i] = s->obj[i].cpu;
+   if (agx16_initdata_encode(objects, &in))
+      return fail(s, "agx16: InitData encoding refused its inputs", -18);
+   agx16_loader_bytes(s->obj[AGX16_MAIN].cpu, s->loader);
+   s->root_va = s->obj[AGX16_ROOT].va;
+
+   /* the job's user bytes */
+   if (job && job->cdm_stream) {
+      wbytes(s, &s->g[G_USC_BASE_PAGE], 0, job->usc_base_page, job->usc_base_page_len);
+      wbytes(s, &s->g[G_IOTO_PROGRAM], 0, job->ioto_program, job->ioto_program_len);
+      wbytes(s, &s->g[G_CODE_CONTAINER], 0, job->code_container, job->code_container_len);
+      wbytes(s, &s->g[G_CDM_STREAM], 0, job->cdm_stream, job->cdm_stream_len);
+   } else {
+      uint8_t carrier[8];
+      agx16_put32(carrier, 0, agx16_cdm_barrier(5));
+      agx16_put32(carrier, 4, AGX16_CDM_TERMINATE);
+      wbytes(s, &s->g[G_CDM_STREAM], 0, carrier, 8);
+   }
+   agx16_memset(s->g[G_OUT_BUFFER].cpu, 0xaa, 0x400);
+
+   /* everything to the point of coherency */
+   for (int i = 0; i < AGX16_OBJECT_COUNT; i++)
+      s->ops->clean(s->ctx, s->obj[i].cpu, s->obj[i].bytes);
+   for (int c = 0; c < AGX16_CHANNELS; c++) {
+      s->ops->clean(s->ctx, s->chan_state[c].cpu, s->chan_state[c].bytes);
+      s->ops->clean(s->ctx, s->chan_ring[c].cpu, s->chan_ring[c].bytes);
+   }
+   for (int i = 0; i < G_COUNT; i++)
+      if (s->g[i].bytes)
+         s->ops->clean(s->ctx, s->g[i].cpu, bulk_object(i) ? PAGE : s->g[i].bytes);
+   for (int i = 0; i < s->l3_count; i++)
+      s->ops->clean(s->ctx, s->l3[i].cpu, PAGE);
+   for (int i = 0; i < s->ctab_count; i++)
+      s->ops->clean(s->ctx, s->ctab[i].cpu, PAGE);
+   s->ops->clean(s->ctx, s->client_root.cpu, PAGE);
+   s->ops->clean(s->ctx, s->lower_root.cpu, PAGE);
+   s->ops->clean(s->ctx, s->lower_l2.cpu, PAGE);
+   s->ops->clean(s->ctx, s->lower_l3.cpu, PAGE);
+   return 0;
+}
+
+/* ---- publish ------------------------------------------------------------------------------ */
+
+int agx16_session_publish(struct agx16_session *s)
+{
+   uint8_t *h = s->ops->ram(s->ctx, s->r.handoff, PAGE);
+   uint8_t *l2 = s->ops->ram(s->ctx, s->r.shared_l2, PAGE);
+   uint8_t *root = s->ops->ram(s->ctx, s->r.tables, PAGE);
+   uint8_t *ttbat = s->ops->ram(s->ctx, s->r.ttbat, PAGE);
+   if (!h || !l2 || !root || !ttbat)
+      return fail(s, "agx16: reserved regions not mapped", -20);
+   s->ops->invalidate(s->ctx, h, PAGE);
+   uint64_t fw_magic = (uint64_t)agx16_get32(h, 8) | (uint64_t)agx16_get32(h, 12) << 32;
+   agx16_put64(h, 0, AGX16_PPL_MAGIC_25G83);
+   agx16_put32(h, 0x18, 0xffff);
+   if (fw_magic != AGX16_PPL_MAGIC_25G83)
+      h[0x638] = 1;
+   agx16_memset(h + 0x20, 0, 65 * 3 * 8);
+   agx16_put64(h, 0x640, 0);
+   s->ops->clean(s->ctx, h, PAGE);
+   for (int i = 0; i < s->l3_count; i++)
+      agx16_put64(l2, s->l3[i].index * 8u, s->l3[i].pa | 3);
+   s->ops->clean(s->ctx, l2, PAGE);
+   agx16_put64(root, 2 * 8, s->r.shared_l2 | 3);
+   s->ops->clean(s->ctx, root, 64);
+   agx16_put64(ttbat, 0, s->lower_root.pa | 1);
+   agx16_put64(ttbat, 8, s->r.tables | 1);
+   agx16_put64(ttbat, AGX16_CLIENT_CTX * 16, s->client_root.pa | 1 | ((uint64_t)AGX16_CLIENT_CTX << 48));
+   agx16_put64(ttbat, AGX16_CLIENT_CTX * 16 + 8, 0);
+   s->ops->clean(s->ctx, ttbat, PAGE);
+   s->ops->invalidate(s->ctx, ttbat, 64);
+   if (agx16_get32(ttbat, 0) != (uint32_t)(s->lower_root.pa | 1) ||
+       agx16_get32(ttbat, 8) != (uint32_t)(s->r.tables | 1))
+      return fail(s, "agx16: TTBAT read-back mismatch", -21);
+   return 0;
+}
+
+/* ---- rings -------------------------------------------------------------------------------- */
+
+static void drain_simple(struct agx16_session *s, const struct agx16_obj *st, const struct agx16_obj *ring,
+                         uint32_t slots, bool events)
+{
+   uint32_t write = o32(s, st, AGX16_STATE_WRITE), read = o32(s, st, AGX16_STATE_READ);
+   if (write >= slots || read >= slots)
+      return;
+   uint32_t n = 0;
+   while (read != write) {
+      if (events) {
+         s->ops->invalidate(s->ctx, ring->cpu + read * AGX16_EVENT_RECORD, AGX16_EVENT_RECORD);
+         for (int i = 0; i < 18; i++)
+            s->last_event[i] = agx16_get32(ring->cpu, read * AGX16_EVENT_RECORD + i * 4);
+         s->events++;
+      }
+      read = (read + 1) % slots;
+      n++;
+   }
+   if (n)
+      w32(s, st, AGX16_STATE_READ, read);
+}
+
+static void drain_logs(struct agx16_session *s)
+{
+   const struct agx16_obj *st = &s->obj[AGX16_LOG_STATE], *ent = &s->obj[AGX16_LOG_ENTRIES],
+                          *dat = &s->obj[AGX16_LOG_DATA];
+   for (uint32_t t = 0; t < AGX16_LOG_RINGS; t++) {
+      uint32_t read = o32(s, st, t * 0x30 + AGX16_STATE_READ), write = o32(s, st, t * 0x30 + AGX16_STATE_WRITE);
+      if (read >= AGX16_RING_SLOTS || write >= AGX16_RING_SLOTS)
+         continue;
+      while (read != write) {
+         uint64_t e = (t * AGX16_RING_SLOTS + read) * AGX16_EVENT_RECORD;
+         s->ops->invalidate(s->ctx, ent->cpu + e, AGX16_EVENT_RECORD);
+         uint32_t slot = agx16_get32(ent->cpu, e + 8);
+         uint64_t po = (t * AGX16_RING_SLOTS + (slot & 255)) * AGX16_LOG_PAYLOAD;
+         s->ops->invalidate(s->ctx, dat->cpu + po, AGX16_LOG_PAYLOAD);
+         char line[0xd0];
+         int n = 0;
+         line[n++] = 'f'; line[n++] = 'w'; line[n++] = ':'; line[n++] = ' ';
+         for (int i = 0; i < 0xc0 && dat->cpu[po + 0x10 + i] && dat->cpu[po + 0x10 + i] != '\n'; i++)
+            line[n++] = (char)dat->cpu[po + 0x10 + i];
+         line[n] = 0;
+         say(s, line);
+         s->fwlog_lines++;
+         read = (read + 1) % AGX16_RING_SLOTS;
+         w32(s, st, t * 0x30 + AGX16_STATE_READ, read);
+      }
+   }
+}
+
+int agx16_session_service(struct agx16_session *s)
+{
+   uint8_t ep;
+   uint64_t msg;
+   int r;
+   while ((r = fw_recv(s, &ep, &msg)) > 0)
+      if (ep == AGX16_EP_FIRMWARE && msg == AGX16_MSG_RING_SERVICE)
+         s->ring_service++;
+   if (r < 0)
+      return fail(s, "agx16: firmware crashed", -30);
+   drain_simple(s, &s->obj[AGX16_EVENT_STATE], &s->obj[AGX16_EVENT_DATA], AGX16_RING_SLOTS, true);
+   drain_simple(s, &s->obj[AGX16_STATISTICS_STATE], &s->obj[AGX16_STATISTICS_DATA], AGX16_RING_SLOTS, false);
+   drain_logs(s);
+   drain_simple(s, &s->obj[AGX16_KTRACE_STATE], &s->obj[AGX16_KTRACE_DATA], AGX16_TRACE_SLOTS, false);
+   return 0;
+}
+
+/* ---- READY -------------------------------------------------------------------------------- */
+
+static int set_generation(struct agx16_session *s, uint32_t v)
+{
+   s->ops->wr32(s->ctx, s->r.sgx + AGX16_SCRATCH_REGISTER, v);
+   return s->ops->rd32(s->ctx, s->r.sgx + AGX16_SCRATCH_REGISTER) == v ? 0 : -1;
+}
+
+static int wait_boot_control(struct agx16_session *s, uint32_t target, uint32_t timeout_ms)
+{
+   const struct agx16_obj *d = &s->obj[AGX16_DEVCTRL_STATE];
+   uint64_t start = s->ops->now_us(s->ctx), stable = 0;
+   for (;;) {
+      if (agx16_session_service(s))
+         return -30;
+      uint32_t ready = o32(s, &s->obj[AGX16_CONTROL], AGX16_CONTROL_READY);
+      uint32_t read = o32(s, d, AGX16_STATE_READ), done = o32(s, d, AGX16_STATE_COMPLETION),
+               write = o32(s, d, AGX16_STATE_WRITE);
+      if (ready > 1 || read + 1 < target || read > target || done + 1 < target || done > target ||
+          write != target)
+         return fail(s, "agx16: unexpected boot-control indices", -31);
+      uint64_t now = s->ops->now_us(s->ctx);
+      if (ready == 1 && read == target && done == target) {
+         if (!stable)
+            stable = now;
+         if (now - stable >= 50000)
+            return 0;
+      } else {
+         stable = 0;
+      }
+      if (now - start > (uint64_t)timeout_ms * 1000)
+         return fail(s, "agx16: boot control not retired in time", -32);
+      s->ops->udelay(s->ctx, 1000);
+   }
+}
+
+static int devctl_submit(struct agx16_session *s, uint32_t opcode, uint32_t arg0)
+{
+   const struct agx16_obj *d = &s->obj[AGX16_DEVCTRL_STATE];
+   uint32_t producer = s->devctl_producer, next = (producer + 1) % AGX16_RING_SLOTS;
+   uint64_t start = s->ops->now_us(s->ctx);
+   while (o32(s, d, AGX16_STATE_READ) != producer) {
+      if (agx16_session_service(s))
+         return -30;
+      if (s->ops->now_us(s->ctx) - start > 2000000)
+         return fail(s, "agx16: earlier device-control record not consumed", -33);
+      s->ops->udelay(s->ctx, 1000);
+   }
+   uint8_t rec[AGX16_DEVCTL_RECORD];
+   agx16_devctl_record(rec, opcode, arg0);
+   wbytes(s, &s->obj[AGX16_DEVCTRL_RING], producer * AGX16_DEVCTL_RECORD, rec, sizeof(rec));
+   if (set_generation(s, next))
+      return fail(s, "agx16: generation write not taken", -34);
+   w32(s, d, AGX16_STATE_WRITE, next);
+   s->devctl_producer = next;
+   fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_DEVCTL);
+   start = s->ops->now_us(s->ctx);
+   for (;;) {
+      if (agx16_session_service(s))
+         return -30;
+      if (o32(s, d, AGX16_STATE_READ) == next && o32(s, d, AGX16_STATE_COMPLETION) == next)
+         return 0;
+      uint32_t phase = o32(s, &s->obj[AGX16_FIRMWARE_DATA], AGX16_FD_PHASE);
+      if (phase == 1 || phase == 3)
+         return fail(s, "agx16: firmware halted awaiting a control", -35);
+      if (s->ops->now_us(s->ctx) - start > 2000000)
+         return fail(s, "agx16: control not completed", -36);
+      s->ops->udelay(s->ctx, 1000);
+   }
+}
+
+int agx16_session_ready(struct agx16_session *s)
+{
+   int boot = s->ops->fw_boot ? s->ops->fw_boot(s->ctx) : agx16_rtkit_boot(s);
+   if (boot)
+      return fail(s, "agx16: firmware did not boot over RTKit", -40 * 100 + boot);
+   for (int i = 0; i < 10; i++) {
+      s->ops->udelay(s->ctx, 10000);
+      if (agx16_session_service(s))
+         return -30;
+   }
+   const struct agx16_obj *d = &s->obj[AGX16_DEVCTRL_STATE];
+   if (set_generation(s, 0))
+      return fail(s, "agx16: generation 0 not taken", -41);
+   if (o32(s, d, AGX16_STATE_READ) || o32(s, d, AGX16_STATE_COMPLETION) || o32(s, d, AGX16_STATE_WRITE))
+      return fail(s, "agx16: device-control ring not idle", -42);
+   uint8_t nop[AGX16_DEVCTL_RECORD];
+   agx16_devctl_record(nop, AGX16_DEVCTL_NOP, 0);
+   wbytes(s, &s->obj[AGX16_DEVCTRL_RING], 0, nop, sizeof(nop));
+   if (set_generation(s, 1))
+      return fail(s, "agx16: generation 1 not taken", -43);
+   w32(s, d, AGX16_STATE_WRITE, 1);
+   s->devctl_producer = 1;
+   uint8_t *table = s->ops->ram(s->ctx, s->r.data_pa + AGX16_LOADER_TABLE_DATA_OFFSET, sizeof(s->loader));
+   if (!table)
+      return fail(s, "agx16: firmware DATA not mapped", -44);
+   for (int pass = 0; pass < 2; pass++) {
+      s->ops->invalidate(s->ctx, table, sizeof(s->loader));
+      for (unsigned i = 0; i < sizeof(s->loader); i++)
+         if (table[i])
+            return fail(s, "agx16: loader table area not empty", -45);
+   }
+   agx16_memcpy(table, s->loader, sizeof(s->loader));
+   s->ops->clean(s->ctx, table, sizeof(s->loader));
+   fw_send(s, AGX16_EP_FIRMWARE, AGX16_MSG_INITDATA | (s->root_va & AGX16_INITDATA_ADDR_MASK));
+   fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_DEVCTL_INIT);
+   int rc;
+   if ((rc = wait_boot_control(s, 1, 5000)))
+      return rc;
+   if ((rc = devctl_submit(s, AGX16_DEVCTL_IMPORT_GLOBALS, 0)) || (rc = wait_boot_control(s, 2, 5000)))
+      return rc;
+   const struct agx16_obj *fd = &s->obj[AGX16_FIRMWARE_DATA];
+   if (o32(s, fd, AGX16_FD_SCHEDULER))
+      return fail(s, "agx16: scheduler word set after IMPORT_GLOBALS", -46);
+   w32(s, fd, AGX16_FD_SCHEDULER, 1);
+   w32(s, &s->obj[AGX16_GLOBALS], AGX16_GLOBALS_IDLE_POWER_OFF, 0); /* 25G83 holds the GPU on */
+   if ((rc = devctl_submit(s, AGX16_DEVCTL_IDLE_POWER_OFF, 0)) || (rc = wait_boot_control(s, 3, 2000)))
+      return rc;
+   fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_RECEIVE);
+   for (int i = 0; i < 10; i++) {
+      s->ops->udelay(s->ctx, 10000);
+      if (agx16_session_service(s))
+         return -30;
+      if (o32(s, &s->obj[AGX16_CONTROL], AGX16_CONTROL_READY) != 1)
+         return fail(s, "agx16: READY dropped after the receive doorbell", -47);
+   }
+   if (o32(s, d, AGX16_STATE_READ) != 3 || o32(s, d, AGX16_STATE_COMPLETION) != 3 ||
+       o32(s, d, AGX16_STATE_WRITE) != 3 || o32(s, fd, AGX16_FD_SCHEDULER))
+      return fail(s, "agx16: boot controls not settled", -48);
+   say(s, "agx16: firmware READY");
+   return 0;
+}
+
+/* ---- register ---------------------------------------------------------------------------- */
+
+static int post_channel(struct agx16_session *s, int ch, uint64_t qinfo, uint16_t head, uint8_t event,
+                        uint8_t new_queue, uint64_t stamp)
+{
+   uint8_t rec[AGX16_CHANNEL_RECORD];
+   uint32_t p = s->producer[ch];
+   agx16_submit_record(rec, stamp, qinfo, (uint32_t)ch, head, event, new_queue);
+   wbytes(s, &s->chan_ring[ch], p * AGX16_CHANNEL_RECORD, rec, sizeof(rec));
+   s->producer[ch] = (p + 1) % AGX16_RING_SLOTS;
+   w32(s, &s->chan_state[ch], AGX16_STATE_WRITE, s->producer[ch]);
+   return fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_CHANNEL(ch));
+}
+
+int agx16_session_register(struct agx16_session *s, uint32_t *context_word)
+{
+   struct agx16_obj *g = s->g;
+   uint8_t b[0x118];
+   /* graph images (aurora init_graphs: compute pipe 0, then render pair 0) */
+   agx16_context_image(b);
+   wbytes(s, &g[G_SCHED_CTX], 0, b, AGX16_SCHED_CTX_SIZE);
+   for (int e = 0; e < 3; e++) {
+      agx16_notifier_image(b, g[G_C_THRESHOLD].va + e * 8, 1);
+      wbytes(s, &g[G_C_NOTIFIER], e * 0x200, b, AGX16_NOTIFIER_SIZE);
+   }
+   agx16_put64(b, 0, g[G_C_THRESHOLD].va);
+   wbytes(s, &g[G_C_NOTIFIER], 0x400, b, 8);
+   agx16_put64(b, 0, g[G_C_JOB_LIST].va);
+   wbytes(s, &g[G_C_JOB_LIST], 8, b, 8);
+   agx16_queue_image(b, g[G_C_QSTATE].va, g[G_C_RING].va, g[G_C_JOB_LIST].va, g[G_C_QINFO].va, g[G_SCHED_CTX].va);
+   wbytes(s, &g[G_C_QINFO], 0, b, 0xb4);
+   w32(s, &g[G_C_QSTATE], AGX16_QSTATE_CAP, AGX16_QUEUE_CAP);
+   agx16_put64(b, 0, 1);
+   wbytes(s, &g[G_C_THRESHOLD], 0, b, 8);
+   static const int pages[2] = {G_R_NOTIFIER, G_R_FS_NOTIFIER};
+   for (int pg = 0; pg < 2; pg++)
+      for (int e = 0; e < 3; e++) {
+         agx16_notifier_image(b, g[G_R_THRESHOLD].va + e * 8, 1);
+         wbytes(s, &g[pages[pg]], e * 0x200, b, AGX16_NOTIFIER_SIZE);
+      }
+   static const int q[2][4] = {{G_TA_QINFO, G_TA_QSTATE, G_TA_RING, G_TA_JOB_LIST},
+                               {G_FS_QINFO, G_FS_QSTATE, G_FS_RING, G_FS_JOB_LIST}};
+   for (int e = 0; e < 2; e++) {
+      agx16_put64(b, 0, g[q[e][3]].va);
+      wbytes(s, &g[q[e][3]], 8, b, 8);
+      agx16_queue_image(b, g[q[e][1]].va, g[q[e][2]].va, g[q[e][3]].va, g[q[e][0]].va, g[G_SCHED_CTX].va);
+      wbytes(s, &g[q[e][0]], 0, b, 0xb4);
+      w32(s, &g[q[e][1]], AGX16_QSTATE_CAP, AGX16_QUEUE_CAP);
+      agx16_put64(b, 0, 2);
+      wbytes(s, &g[G_R_THRESHOLD], e * 8, b, 8);
+   }
+   agx16_registration_barrier(b, g[G_LEGACY_EMPTY].va);
+   wbytes(s, &g[G_REGISTRATION_BARRIER], 0, b, AGX16_BARRIER_SIZE);
+   if (o32(s, &g[G_TA_QSTATE], AGX16_QSTATE_READ) || o32(s, &g[G_TA_QSTATE], AGX16_QSTATE_WRITE) ||
+       (o32(s, &g[G_SCHED_CTX], 0) & 0xffffff) != 0x00ffff ||
+       o32(s, &s->chan_state[AGX16_CH_TA], AGX16_STATE_READ) || s->producer[AGX16_CH_TA])
+      return fail(s, "agx16: TA queue not idle before registration", -50);
+   agx16_put64(b, 0, g[G_REGISTRATION_BARRIER].va);
+   wbytes(s, &g[G_TA_RING], 0, b, 8);
+   w32(s, &g[G_TA_QSTATE], AGX16_QSTATE_WRITE, 1);
+   post_channel(s, AGX16_CH_TA, g[G_TA_QINFO].va, 1, 0, 1, s->ops->now_us(s->ctx));
+   uint64_t start = s->ops->now_us(s->ctx), stable = 0;
+   for (;;) {
+      if (agx16_session_service(s))
+         return -30;
+      uint32_t c0 = o32(s, &g[G_SCHED_CTX], 0);
+      bool ok = agx16_context_registered(c0) && o32(s, &g[G_TA_QSTATE], AGX16_QSTATE_READ) == 1 &&
+                o32(s, &g[G_TA_QSTATE], AGX16_QSTATE_WRITE) == 1 &&
+                o32(s, &s->chan_state[AGX16_CH_TA], AGX16_STATE_READ) == 1 &&
+                o32(s, &s->chan_state[AGX16_CH_TA], AGX16_STATE_COMPLETION) == 1;
+      uint64_t now = s->ops->now_us(s->ctx);
+      if (ok) {
+         if (!stable)
+            stable = now;
+         if (now - stable >= 50000) {
+            *context_word = c0;
+            say(s, "agx16: scheduling context registered");
+            return 0;
+         }
+      } else {
+         stable = 0;
+      }
+      if (now - start > 2000000) {
+         *context_word = c0;
+         return fail(s, "agx16: scheduling context not registered", -51);
+      }
+      s->ops->udelay(s->ctx, 1000);
+   }
+}
+
+int agx16_session_map(struct agx16_session *s, uint64_t gva, uint64_t pa, uint64_t bytes)
+{
+   /* The client tree's root covers 64 x 64 GiB (bits 41..36): 0 .. 2^42, the USC window at 2^40
+    * included. */
+   if ((gva | pa | bytes) & (PAGE - 1) || !bytes || (gva >> 42) || ((gva + bytes - 1) >> 42))
+      return fail(s, "agx16: map range not 16 KiB aligned or outside the client space", -70);
+   if (map_client(s, gva, pa, bytes))
+      return fail(s, "agx16: map collides with a mapping or ran out of tables", -71);
+   /* the new table pages (zeroed by alloc) and every table that gained an entry */
+   for (int i = 0; i < s->ctab_count; i++)
+      s->ops->clean(s->ctx, s->ctab[i].cpu, PAGE);
+   s->ops->clean(s->ctx, s->client_root.cpu, PAGE);
+   return 0;
+}
+
+/* ---- the job's user bytes, between jobs -------------------------------------------------------- */
+
+int agx16_session_load_job(struct agx16_session *s, const struct agx16_job_blobs *job)
+{
+   static const int obj[4] = {G_USC_BASE_PAGE, G_IOTO_PROGRAM, G_CODE_CONTAINER, G_CDM_STREAM};
+   const uint8_t *src[4] = {job->usc_base_page, job->ioto_program, job->code_container, job->cdm_stream};
+   const uint32_t len[4] = {job->usc_base_page_len, job->ioto_program_len, job->code_container_len,
+                            job->cdm_stream_len};
+   for (int i = 0; i < 4; i++)
+      if (!src[i] || !len[i] || len[i] > s->g[obj[i]].size)
+         return fail(s, "agx16: job blob missing or larger than its object", -65);
+   /* only while compute pipe 0 is idle: every posted job retired */
+   if (o32(s, &s->g[G_C_QSTATE], AGX16_QSTATE_READ) != s->c_jobs % AGX16_QUEUE_CAP ||
+       o32(s, &s->g[G_C_FW_STAMP], 0) != agx16_stamp(s->c_jobs))
+      return fail(s, "agx16: job load while compute pipe 0 is busy", -66);
+   for (int i = 0; i < 4; i++) {
+      agx16_memset(s->g[obj[i]].cpu, 0, s->g[obj[i]].size);
+      agx16_memcpy(s->g[obj[i]].cpu, src[i], len[i]);
+      s->ops->clean(s->ctx, s->g[obj[i]].cpu, s->g[obj[i]].size);
+   }
+   return 0;
+}
+
+/* ---- compute ------------------------------------------------------------------------------ */
+
+static int compute_submit(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end, const uint64_t (*att)[2],
+                          unsigned n_att, uint64_t usc_base, uint32_t ctx, uint32_t *its_ticks);
+
+int agx16_session_compute(struct agx16_session *s, uint64_t usc_base, uint32_t *its_ticks)
+{
+   struct agx16_obj *g = s->g;
+   /* the stream's length: up to and including its terminate word */
+   uint32_t len = 0;
+   s->ops->invalidate(s->ctx, g[G_CDM_STREAM].cpu, 0x100);
+   for (uint32_t off = 0; off < 0x100; off += 4)
+      if (agx16_get32(g[G_CDM_STREAM].cpu, off) == AGX16_CDM_TERMINATE) {
+         len = off + 4;
+         break;
+      }
+   if (!len)
+      return fail(s, "agx16: compute stream has no terminate", -60);
+   return compute_submit(s, AGX16_CDM_GVA, AGX16_CDM_GVA + len, 0, 0, usc_base, AGX16_CLIENT_CTX, its_ticks);
+}
+
+int agx16_session_compute_cmd(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end,
+                              const uint64_t (*att)[2], unsigned n_att, uint64_t usc_base, uint32_t ctx,
+                              uint32_t *its_ticks)
+{
+   return compute_submit(s, cdm_base, cdm_end, att, n_att, usc_base, ctx ? ctx : AGX16_CLIENT_CTX, its_ticks);
+}
+
+/* One compute job on pipe 0 (aurora engine.rs rules for job n), retired before returning. */
+static int compute_submit(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end, const uint64_t (*att)[2],
+                          unsigned n_att, uint64_t usc_base, uint32_t ctx, uint32_t *its_ticks)
+{
+   struct agx16_obj *g = s->g;
+   if (!g[G_CU_WORK].cpu || !g[G_CU_SEQ].cpu || !g[G_CU_UMA_PAGE].cpu)
+      return fail(s, "agx16: session prepared without compute objects", -80);
+   const uint32_t n = s->c_jobs + 1;            /* this job's ordinal on compute pipe 0 */
+   const uint32_t slot = (n - 1) % AGX16_QUEUE_CAP, head = n % AGX16_QUEUE_CAP;
+   const uint64_t counter_va = g[G_CU_UMA_PAGE].va + 0x100;
+   if (n == 1) {
+      /* A fresh unit: its UMA manager descriptor and pool; later jobs leave both to the firmware. */
+      uint8_t b[AGX16_UMA_DESCRIPTOR_SIZE];
+      agx16_uma_manager_image(b, g[G_CU_WORK].va, AGX16_COMPUTE_UMA_SLOT, g[G_CU_POOL_STATE].client,
+                              g[G_CU_PAGE_LIST].client, counter_va);
+      wbytes(s, &g[G_CU_UMA_PAGE], 0, b, sizeof(b));
+      agx16_uma_pool_freelist(g[G_CU_POOL_STATE].cpu, g[G_CU_POOL].client);
+      s->ops->clean(s->ctx, g[G_CU_POOL_STATE].cpu, AGX16_FREELIST_BYTES);
+      agx16_uma_pool_table(g[G_CU_PAGE_LIST].cpu, g[G_CU_POOL].client);
+      s->ops->clean(s->ctx, g[G_CU_PAGE_LIST].cpu, 0x4000);
+   }
+   struct agx16_compute_refs r = {
+      .notifier = g[G_C_NOTIFIER].va + 0x400, .qinfo = g[G_C_QINFO].va,
+      .user_stamp = g[G_C_USER_STAMP].va, .fw_stamp = g[G_C_FW_STAMP].va, .work = g[G_CU_WORK].va,
+      .work_gva = AGX16_WORK_PAGE, .seq = g[G_CU_SEQ].va, .descriptor_fw = g[G_CU_UMA_PAGE].va,
+      .preempt_gva = g[G_CU_PREEMPT].client, .its = g[G_CU_ITS].va,
+      .stats_fw = s->obj[AGX16_ACTIVITY_COMPUTE].va, .auxiliary_fw = g[G_CU_AUX].va,
+      .auxiliary_gva = g[G_CU_AUX].client, .context_store_gva = g[G_CU_CONTEXT_STORE].client,
+      .counter_fw = counter_va, .pool_state_gva = g[G_CU_POOL_STATE].client,
+      .page_list_gva = g[G_CU_PAGE_LIST].client, .usc_base = usc_base,
+      .record_fw = g[G_C_NOTIFIER].va + 0x400, .binding_generation = 1,
+      .uma_slot = AGX16_COMPUTE_UMA_SLOT, .event = AGX16_COMPUTE_EVENT,
+      .command_id = ((uint64_t)(n - 1) << 32) | 1, .compute_index = n - 1, .work_818 = 0,
+      .target_stamp = agx16_stamp(n), .submitted = n,
+   };
+   static uint8_t work[AGX16_WORK_SIZE], seq[AGX16_SEQ_SIZE];
+   const uint64_t ts[2] = {0, 0};
+   if (agx16_compute_encode_att(&r, cdm_base, cdm_end, att, n_att, ctx, 1, ts, work, seq))
+      return fail(s, "agx16: compute encoding refused its inputs", -61);
+   wbytes(s, &g[G_CU_SEQ], 0, seq, AGX16_SEQ_SIZE);
+   if (n == 1) {
+      wbytes(s, &g[G_CU_WORK], 0, work, AGX16_BODY_ACTIVE_END);
+   } else {
+      /* Same unit, previous job retired: the static notifier (0xc00..0xd18) and tail
+       * (0xee0..0xf08) stay in place; rewrite the active head and the body before the
+       * embedded microsequence only (aurora: HEAD_ACTIVE_SIZE, BODY_ACTIVE_START..SEQ_EMBEDDED). */
+      wbytes(s, &g[G_CU_WORK], 0, work, 0x180);
+      wbytes(s, &g[G_CU_WORK], 0x720, work + 0x720, 0x900 - 0x720);
+   }
+   if (o32(s, &g[G_C_QSTATE], AGX16_QSTATE_READ) != slot || o32(s, &g[G_C_QSTATE], AGX16_QSTATE_WRITE) != slot ||
+       o32(s, &s->chan_state[AGX16_CH_COMPUTE], AGX16_STATE_READ) != s->producer[AGX16_CH_COMPUTE])
+      return fail(s, "agx16: compute pipe 0 not idle", -62);
+   uint8_t v[8];
+   agx16_put64(v, 0, g[G_CU_WORK].va);
+   wbytes(s, &g[G_C_RING], slot * 8, v, 8);
+   agx16_put64(v, 0, n);
+   wbytes(s, &g[G_CU_UMA_PAGE], 0x100, v, 8); /* private UMA counter: the submission count */
+   w32(s, &g[G_C_THRESHOLD], 0, n);
+   w32(s, &g[G_C_QSTATE], AGX16_QSTATE_WRITE, head);
+   post_channel(s, AGX16_CH_COMPUTE, g[G_C_QINFO].va, head, AGX16_COMPUTE_EVENT, n == 1, s->ops->now_us(s->ctx));
+   const uint32_t target = agx16_stamp(n);
+   uint64_t start = s->ops->now_us(s->ctx), stable = 0;
+   for (;;) {
+      if (agx16_session_service(s))
+         return -30;
+      bool ok = o32(s, &g[G_C_USER_STAMP], 0) == target && o32(s, &g[G_C_FW_STAMP], 0) == target &&
+                o32(s, &g[G_C_QSTATE], AGX16_QSTATE_READ) == head &&
+                o32(s, &s->chan_state[AGX16_CH_COMPUTE], AGX16_STATE_COMPLETION) == s->producer[AGX16_CH_COMPUTE];
+      uint64_t now = s->ops->now_us(s->ctx);
+      if (ok) {
+         if (!stable)
+            stable = now;
+         /* the first job proves the pipe with a long settle; later jobs only need the stamps */
+         if (now - stable >= (n == 1 ? 50000u : s->settle_us ? s->settle_us : 1000u)) {
+            s->ops->invalidate(s->ctx, g[G_CU_ITS].cpu, 16);
+            *its_ticks = agx16_get32(g[G_CU_ITS].cpu, 8) - agx16_get32(g[G_CU_ITS].cpu, 0);
+            s->c_jobs = n;
+            say(s, "agx16: compute job retired");
+            return 0;
+         }
+      } else {
+         stable = 0;
+      }
+      uint32_t phase = o32(s, &s->obj[AGX16_FIRMWARE_DATA], AGX16_FD_PHASE);
+      if (phase == 1 || phase == 3)
+         return fail(s, "agx16: firmware halted for recovery during the compute job", -63);
+      if (now - start > 3000000)
+         return fail(s, "agx16: compute job not retired", -64);
+      s->ops->udelay(s->ctx, n > 1 && s->poll_us ? s->poll_us : 1000);
+   }
+}
+
+/* ---- render ------------------------------------------------------------------------------- */
+
+/* A channel record and its WRITE advance, without the doorbell (aurora Channels::post). */
+static void post_record(struct agx16_session *s, int ch, uint64_t qinfo, uint16_t head, uint8_t event,
+                        uint8_t new_queue, uint64_t stamp)
+{
+   uint8_t rec[AGX16_CHANNEL_RECORD];
+   uint32_t p = s->producer[ch];
+   agx16_submit_record(rec, stamp, qinfo, (uint32_t)ch, head, event, new_queue);
+   wbytes(s, &s->chan_ring[ch], p * AGX16_CHANNEL_RECORD, rec, sizeof(rec));
+   s->producer[ch] = (p + 1) % AGX16_RING_SLOTS;
+   w32(s, &s->chan_state[ch], AGX16_STATE_WRITE, s->producer[ch]);
+}
+
+static void w64(struct agx16_session *s, const struct agx16_obj *o, uint64_t off, uint64_t v)
+{
+   uint8_t b[8];
+   agx16_put64(b, 0, v);
+   wbytes(s, o, off, b, 8);
+}
+
+static void render_status(struct agx16_session *s, struct agx16_render_status *st, uint32_t target)
+{
+   struct agx16_obj *g = s->g;
+   st->target = target;
+   st->ta_stamp = o32(s, &g[G_TA_USER_STAMP], 0);
+   st->fs_stamp = o32(s, &g[G_FS_USER_STAMP], 0);
+   st->ta_fw_stamp = o32(s, &g[G_TA_FW_STAMP], 0);
+   st->fs_fw_stamp = o32(s, &g[G_FS_FW_STAMP], 0);
+   st->ta_read = o32(s, &g[G_TA_QSTATE], AGX16_QSTATE_READ);
+   st->ta_write = o32(s, &g[G_TA_QSTATE], AGX16_QSTATE_WRITE);
+   st->fs_read = o32(s, &g[G_FS_QSTATE], AGX16_QSTATE_READ);
+   st->fs_write = o32(s, &g[G_FS_QSTATE], AGX16_QSTATE_WRITE);
+   st->phase = o32(s, &s->obj[AGX16_FIRMWARE_DATA], AGX16_FD_PHASE);
+}
+
+int agx16_render_check(const struct agx16_cmd_render *cmd, unsigned n_vertex_att, unsigned n_fragment_att)
+{
+   if (!cmd->width_px || !cmd->height_px || !cmd->layers || cmd->layers > 1 ||
+       (cmd->samples != 1 && cmd->samples != 2 && cmd->samples != 4) ||
+       (cmd->utile_width_px != 16 && cmd->utile_width_px != 32) ||
+       (cmd->utile_height_px != 16 && cmd->utile_height_px != 32) ||
+       n_vertex_att > 16 || n_fragment_att > 16)
+      return -82;
+   return 0;
+}
+
+int agx16_session_render(struct agx16_session *s, const struct agx16_cmd_render *cmd,
+                         const struct agx16_attachment *vertex_att, unsigned n_vertex_att,
+                         const struct agx16_attachment *fragment_att, unsigned n_fragment_att,
+                         uint64_t usc_base, struct agx16_render_status *st)
+{
+   struct agx16_obj *g = s->g;
+   agx16_memset(st, 0, sizeof(*st));
+   if (!s->render || !g[G_PS_TA_WORK].cpu)
+      return fail(s, "agx16: session prepared without render objects", -80);
+   /* A first render installs the allocator unit and a fresh PB epoch (InitBM). A later one, after
+    * the previous retired, reuses both as aurora does for the same VM's retired epoch of the slot
+    * (pools.rs reusable_for_mask_mode: no InitBM) and the pass slot's clean same-VM reuse
+    * (slots.rs claim_pass_in, PassSlot::scrub_clean; full work false). */
+   const bool first = s->r_draws == 0;
+   if (agx16_render_check(cmd, n_vertex_att, n_fragment_att))
+      return fail(s, "agx16: render geometry outside what agx16 handles", -82);
+
+   /* aurora prefix_render, member 0, render pair 0, no prior render, fresh PB epoch */
+   const uint32_t pair_draw = s->r_draws + 1, draw = pair_draw;
+   const uint32_t target = agx16_stamp(pair_draw), k = 0;
+   const uint32_t ctx = s->client_ctx ? s->client_ctx : AGX16_CLIENT_CTX;
+   const uint32_t heap_blocks = pb_blocks(s);
+   const uint64_t heap = g[G_PB_HEAP].client;
+
+   if (first) {
+   /* render allocator unit 0 (pools.rs Allocator::new_at + slots.rs init_uma_pool) */
+   agx16_uma_pool_freelist(g[G_RU_STATE].cpu, g[G_RU_POOL].client);
+   s->ops->clean(s->ctx, g[G_RU_STATE].cpu, AGX16_FREELIST_BYTES);
+   agx16_uma_pool_table(g[G_RU_LIST].cpu, g[G_RU_POOL].client);
+   s->ops->clean(s->ctx, g[G_RU_LIST].cpu, 0x4000);
+   uint8_t d[AGX16_UMA_DESCRIPTOR_SIZE];
+   agx16_render_uma_manager_image(d, g[G_RU_DESCRIPTOR].va, AGX16_RENDER_UMA_SLOT + k,
+                                  g[G_RU_STATE].client, g[G_RU_LIST].client, g[G_RU_SUBMITTED].va);
+   wbytes(s, &g[G_RU_DESCRIPTOR], 0, d, sizeof(d));
+
+   /* PB epoch on slot k (pools.rs PbEpoch::prepare_with_scs_for) */
+   for (uint32_t i = 0; i < heap_blocks * AGX16_PB_PAGES_PER_BLOCK; i++)
+      agx16_put32(g[G_PB_PAGES].cpu, 4 * i, agx16_pb_page_record(heap, i));
+   s->ops->clean(s->ctx, g[G_PB_PAGES].cpu, AGX16_PB_PAGE_LIST_SIZE);
+   for (uint32_t b = 0; b < heap_blocks; b++)
+      agx16_put64(g[G_PB_BLOCKS].cpu, 8 * b, agx16_pb_block_record(heap, b));
+   s->ops->clean(s->ctx, g[G_PB_BLOCKS].cpu, AGX16_PB_BLOCK_LIST_SIZE);
+   w32(s, &g[G_PB_NC], 0, agx16_pb_posted_blocks(heap_blocks));
+   w32(s, &g[G_PB_NC], 4, agx16_pb_posted_blocks(heap_blocks));
+   w64(s, &g[G_PB_NC], 0x100, 1);
+   uint8_t m[AGX16_PB_MANAGER_SIZE];
+   agx16_pb_manager_image(m, k, g[G_PB_PAGES].va, g[G_PB_PAGES].client, g[G_PB_BLOCKS].va,
+                          g[G_PB_NC].va, g[G_PB_NC].va + 0x100, heap_blocks);
+   wbytes(s, &g[G_PB_CACHED], k * AGX16_PB_MANAGER_STRIDE, m, sizeof(m));
+   } else {
+      /* clean same-VM reuse: zero the tilemap span and heap header the last render dirtied */
+      if (s->r_tilemap_dirty) {
+         agx16_memset(g[G_PS_TILEMAP].cpu, 0, s->r_tilemap_dirty);
+         s->ops->clean(s->ctx, g[G_PS_TILEMAP].cpu, s->r_tilemap_dirty);
+      }
+      if (s->r_heap_dirty) {
+         agx16_memset(g[G_PS_HEAP].cpu, 0, s->r_heap_dirty);
+         s->ops->clean(s->ctx, g[G_PS_HEAP].cpu, s->r_heap_dirty);
+      }
+   }
+
+   /* refs (engine.rs render_refs, pools.rs Allocator::refs) */
+   const uint64_t pb_mgr = g[G_PB_CACHED].va + k * AGX16_PB_MANAGER_STRIDE;
+   const struct agx16_render_refs r = {
+      .notifier = g[G_R_NOTIFIER].va,
+      .fs_notifier = g[G_R_FS_NOTIFIER].va,
+      .legacy_empty = g[G_LEGACY_EMPTY].va,
+      .qinfo = {g[G_TA_QINFO].va, g[G_FS_QINFO].va},
+      .user_stamp = {g[G_TA_USER_STAMP].va, g[G_FS_USER_STAMP].va},
+      .fw_stamp = {g[G_TA_FW_STAMP].va, g[G_FS_FW_STAMP].va},
+      .uma_mgr = {g[G_RU_DESCRIPTOR].va, g[G_RU_DESCRIPTOR].va},
+      .uma_aux = {g[G_RU_AUX].va + 0x100, g[G_RU_AUX].va + 0x200},
+      .uma_gpu = g[G_RU_AUX].client,
+      .pb_mgr = pb_mgr,
+      .scene_list = 0,
+      .mgr_misc = g[G_PB_NC].va + 0x200,
+      .pb_init_blocks = heap_blocks,
+      .parameter_id = k,
+      .generation = 1,
+      .activity = {s->obj[AGX16_ACTIVITY_TILER].va + 4, s->obj[AGX16_ACTIVITY_FRAGMENT].va + 8},
+      .counter = {2ull * draw, 2ull * draw - 1},
+      .uma_submitted = s->r_submitted + 2,
+      .uuid = draw + 1,
+      .usc_base = usc_base,
+      .event = {AGX16_TA_EVENT, AGX16_FS_EVENT},
+   };
+   const struct agx16_pass_refs p = {
+      .ta_work = g[G_PS_TA_WORK].va,
+      .ta_work_gva = g[G_PS_TA_WORK].lower,
+      .fs_work = g[G_PS_FS_WORK].va,
+      .fs_work_gva = g[G_PS_FS_WORK].lower,
+      .ta_seq = g[G_PS_TA_SEQ].va,
+      .fs_seq = g[G_PS_FS_SEQ].va,
+      .scene = g[G_PS_SCENE].va,
+      .tpc_gva = g[G_PS_TPC].client,
+      .tpc_fw = g[G_PS_TPC].va,
+      .tilemap_gva = g[G_PS_TILEMAP].client,
+      .heap_gva = g[G_PS_HEAP].client,
+      .scene_user_gva = g[G_PS_SCENE_USER].client,
+      .scene_list = g[G_PS_SCENE_LIST].client,
+      .scratch_fw = g[G_PS_SCENE_USER].va,
+      .pre_gva = {g[G_PS_PRE0].client, g[G_PS_PRE1].client, g[G_PS_PRE2].client},
+      .fs_scratch_gva = g[G_PS_FS_SCRATCH].client,
+      .aux_gva = g[G_PS_AUX].client,
+      .its = g[G_PS_ITS].va,
+      .ta_scratch = g[G_PS_TA_SCRATCH].va,
+   };
+   struct agx16_geometry geo;
+   agx16_render_geometry(&geo, cmd, p.heap_gva, 1, 16);
+   if (geo.tpc_bytes > g[G_PS_TPC].size || geo.tilemap_bytes > g[G_PS_TILEMAP].size)
+      return fail(s, "agx16: render geometry needs more TPC or tilemap than pass slot 0 has", -83);
+
+   /* encode (full work: first use of the pass slot), in heap scratch (no large statics: aura's
+    * image size is bounded) */
+   if (!s->rscratch) {
+      uint64_t pa;
+      if (s->ops->alloc(s->ctx, 0x8000, &pa, &s->rscratch))
+         return fail(s, "agx16: render scratch allocation failed", -87);
+   }
+   uint8_t *ta = s->rscratch, *fs = ta + 0x1000, *tq = fs + 0x1000, *fq = tq + 0x400;
+   uint8_t *scene = s->rscratch + 0x4000;
+   const uint64_t no_ts[4] = {0, 0, 0, 0};
+   agx16_encode_ta(&r, &p, cmd, no_ts, ctx, target, &geo, ta, tq);
+   agx16_encode_fs(&r, &p, cmd, no_ts, ctx, usc_base, target, &geo, fs, fq, AGX16_FS_SEQ_SIZE);
+   agx16_render_attachments(tq, 0, AGX16_TA_FINALIZE, vertex_att, n_vertex_att);
+   agx16_render_attachments(fq, 1, AGX16_FS_FINALIZE, fragment_att, n_fragment_att);
+   if (first) {
+      agx16_fill_scene(&r, &p, scene, AGX16_SCENE_SIZE);
+      agx16_scene_render(&r, &p, no_ts, ctx, target, true, scene);
+      wbytes(s, &g[G_PS_TA_WORK], 0, ta, AGX16_TA_WORK_SIZE);
+      wbytes(s, &g[G_PS_FS_WORK], 0, fs, AGX16_FS_WORK_SIZE);
+      wbytes(s, &g[G_PS_SCENE], 0, scene, AGX16_SCENE_SIZE);
+   } else {
+      /* prefix_render with full_work false: the work images' active head and tail, and the
+       * scene's header, cleared middle, prefix (no InitBM), submitted count and timestamp cells */
+      wbytes(s, &g[G_PS_TA_WORK], 0, ta, AGX16_TA_HEAD_ACTIVE);
+      wbytes(s, &g[G_PS_TA_WORK], AGX16_TA_TAIL_ACTIVE, ta + AGX16_TA_TAIL_ACTIVE,
+             AGX16_TA_WORK_SIZE - AGX16_TA_TAIL_ACTIVE);
+      wbytes(s, &g[G_PS_FS_WORK], 0, fs, AGX16_FS_HEAD_ACTIVE);
+      wbytes(s, &g[G_PS_FS_WORK], AGX16_FS_TAIL_ACTIVE, fs + AGX16_FS_TAIL_ACTIVE,
+             AGX16_FS_WORK_SIZE - AGX16_FS_TAIL_ACTIVE);
+      agx16_memset(scene, 0, 0x800);
+      agx16_fill_scene(&r, &p, scene, 0x800);         /* its first 0x80 bytes are encode::scene */
+      agx16_scene_render(&r, &p, no_ts, ctx, target, false, scene); /* prefix: barrier at +0x340 */
+      wbytes(s, &g[G_PS_SCENE], 0, scene, 0x80);
+      wbytes(s, &g[G_PS_SCENE], 0x80, scene + 0x80, 0x280);  /* fill(0x80, 0, 0x280) */
+      wbytes(s, &g[G_PS_SCENE], 0x300, scene + 0x300, 0x80); /* scene_prefix */
+      w64(s, &g[G_PS_SCENE], 0x500, r.uma_submitted);
+      agx16_memset(scene + 0x600, 0, 0x40);
+      wbytes(s, &g[G_PS_SCENE], 0x600, scene + 0x600, 0x40);
+   }
+   wbytes(s, &g[G_PS_TA_SEQ], 0, tq, AGX16_TA_SEQ_SIZE);
+   wbytes(s, &g[G_PS_FS_SEQ], 0, fq, AGX16_FS_SEQ_SIZE);
+
+   /* the queues must be idle: TA holds the registration barrier (slot 0), FS is unused */
+   const uint32_t ta0 = o32(s, &g[G_TA_QSTATE], AGX16_QSTATE_WRITE);
+   const uint32_t fs0 = o32(s, &g[G_FS_QSTATE], AGX16_QSTATE_WRITE);
+   if (o32(s, &g[G_TA_QSTATE], AGX16_QSTATE_READ) != ta0 || o32(s, &g[G_FS_QSTATE], AGX16_QSTATE_READ) != fs0 ||
+       o32(s, &s->chan_state[AGX16_CH_TA], AGX16_STATE_READ) != s->producer[AGX16_CH_TA] ||
+       o32(s, &s->chan_state[AGX16_CH_FS], AGX16_STATE_READ) != s->producer[AGX16_CH_FS])
+      return fail(s, "agx16: render pair 0 not idle", -84);
+   uint32_t ta_head = ta0, fs_head = fs0;
+
+   /* TA ring: InitBM (fresh PB only), then the TA work */
+   uint8_t rec[AGX16_RENDER_BARRIER_SIZE];
+   if (first) {
+      agx16_initbm(rec, ctx, r.parameter_id, pb_mgr, target);
+      wbytes(s, &g[G_PB_CACHED], AGX16_PB_INITBM_OFF, rec, AGX16_INITBM_SIZE);
+      w64(s, &g[G_TA_RING], 8 * ta_head, g[G_PB_CACHED].va + AGX16_PB_INITBM_OFF);
+      ta_head = (ta_head + 1) % AGX16_QUEUE_CAP;
+   }
+   /* FS ring: the paired fragment's own TA dependency, then the FS work */
+   agx16_render_barrier(rec, r.fw_stamp[0], target, r.event[0], target, AGX16_BARRIER_STAMP);
+   wbytes(s, &g[G_PS_BARRIERS], 0, rec, AGX16_RENDER_BARRIER_SIZE);
+   w64(s, &g[G_TA_RING], 8 * ta_head, g[G_PS_TA_WORK].va);
+   ta_head = (ta_head + 1) % AGX16_QUEUE_CAP;
+   w64(s, &g[G_FS_RING], 8 * fs_head, g[G_PS_BARRIERS].va);
+   fs_head = (fs_head + 1) % AGX16_QUEUE_CAP;
+   w64(s, &g[G_FS_RING], 8 * fs_head, g[G_PS_FS_WORK].va);
+   fs_head = (fs_head + 1) % AGX16_QUEUE_CAP;
+
+   /* publish (publish_prefix_body): submitted counter, thresholds, producers, records, doorbells */
+   w64(s, &g[G_RU_SUBMITTED], 0, r.uma_submitted);
+   w32(s, &g[G_R_THRESHOLD], 0, pair_draw);
+   w32(s, &g[G_R_THRESHOLD], 8, pair_draw);
+   w32(s, &g[G_TA_QSTATE], AGX16_QSTATE_WRITE, ta_head);
+   w32(s, &g[G_FS_QSTATE], AGX16_QSTATE_WRITE, fs_head);
+   const uint64_t now = s->ops->now_us(s->ctx);
+   post_record(s, AGX16_CH_FS, g[G_FS_QINFO].va, (uint16_t)fs_head, AGX16_FS_EVENT, first, now);
+   post_record(s, AGX16_CH_TA, g[G_TA_QINFO].va, (uint16_t)ta_head, AGX16_TA_EVENT, 0, now);
+   fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_CHANNEL(AGX16_CH_FS));
+   fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_CHANNEL(AGX16_CH_TA));
+
+   /* completion: both service stamps and firmware stamps at target, both queues consumed */
+   const uint64_t start = s->ops->now_us(s->ctx);
+   uint64_t stable = 0;
+   for (;;) {
+      if (agx16_session_service(s))
+         return -30;
+      render_status(s, st, target);
+      const uint64_t t = s->ops->now_us(s->ctx);
+      st->elapsed_us = (uint32_t)(t - start);
+      const bool ok = st->ta_stamp == target && st->fs_stamp == target && st->ta_fw_stamp == target &&
+                      st->fs_fw_stamp == target && st->ta_read == ta_head && st->fs_read == fs_head &&
+                      o32(s, &s->chan_state[AGX16_CH_TA], AGX16_STATE_COMPLETION) == s->producer[AGX16_CH_TA] &&
+                      o32(s, &s->chan_state[AGX16_CH_FS], AGX16_STATE_COMPLETION) == s->producer[AGX16_CH_FS];
+      if (ok) {
+         if (!stable)
+            stable = t;
+         if (t - stable >= (first ? 50000u : s->settle_us ? s->settle_us : 1000u)) {
+            s->r_draws = pair_draw;
+            s->r_submitted = r.uma_submitted;
+            s->r_tilemap_dirty = geo.tilemap_bytes;
+            s->r_heap_dirty = cmd->layers > 1 ? 0x1000 : 0x200;
+            say(s, "agx16: render retired");
+            return 0;
+         }
+      } else {
+         stable = 0;
+      }
+      if (st->phase == 1 || st->phase == 3)
+         return fail(s, "agx16: firmware halted for recovery during the render", -85);
+      if (t - start > 3000000)
+         return fail(s, "agx16: render not retired", -86);
+      s->ops->udelay(s->ctx, !first && s->poll_us ? s->poll_us : 1000);
+   }
+}
+
+/* ---- a captured render as one package (see agx16_session.h) --------------------------------- */
+
+static uint64_t g64(const uint8_t *b, uint64_t off)
+{
+   return (uint64_t)agx16_get32(b, off) | (uint64_t)agx16_get32(b, off + 4) << 32;
+}
+
+int agx16_session_run_package(struct agx16_session *s, const uint8_t *pkg, uint64_t len,
+                              struct agx16_render_status *st, const uint8_t **target,
+                              uint64_t *target_bytes)
+{
+   enum { HDR = 6 * 8 + 320, ATT = 24, MAP = 32, BACK = 16, MAX_MAPS = 64, MAX_BACKS = 64 };
+   *target = 0;
+   *target_bytes = 0;
+   if (len < HDR || g64(pkg, 0) != AGX16_RPKG_MAGIC)
+      return fail(s, "agx16: not a render package", -95);
+   const uint64_t n_maps = g64(pkg, 8), n_backs = g64(pkg, 16), n_vatt = g64(pkg, 24);
+   const uint64_t n_fatt = g64(pkg, 32), usc_base = g64(pkg, 40);
+   if (n_maps > MAX_MAPS || n_backs > MAX_BACKS || n_vatt > 16 || n_fatt > 16 || !n_fatt)
+      return fail(s, "agx16: render package counts out of range", -96);
+   const uint64_t att_off = HDR, map_off = att_off + (n_vatt + n_fatt) * ATT;
+   const uint64_t back_off = map_off + n_maps * MAP, end = back_off + n_backs * BACK;
+   if (end > len)
+      return fail(s, "agx16: render package truncated", -97);
+   struct agx16_cmd_render cmd;
+   agx16_memcpy(&cmd, pkg + 48, sizeof(cmd));
+   struct agx16_attachment att[32];
+   agx16_memcpy(att, pkg + att_off, (n_vatt + n_fatt) * ATT);
+   uint64_t pa[MAX_BACKS];
+   uint8_t *cpu[MAX_BACKS];
+   const bool replay = s->pkg_backings != 0;
+   if (replay) {
+      /* the same layout again: new bytes into the installed backings, no mapping */
+      if (n_backs != s->pkg_backings)
+         return fail(s, "agx16: replayed render package has another layout", -103);
+      for (uint64_t b = 0; b < n_backs; b++) {
+         const uint64_t size = g64(pkg, back_off + b * BACK), data = g64(pkg, back_off + b * BACK + 8);
+         if (size != s->pkg_size[b] || data > len || size > len - data)
+            return fail(s, "agx16: replayed render package has another layout", -103);
+         agx16_memcpy(s->pkg_cpu[b], pkg + data, size);
+         s->ops->clean(s->ctx, s->pkg_cpu[b], size);
+         cpu[b] = s->pkg_cpu[b];
+         pa[b] = 0;
+      }
+   }
+   for (uint64_t b = 0; b < n_backs && !replay; b++) {
+      const uint64_t size = g64(pkg, back_off + b * BACK), data = g64(pkg, back_off + b * BACK + 8);
+      if (!size || (size & (PAGE - 1)) || data > len || size > len - data)
+         return fail(s, "agx16: render package backing out of range", -98);
+      bool usc = false;
+      for (uint64_t m = 0; m < n_maps; m++)
+         usc |= g64(pkg, map_off + m * MAP + 16) == b && g64(pkg, map_off + m * MAP) == AGX16_USC_WINDOW;
+      if (usc) {
+         if (size != PAGE || !s->g[G_USC_BASE_PAGE].cpu)
+            return fail(s, "agx16: the USC window's backing is not one page", -99);
+         pa[b] = s->g[G_USC_BASE_PAGE].pa;
+         cpu[b] = s->g[G_USC_BASE_PAGE].cpu;
+      } else if (s->ops->alloc(s->ctx, size, &pa[b], &cpu[b])) {
+         return fail(s, "agx16: render package backing allocation failed", -100);
+      }
+      agx16_memcpy(cpu[b], pkg + data, size);
+      s->ops->clean(s->ctx, cpu[b], size);
+   }
+   for (uint64_t m = 0; m < n_maps && !replay; m++) {
+      const uint64_t va = g64(pkg, map_off + m * MAP), size = g64(pkg, map_off + m * MAP + 8);
+      const uint64_t b = g64(pkg, map_off + m * MAP + 16), off = g64(pkg, map_off + m * MAP + 24);
+      if (b >= n_backs || (off & (PAGE - 1)) || off + size > g64(pkg, back_off + b * BACK))
+         return fail(s, "agx16: render package mapping out of range", -101);
+      if (va == AGX16_USC_WINDOW)
+         continue; /* already the session's USC base page mapping */
+      int rc = agx16_session_map(s, va, pa[b] + off, size);
+      if (rc)
+         return rc;
+   }
+   if (!replay) {
+      s->pkg_backings = (uint32_t)n_backs;
+      for (uint64_t b = 0; b < n_backs; b++) {
+         s->pkg_size[b] = g64(pkg, back_off + b * BACK);
+         s->pkg_cpu[b] = cpu[b];
+      }
+   }
+   /* the render target: the first fragment attachment, inside one mapping */
+   const struct agx16_attachment *rt = &att[n_vatt];
+   for (uint64_t m = 0; m < n_maps && !*target; m++) {
+      const uint64_t va = g64(pkg, map_off + m * MAP), size = g64(pkg, map_off + m * MAP + 8);
+      const uint64_t b = g64(pkg, map_off + m * MAP + 16), off = g64(pkg, map_off + m * MAP + 24);
+      if (rt->pointer >= va && rt->pointer + rt->size <= va + size) {
+         *target = cpu[b] + off + (rt->pointer - va);
+         *target_bytes = rt->size;
+      }
+   }
+   if (!*target)
+      return fail(s, "agx16: the render target is in no mapping", -102);
+   int rc = agx16_session_render(s, &cmd, att, (unsigned)n_vatt, att + n_vatt, (unsigned)n_fatt,
+                                 usc_base, st);
+   if (!rc)
+      s->ops->invalidate(s->ctx, (void *)*target, *target_bytes);
+   return rc;
+}

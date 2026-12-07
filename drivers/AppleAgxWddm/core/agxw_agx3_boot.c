@@ -1652,6 +1652,8 @@ static int usable(const struct agxw_g17_boot *b)
 
 int agxw_g17_boot_send_control(struct agxw_g17_boot *b, uint32_t role, uint64_t payload)
 {
+    if (b != NULL && b->config.g16 != NULL)
+        return AGXW_G17_BOOT_ERR_STATE; /* no G16G control messages yet */
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_send_control(b, role, payload);
     if (!usable(b) || role >= AGXW_G17_ROLES)
@@ -1661,6 +1663,8 @@ int agxw_g17_boot_send_control(struct agxw_g17_boot *b, uint32_t role, uint64_t 
 
 int agxw_g17_boot_poll(struct agxw_g17_boot *b)
 {
+    if (b != NULL && b->config.g16 != NULL)
+        return agxw_g16_boot_poll(b);
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_poll(b);
     if (!usable(b))
@@ -1671,6 +1675,8 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *b)
 int agxw_g17_boot_reports_pending(struct agxw_g17_boot *b)
 {
     uint8_t *p;
+    if (b != NULL && b->config.g16 != NULL)
+        return 0; /* the agx16 session drains its rings in poll */
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_reports_pending(b);
     if (!usable(b))
@@ -1696,6 +1702,8 @@ int agxw_g17_boot_reports_pending(struct agxw_g17_boot *b)
 int agxw_g17_boot_reports_need_wake(struct agxw_g17_boot *b)
 {
     uint8_t *p;
+    if (b != NULL && b->config.g16 != NULL)
+        return 0;
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_reports_need_wake(b);
     if (!usable(b))
@@ -1749,6 +1757,8 @@ int agxw_g17_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
 {
     uint8_t *handoff, *ttbs;
     int status;
+    if (b != NULL && b->config.g16 != NULL)
+        return agxw_g16_boot_publish_context(b, ctx, ttb0, ttb1);
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_publish_context(b, ctx, ttb0, ttb1);
     if (!usable(b) || ctx < 5u || ctx >= TTBAT_SLOTS - 1u ||
@@ -1779,6 +1789,8 @@ int agxw_g17_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
     int status;
     int clear = ttb0 == 0u && ttb1 == 0u;
 
+    if (b != NULL && b->config.g16 != NULL)
+        return agxw_g16_boot_replace_context(b, ctx, ttb0, ttb1);
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_replace_context(b, ctx, ttb0, ttb1);
     if (!usable(b) || ctx < 5u || ctx >= TTBAT_SLOTS - 1u)
@@ -1806,6 +1818,8 @@ int agxw_g17_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64
     uint8_t *ttbs;
     int clear = ttb0 == 0u && ttb1 == 0u;
 
+    if (b != NULL && b->config.g16 != NULL)
+        return agxw_g16_boot_redirect_context(b, ctx, ttb0, ttb1);
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_redirect_context(b, ctx, ttb0, ttb1);
     if (b == NULL || ctx < 5u || ctx >= TTBAT_SLOTS - 1u)
@@ -2090,6 +2104,11 @@ void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
 {
     if (b == NULL)
         return;
+    if (b->config.g16 != NULL)
+    {
+        agxw_g16_boot_fault(b, status, detail);
+        return;
+    }
     if (b->config.is_g15c != 0u)
     {
         agxw_g15_boot_fault(b, status, detail);
@@ -2159,6 +2178,8 @@ static int stop_confirm(struct agxw_g17_boot *b, int accept_faulted)
 
 int agxw_g17_boot_stop_retained(struct agxw_g17_boot *b)
 {
+    if (b != NULL && b->config.g16 != NULL)
+        return agxw_g16_boot_stop_retained(b);
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_stop_retained(b);
     return stop_confirm(b, 0);
@@ -2196,6 +2217,17 @@ int agxw_g17_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
 {
     int status;
 
+    if (b != NULL && b->config.g16 != NULL)
+    {
+        /* No G16G power-off sequence yet: the firmware keeps the GPU; report
+         * the firmware stop as the unconfirmed step. */
+        if (out != NULL)
+        {
+            memset(out, 0, sizeof(*out));
+            out->step = AGXW_G17_GPU_OFF_STEP_FW_STOP;
+        }
+        return AGXW_G17_BOOT_ERR_STATE;
+    }
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_gpu_off(b, out);
     if (out != NULL)
@@ -2251,6 +2283,8 @@ int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
 {
     int status;
 
+    if (config != NULL && config->g16 != NULL)
+        return agxw_g16_boot_run(b, ops, config);
     if (config != NULL && config->is_g15c != 0u)
         return agxw_g15_boot_run(b, ops, config);
     if (b == NULL || !ops_complete(ops) || config == NULL)
@@ -2296,6 +2330,11 @@ static void read_list(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out
 void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out)
 {
     const struct agxw_g17_boot_ops *o;
+    if (b != NULL && b->config.g16 != NULL)
+    {
+        agxw_g16_boot_read_stopped(b, out);
+        return;
+    }
     if (b != NULL && b->config.is_g15c != 0u)
     {
         agxw_g15_boot_read_stopped(b, out);
@@ -2396,6 +2435,18 @@ static void read_list(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out
 
 void agxw_g17_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out)
 {
+    if (b != NULL && b->config.g16 != NULL)
+    {
+        if (out != NULL)
+        {
+            memset(out, 0, sizeof(*out));
+            out->magic = AGXW_G17_STOPPED_MAGIC;
+            out->version = AGXW_G17_STOPPED_VERSION;
+            out->size = (uint32_t)sizeof(*out);
+            out->flags = AGXW_G17_STOPPED_LIVE | AGXW_G17_STOPPED_NOT_RUNNING;
+        }
+        return;
+    }
     if (b != NULL && b->config.is_g15c != 0u)
     {
         agxw_g15_boot_read_live(b, out);
@@ -2427,6 +2478,8 @@ int agxw_g17_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
 {
     uint8_t *rc;
 
+    if (b != NULL && b->config.g16 != NULL)
+        return AGXW_G17_BOOT_ERR_STATE; /* no G16G effort control yet */
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_set_effort(b, effort);
     if (b == NULL || !b->running || b->faulted || b->powered_off)
@@ -2458,6 +2511,12 @@ int agxw_g17_boot_read_perf(const struct agxw_g17_boot *b,
     const uint8_t *sh;
     uint32_t max_ps, act_ps;
 
+    if (b != NULL && b->config.g16 != NULL)
+    {
+        if (out != NULL)
+            memset(out, 0, sizeof(*out));
+        return AGXW_G17_BOOT_ERR_STATE;
+    }
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_read_perf(b, out);
     if (out == NULL)

@@ -130,6 +130,46 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         return 0;
     }
 
+    if (profile->id == AGXW_PROFILE_J715)
+    {
+        /* T8132 (M4, G16G, 25G83), as the agx16 core measured it on J715:
+         * ID_VERSION 0x0a021100 (family 0x0a, variant 0x02), 1 die, 1 cluster
+         * of 10 cores. Mesa's G16G admission (agx_chip.c) wants chip 0x8132,
+         * one die, one cluster, USC 3 and HAL 200. No feature bits: soft
+         * faults are not enabled by the agx16 InitData, and the prior-barrier
+         * and per-command-sync contracts are not implemented by this KMD. */
+        if (((identity->id_version >> 24) & 0xffu) != 0x0au ||
+            ((identity->id_version >> 16) & 0xffu) != 0x02u ||
+            dies != 1u || clusters != 1u || cores != 10u ||
+            total == 0u || total > 10u)
+            return AGXW_G17_PARAMS_ERR_NODEV;
+        if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
+            return AGXW_G17_PARAMS_ERR_IO;
+
+        out->gpu_generation = 16u;
+        out->gpu_variant = 0x47u; /* 'G' */
+        out->gpu_revision = revision;
+        out->chip_id = 0x8132u;
+        out->num_dies = dies;
+        out->num_clusters_total = clusters;
+        out->num_cores_per_cluster = cores;
+        for (uint32_t c = 0; c < count; c++)
+            out->core_masks[c] = masks[c];
+        out->max_frequency_khz = 1470000u; /* J715 ADT sgx perf-states top: 1470 MHz */
+        out->usc_generation = USC_GENERATION;
+        out->gpu_hal_generation = 200u; /* DRM_ASAHI_GPU_HAL_200 */
+        out->max_commands_per_submission = MAX_COMMANDS;
+        out->max_attachments = MAX_ATTACHMENTS;
+        out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
+        out->vm_start = profile->user_start;
+        out->vm_end = profile->user_end;
+        out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
+        out->memory_limit = 0u;
+        out->client_memory_limit = 0u;
+        out->features = 0u;
+        return 0;
+    }
+
     /* m5/mod.rs probe: family 0xb, one die, 10 cores or 8 (two fused off). */
     if (((identity->id_version >> 24) & 0xffu) != 0xbu || dies != 1u ||
         (total != 8u && total != 10u))

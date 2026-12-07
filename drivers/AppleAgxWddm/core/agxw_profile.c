@@ -50,6 +50,25 @@ static const struct agxw_hardware_profile profiles[] = {
      UINT64_C(0x1100000000),
      UINT64_C(0x4000000000),
      UINT64_C(0x1000000000)},
+    /* J715 (T8132, G16G, 25G83): 42/42 UAT (GET_PARAMS vm 0x4000 .. 2^42 -
+     * 0x8000). The KMD ranges are the two Mesa reserves in every VM of a
+     * native AGX3 chip (agx_va_runtime_hole.[ch]): the compact render-state
+     * window [0x10_0200_0000, 0x10_8000_0000) and the runtime graph
+     * [0x70_0000_0000, 0x71_0000_0000), which holds every driver object of
+     * the agx16 core (CU 0x70_0100_0000, RU 0x70_1000_0000, pass slots
+     * 0x70_2000_0000, CDM/out/data 0x70_4000_0000.., PB heap 0x70_c000_0000).
+     * USC window at 2^40, as the G16G firmware requires. */
+    {AGXW_PROFILE_J715,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J715_DRIVER_START,
+     AGXW_J715_DRIVER_END,
+     AGXW_J715_DRIVER2_START,
+     AGXW_J715_DRIVER2_END,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
 };
 
 const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id)
@@ -61,13 +80,15 @@ int agxw_profile_valid(const struct agxw_hardware_profile *profile)
 {
     /* Only immutable source-defined profiles; never dereference a foreign
      * pointer to decide whether that pointer was valid. */
-    return profile == &profiles[0] || profile == &profiles[1] || profile == &profiles[2];
+    return profile == &profiles[0] || profile == &profiles[1] || profile == &profiles[2] ||
+           profile == &profiles[3];
 }
 
 int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile)
 {
     return agxw_profile_valid(profile) &&
-           (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C);
+           (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C ||
+            profile->id == AGXW_PROFILE_J715);
 }
 
 int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,
