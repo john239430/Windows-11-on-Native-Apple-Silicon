@@ -51,8 +51,6 @@ see [targets/j715](targets/j715/README.md).
 
 ## Every Mac with Apple silicon
 
-<img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> means nobody has run Windows on that Mac yet.
-
 <details>
 <summary><strong>MacBook Neo</strong> · 1 model</summary>
 
