@@ -1,0 +1,66 @@
+;
+; bcm4388bt.inf: Bluetooth on the MacBook Air M4 (J715). The BCM4388 module's Bluetooth function
+; (ACPI\NTAS438B, published by Mu once aura has brought the module up) as a Bluetooth extensible
+; transport: bcm4388bt.sys boots the controller and enumerates one child with the compatible ID
+; MS_BTHX_BTHMINI, which Windows' inbox bth.inf binds to BthMini.sys.
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Prov%
+DriverVer   = 12/06/2026,1.0.0.6
+CatalogFile = bcm4388bt.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+bcm4388bt.sys = 1
+bt-usi.bin    = 1
+bt-usi.ptb    = 1
+bt-amkor.bin  = 1
+bt-amkor.ptb  = 1
+
+[Manufacturer]
+%Mfg% = Apple, NTarm64
+
+[Apple.NTarm64]
+%Desc% = BtBus, ACPI\NTAS438B
+
+[BtBus.NT]
+CopyFiles = BtBus.Files
+
+[BtBus.Files]
+bcm4388bt.sys
+bt-usi.bin
+bt-usi.ptb
+bt-amkor.bin
+bt-amkor.ptb
+
+[BtBus.NT.Services]
+AddService = bcm4388bt, 0x00000002, BtBus.Service
+
+[BtBus.Service]
+DisplayName   = %SvcDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\bcm4388bt.sys
+
+[BtBus.NT.Wdf]
+KmdfService = bcm4388bt, BtBus.Wdf
+
+[BtBus.Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+Prov    = "windows-boot-air"
+Mfg     = "Apple (Broadcom BCM4388 module)"
+Desc    = "Apple M4 Bluetooth transport (Broadcom BCM4388)"
+SvcDesc = "BCM4388 Bluetooth transport"
+Disk    = "bcm4388bt package"

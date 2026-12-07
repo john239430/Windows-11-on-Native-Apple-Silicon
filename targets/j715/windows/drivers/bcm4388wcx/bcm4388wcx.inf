@@ -1,0 +1,86 @@
+;
+; bcm4388wcx.inf: Wi-Fi on the MacBook Air M4 (J715) as a native Windows Wi-Fi adapter (WiFiCx): the BCM4388
+; module's Wi-Fi function (ACPI\NTAS4388), driven through Windows' own Wi-Fi stack (networks list, profiles,
+; WPA2). Alternative to bcm4388wl.inf (same device; install one of the two).
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %Prov%
+DriverVer   = 12/06/2026,1.0.0.22
+CatalogFile = bcm4388wcx.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+bcm4388wcx.sys = 1
+kos.trx       = 1
+kos.sig       = 1
+kos-u.txt     = 1
+kos-a.txt     = 1
+kos.clmb      = 1
+kos.txcb      = 1
+
+[Manufacturer]
+%Mfg% = Apple, NTarm64
+
+[Apple.NTarm64]
+%Desc% = Wl.ndi, ACPI\NTAS4388
+
+[Wl.ndi.NT]
+Characteristics     = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
+BusType             = 15
+*IfType             = 71   ; IF_TYPE_IEEE80211
+*MediaType          = 16   ; NdisMediumNative802_11
+*PhysicalMediaType  = 9    ; NdisPhysicalMediumNative802_11
+*IfConnectorPresent = 1
+*ConnectionType     = 1
+*DirectionType      = 0
+*AccessType         = 2
+*HardwareLoopback   = 0
+AddReg              = Wl.reg
+CopyFiles           = Wl.Files
+
+[Wl.Files]
+bcm4388wcx.sys
+kos.trx
+kos.sig
+kos-u.txt
+kos-a.txt
+kos.clmb
+kos.txcb
+
+[Wl.reg]
+HKR, Ndi,            Service,    0, "bcm4388wcx"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet,vwifi"
+
+[Wl.ndi.NT.Services]
+AddService = bcm4388wcx, 2, Wl.Service
+
+[Wl.Service]
+DisplayName    = %SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\bcm4388wcx.sys
+LoadOrderGroup = NDIS
+
+[Wl.ndi.NT.Wdf]
+KmdfService = bcm4388wcx, Wl.Wdf
+
+[Wl.Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+Prov    = "windows-boot-air"
+Mfg     = "Apple (Broadcom BCM4388 module)"
+Desc    = "Apple M4 Wi-Fi (Broadcom BCM4388, native)"
+SvcDesc = "BCM4388 Wi-Fi (WiFiCx)"
+Disk    = "bcm4388wcx package"
