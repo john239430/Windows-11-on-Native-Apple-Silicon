@@ -135,6 +135,125 @@ boot chain and driver map are drawn in [`targets/j715/`](targets/j715/README.md)
 > supported as tested Windows boot targets; the M4 MacBook Air 15" (`j715`) is
 > in bring-up in this fork.
 
+### Every Apple Silicon Mac
+
+Every Apple Silicon Mac model, grouped by family. Click a family to expand it.
+`❌ Not tested yet` means nobody has run Windows on that model with this stack.
+Board codes come from the per-model packages in `mu`, the Glass and Mesa
+sources, and Asahi Linux's device list; `—` means the code or year is not confirmed.
+
+<details>
+<summary><strong>MacBook Neo</strong> (1 model)</summary>
+
+| Model | Year | Board | SoC | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| MacBook Neo (A18 Pro) | — | `j700` | `T8140` | ❌ Not tested yet |
+
+</details>
+
+<details>
+<summary><strong>MacBook Air</strong> (9 models)</summary>
+
+| Model | Year | Board | SoC | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| MacBook Air (M1) | 2020 | `j313` | `T8103` | ❌ Not tested yet |
+| MacBook Air 13" (M2) | 2022 | `j413` | `T8112` | ❌ Not tested yet |
+| MacBook Air 15" (M2) | 2023 | `j415` | `T8112` | ❌ Not tested yet |
+| MacBook Air 13" (M3) | 2024 | `j613` | `T8122` | ❌ Not tested yet |
+| MacBook Air 15" (M3) | 2024 | `j615` | `T8122` | ❌ Not tested yet |
+| MacBook Air 13" (M4) | 2025 | `j713` | `T8132` | ❌ Not tested yet |
+| MacBook Air 15" (M4) | 2025 | `j715` | `T8132` | 🟡 Bring-up in this fork ([`targets/j715/`](targets/j715/README.md)) |
+| MacBook Air 13" (M5) | 2026 | `j813` | `T8142` | ✅ Primary upstream target |
+| MacBook Air 15" (M5) | 2026 | `j815` | `T8142` | ❌ Not tested yet (same SoC as `j813`) |
+
+</details>
+
+<details>
+<summary><strong>MacBook Pro</strong> (28 models)</summary>
+
+| Model | Year | Board | SoC | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| MacBook Pro 13" (M1) | 2020 | `j293` | `T8103` | ❌ Not tested yet |
+| MacBook Pro 14" (M1 Pro) | 2021 | `j314s` | `T6000` | ❌ Not tested yet |
+| MacBook Pro 14" (M1 Max) | 2021 | `j314c` | `T6001` | ❌ Not tested yet |
+| MacBook Pro 16" (M1 Pro) | 2021 | `j316s` | `T6000` | ❌ Not tested yet |
+| MacBook Pro 16" (M1 Max) | 2021 | `j316c` | `T6001` | ❌ Not tested yet |
+| MacBook Pro 13" (M2) | 2022 | `j493` | `T8112` | ❌ Not tested yet |
+| MacBook Pro 14" (M2 Pro) | 2023 | `j414s` | `T6020` | 🟡 Upstream reference target ([`targets/j414s/`](targets/j414s/)) |
+| MacBook Pro 14" (M2 Max) | 2023 | `j414c` | `T6021` | ❌ Not tested yet |
+| MacBook Pro 16" (M2 Pro) | 2023 | `j416s` | `T6020` | ❌ Not tested yet |
+| MacBook Pro 16" (M2 Max) | 2023 | `j416c` | `T6021` | ❌ Not tested yet |
+| MacBook Pro 14" (M3) | 2023 | `j504` | `T8122` | ❌ Not tested yet |
+| MacBook Pro 14" (M3 Pro) | 2023 | `j514s` | `T6030` | ❌ Not tested yet |
+| MacBook Pro 14" (M3 Max, 16-core) | 2023 | `j514c` | `T6031` | ❌ Not tested yet (same SoC as `j516c`) |
+| MacBook Pro 14" (M3 Max, 14-core) | 2023 | `j514m` | `T6034` | ❌ Not tested yet |
+| MacBook Pro 16" (M3 Pro) | 2023 | `j516s` | `T6030` | ❌ Not tested yet |
+| MacBook Pro 16" (M3 Max, 16-core) | 2023 | `j516c` | `T6031` | ✅ Primary upstream target |
+| MacBook Pro 16" (M3 Max, 14-core) | 2023 | `j516m` | `T6034` | ❌ Not tested yet |
+| MacBook Pro 14" (M4) | 2024 | `j604` | `T8132` | ❌ Not tested yet (same SoC as `j715`) |
+| MacBook Pro 14" (M4 Pro) | 2024 | `j614s` | `T6040` | ❌ Not tested yet |
+| MacBook Pro 14" (M4 Max) | 2024 | `j614c` | `T6041` | ❌ Not tested yet |
+| MacBook Pro 16" (M4 Pro) | 2024 | `j616s` | `T6040` | ❌ Not tested yet |
+| MacBook Pro 16" (M4 Max) | 2024 | `j616c` | `T6041` | ❌ Not tested yet |
+| MacBook Pro 14" (M5) | 2025 | `j704` | `T8142` | ❌ Not tested yet |
+| MacBook Pro 14" (M5 Pro) | — | `j714s` | `T6050` | 🟡 Upstream bring-up profile ([`targets/j714s/`](targets/j714s/windows/README.md)) |
+| MacBook Pro 14" (M5 Max) | — | — | `T6050` | ❌ Not tested yet |
+| MacBook Pro 16" (M5 Pro) | — | `j716s` | `T6050` | ❌ Not tested yet |
+| MacBook Pro 16" (M5 Max) | — | `j716c` | `T6050` | ❌ Not tested yet |
+| MacBook Pro 14" (M6) | — | `j804` | `T8152` | ✅ Upstream carrier-hosted desktop ([`targets/j804/`](targets/j804/windows/README.md)) |
+
+</details>
+
+<details>
+<summary><strong>Mac mini</strong> (5 models)</summary>
+
+| Model | Year | Board | SoC | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| Mac mini (M1) | 2020 | `j274` | `T8103` | ❌ Not tested yet |
+| Mac mini (M2) | 2023 | `j473` | `T8112` | ❌ Not tested yet |
+| Mac mini (M2 Pro) | 2023 | `j474s` | `T6020` | ❌ Not tested yet |
+| Mac mini (M4) | 2024 | `j773g` | `T8132` | ❌ Not tested yet (same SoC as `j715`) |
+| Mac mini (M4 Pro) | 2024 | `j773s` | `T6040` | ❌ Not tested yet |
+
+</details>
+
+<details>
+<summary><strong>iMac</strong> (6 models)</summary>
+
+| Model | Year | Board | SoC | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| iMac 24" (M1, four ports) | 2021 | `j456` | `T8103` | ❌ Not tested yet |
+| iMac 24" (M1, two ports) | 2021 | `j457` | `T8103` | ❌ Not tested yet |
+| iMac 24" (M3, four ports) | 2023 | `j434` | `T8122` | ❌ Not tested yet |
+| iMac 24" (M3, two ports) | 2023 | `j433` | `T8122` | ❌ Not tested yet |
+| iMac 24" (M4, four ports) | 2024 | `j624` | `T8132` | ❌ Not tested yet (same SoC as `j715`) |
+| iMac 24" (M4, two ports) | 2024 | `j623` | `T8132` | ❌ Not tested yet (same SoC as `j715`) |
+
+</details>
+
+<details>
+<summary><strong>Mac Studio</strong> (6 models)</summary>
+
+| Model | Year | Board | SoC | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| Mac Studio (M1 Max) | 2022 | `j375c` | `T6001` | ❌ Not tested yet |
+| Mac Studio (M1 Ultra) | 2022 | `j375d` | `T6002` | ❌ Not tested yet |
+| Mac Studio (M2 Max) | 2023 | `j475c` | `T6021` | ❌ Not tested yet |
+| Mac Studio (M2 Ultra) | 2023 | `j475d` | `T6022` | ❌ Not tested yet |
+| Mac Studio (M4 Max) | 2025 | — | `T6041` | ❌ Not tested yet |
+| Mac Studio (M3 Ultra) | 2025 | `j575d` | `T6032` | ❌ Not tested yet |
+
+</details>
+
+<details>
+<summary><strong>Mac Pro</strong> (1 model)</summary>
+
+| Model | Year | Board | SoC | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| Mac Pro (M2 Ultra) | 2023 | `j180d` | `T6022` | ❌ Not tested yet |
+
+</details>
+
 ### Subsystem Matrix (Active Targets)
 
 | Subsystem | M5 MacBook Air (`j813`) | M3 Max MacBook Pro (`j516c`) | M6 MacBook Pro (`j804`) |
