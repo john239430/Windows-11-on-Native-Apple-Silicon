@@ -1,31 +1,169 @@
-# Glass
+<div align="center">
 
-**Open-source Windows 11 ARM64 drivers, HAL extension (`AicHal`), Borealis GPU drivers, media stack, and bring-up tooling for Apple Silicon Macs** — part of the [Aurora Silicon](https://github.com/aurora-silicon) project.
+# Windows 11 on Apple silicon
 
-> [!NOTE]
-> **About this fork:** this is a fork of
-> [`aurora-silicon/Glass`](https://github.com/aurora-silicon/Glass) that adds
-> bring-up for the **MacBook Air 15" (M4, `j715`, T8132 / G16G)**. The M4 work
-> is new and partial: see [`targets/j715/`](targets/j715/README.md) for its
-> status, boot chain and the `AppleAgxWddm` G16G port. Everything else is
-> upstream Glass.
+Windows 11 drivers for Mac computers with Apple silicon.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Branch: unified-windows](https://img.shields.io/badge/branch-unified--windows-2ea44f.svg)](https://github.com/aurora-silicon/Glass/tree/unified-windows)
-[![Platform: Windows 11 ARM64](https://img.shields.io/badge/Windows%2011-ARM64-0078D6.svg)](#hardware-compatibility)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#contributing--where-help-is-needed)
+[![Platform: Windows 11 ARM64](https://img.shields.io/badge/Windows%2011-ARM64-0078D6.svg)](#which-macs-work)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-[Branch Map](#multi-repo-stack--branch-map) · [Highlights & Benchmarks](#highlights--benchmarks) · [Architecture](#architecture) · [Hardware Compatibility](#hardware-compatibility) · [External Firmware](#external-firmware-and-calibration) · [Quick Start](#quick-start-build-and-test) · [Repository Layout](#repository-layout) · [Contributing](#contributing--where-help-is-needed)
+</div>
+
+> [!NOTE]
+> A fork of [aurora-silicon/Glass](https://github.com/aurora-silicon/Glass) that adds the
+> **MacBook Air 15″ (M4)**. Everything else is upstream Glass.
 
 > [!WARNING]
-> Glass is experimental research software. It requires Windows Test Signing
-> (`bcdedit /set testsigning on`) and can crash Windows, corrupt data, or leave
-> a test machine needing recovery. Always use disposable installations, verified
-> backups, and a known-good recovery path.
+> Experimental. Windows needs test signing (`bcdedit /set testsigning on`) and can
+> crash, lose data, or need recovery. Use a spare Windows installation and keep backups.
 
----
+## Which Macs work
 
-## Multi-Repo Stack & Branch Map
+● Works  ◐ Partly works  ○ Not yet  — Not available on this Mac
+
+| | MacBook Air<br>13″ M5 | MacBook Pro<br>16″ M3 Max | MacBook Pro<br>14″ M6 | MacBook Air<br>15″ M4 | MacBook Pro<br>14″ M5 Pro | MacBook Pro<br>14″ M2 Pro |
+| :--- | :-: | :-: | :-: | :-: | :-: | :-: |
+| Starts from the internal SSD | ● | ● | ● | ● | ◐ | ● |
+| All CPU cores | ● | ● | ● | ● | ◐ | ● |
+| Graphics: DirectX 12, DirectX 11, Vulkan | ● | ● | ● | ◐ | ○ | ◐ |
+| Built-in display | ● | ● | ● | ◐ | ◐ | ◐ |
+| Keyboard and trackpad | ● | ● | ● | ● | ● | ● |
+| Wi‑Fi | ● | ● | ○ | ● | ○ | ◐ |
+| Bluetooth | ● | ● | ○ | ● | ○ | ◐ |
+| FaceTime HD camera | ● | ◐ | ○ | ○ | ○ | ○ |
+| Neural Engine | ● | ◐ | ○ | ○ | ○ | ○ |
+| Video encode and decode | ◐ | ◐ | ○ | ○ | ○ | ○ |
+| Battery | ● | ● | ○ | ◐ | ◐ | ● |
+| Keyboard backlight | ● | ● | ○ | ○ | ○ | ● |
+| Sensors, fans and lid | ● | ● | ○ | ○ | ○ | ● |
+| CPU speed control | ● | ● | ○ | ◐ | ◐ | ○ |
+| USB‑C | ◐ | ◐ | ○ | ◐ | ◐ | ◐ |
+| Thunderbolt and USB4 | ◐ | ◐ | ○ | ○ | ○ | ◐ |
+| SD card slot | — | ◐ | ○ | — | ○ | ◐ |
+| Speakers and microphones | ○ | ○ | ○ | ○ | ○ | ○ |
+| Sleep | ○ | ○ | ○ | ○ | ○ | ○ |
+| Starts without test signing | ○ | ○ | ○ | ○ | ○ | ○ |
+
+The MacBook Air 15″ (M4) column includes drivers that are not in this repository yet;
+see [targets/j715](targets/j715/README.md).
+
+## Every Mac with Apple silicon
+
+<img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> means nobody has run Windows on that Mac yet.
+
+<details>
+<summary><strong>MacBook Neo</strong> · 1 model</summary>
+
+| Mac | Windows 11 |
+| :--- | :--- |
+| MacBook Neo (A18 Pro) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+
+</details>
+
+<details>
+<summary><strong>MacBook Air</strong> · 9 models</summary>
+
+| Mac | Windows 11 |
+| :--- | :--- |
+| MacBook Air (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Air 13″ (M2, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Air 15″ (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Air 13″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Air 15″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Air 13″ (M4, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Air 15″ (M4, 2025) | In progress · [this fork](targets/j715/README.md) |
+| MacBook Air 13″ (M5, 2026) | Works |
+| MacBook Air 15″ (M5, 2026) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+
+</details>
+
+<details>
+<summary><strong>MacBook Pro</strong> · 26 models</summary>
+
+| Mac | Windows 11 |
+| :--- | :--- |
+| MacBook Pro 13″ (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M1 Pro, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M1 Max, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M1 Pro, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M1 Max, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 13″ (M2, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M2 Pro, 2023) | In progress |
+| MacBook Pro 14″ (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M2 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M3, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M3 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M3 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M3 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M3 Max, 2023) | Works |
+| MacBook Pro 14″ (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M4 Max, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M4 Max, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M5, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M5 Pro) | In progress |
+| MacBook Pro 14″ (M5 Max) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M5 Pro) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 16″ (M5 Max) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| MacBook Pro 14″ (M6) | Works |
+
+</details>
+
+<details>
+<summary><strong>Mac mini</strong> · 5 models</summary>
+
+| Mac | Windows 11 |
+| :--- | :--- |
+| Mac mini (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac mini (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac mini (M2 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac mini (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac mini (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+
+</details>
+
+<details>
+<summary><strong>iMac</strong> · 3 models</summary>
+
+| Mac | Windows 11 |
+| :--- | :--- |
+| iMac 24″ (M1, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| iMac 24″ (M3, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| iMac 24″ (M4, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+
+</details>
+
+<details>
+<summary><strong>Mac Studio</strong> · 6 models</summary>
+
+| Mac | Windows 11 |
+| :--- | :--- |
+| Mac Studio (M1 Max, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac Studio (M1 Ultra, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac Studio (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac Studio (M2 Ultra, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac Studio (M4 Max, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+| Mac Studio (M3 Ultra, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+
+</details>
+
+<details>
+<summary><strong>Mac Pro</strong> · 1 model</summary>
+
+| Mac | Windows 11 |
+| :--- | :--- |
+| Mac Pro (M2 Ultra, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
+
+</details>
+
+## For developers
+
+<details>
+<summary><strong>Repositories and branches</strong></summary>
 
 > [!IMPORTANT]
 > **For contributors & coding agents:** All active Windows-on-Apple-Silicon work
@@ -54,24 +192,26 @@ git clone -b unified-windows https://github.com/aurora-silicon/mesa.git
 git clone -b main            https://github.com/aurora-silicon/aurora-installer.git
 ```
 
----
+</details>
 
-## Highlights & Benchmarks
+<details>
+<summary><strong>Highlights and benchmarks</strong></summary>
 
 - **Borealis GPU Drivers (Native D3D12 / D3D11 / Vulkan 1.4):** *Borealis* is the codename for our Apple Silicon GPU driver family — pairing the unified WDDM kernel driver (`AppleAgxWddm`) with Mesa's Borealis user-mode drivers (`AuroraD3D12.dll` ARM64X for both native ARM64 and x64/ARM64EC Prism apps, `AuroraD3D11`, and Vulkan 1.4 `vulkan_asahi.dll`), delivering hardware-accelerated DWM, AppContainer UWP/WinUI3 apps (Start Menu, Store, Settings), hardware cursor, and **120 Hz ProMotion HDR** on M3 Max.
 - **Daily-Driver Platform Stack:** Async internal NVMe (`AppleNvme`), Wi-Fi & Bluetooth (`AppleCentauri*` N1 and `AppleBcm*` Jura), FaceTime HD Camera (`AppleIsp` + Media Foundation), Neural Engine (`AppleAne` MCDM/DXCore), Battery, Keyboard Backlight, Multi-touch Trackpad (`AppleMtpHid`), SMC/AOP WinRT Sensors & Fan Control, Dynamic CPU DVFS + Thermal Ladder (`AppleCpuFreqPep`), and Hardware TSO (`AppleTso`).
 - **MIT-Licensed & Testable Without a Mac or WDK:** All Glass drivers (including Borealis GPU drivers) are MIT-licensed. **43 portable C11 host test suites** build and run with `-Wall -Wextra -Wpedantic -Werror` and ASan/UBSan directly on Linux or macOS (`tools/driver test all`).
 
-### Verified Windows 11 ARM64 Benchmarks (Geekbench 7)
+#### Verified Windows 11 ARM64 Benchmarks (Geekbench 7)
 
 | Mac Model | Board / SoC | Geekbench 7 CPU (SC / MC) | Geekbench 7 GPU (Vulkan) |
 | :--- | :--- | :--- | :--- |
 | **MacBook Pro 16" (M3 Max, 16C / G15C)** | `j516c` / `T6031` | **2,348 SC / 22,349 MC** (`90.5%` of macOS, `9.52×` scaling) — [result](https://browser.geekbench.com/v7/cpu/1038053) | **72,860** — [result](https://browser.geekbench.com/v7/gpu/475434) |
 | **MacBook Air 13" (M5, 10C / G17G)** | `j813` / `T8142` | **2,958 SC / 11,907 MC** — [result](https://browser.geekbench.com/v7/cpu/1038891) | **33,231** — [result](https://browser.geekbench.com/v7/gpu/475641) |
 
----
+</details>
 
-## Architecture
+<details>
+<summary><strong>Architecture</strong></summary>
 
 Apple Silicon Macs do not expose standard PC/SBSA ACPI, PCIe, or GPU interfaces.
 Glass sits at the Windows 11 ARM64 OS boundary on top of `aura`, `mu`, and `mesa`:
@@ -107,17 +247,10 @@ flowchart TB
 The M4 MacBook Air (`j715`) boots through its own hypervisor and Mu builds; its
 boot chain and driver map are drawn in [`targets/j715/`](targets/j715/README.md).
 
----
+</details>
 
-## Hardware Compatibility
-
-**Status legend:**
-`✅` Working (hardware-verified on Windows 11 ARM64) ·
-`🟡` Partial / in bring-up ·
-`❌` Not yet supported ·
-`—` Not applicable
-
-### Supported Macs at a Glance
+<details>
+<summary><strong>Driver status by Mac</strong></summary>
 
 | Mac Model | Board | SoC / GPU | Boot Stack | Current State |
 | :--- | :--- | :--- | :--- | :--- |
@@ -135,126 +268,7 @@ boot chain and driver map are drawn in [`targets/j715/`](targets/j715/README.md)
 > supported as tested Windows boot targets; the M4 MacBook Air 15" (`j715`) is
 > in bring-up in this fork.
 
-### Every Apple Silicon Mac
-
-Every Apple Silicon Mac model, grouped by family. Click a family to expand it.
-<img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> means nobody has run Windows on that model with this stack.
-Board codes come from the per-model packages in `mu`, the Glass and Mesa
-sources, and Asahi Linux's device list; `—` means the code or year is not confirmed.
-
-<details>
-<summary><strong>MacBook Neo</strong> (1 model)</summary>
-
-| Model | Year | Board | SoC | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| MacBook Neo (A18 Pro) | — | `j700` | `T8140` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-
-</details>
-
-<details>
-<summary><strong>MacBook Air</strong> (9 models)</summary>
-
-| Model | Year | Board | SoC | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| MacBook Air (M1) | 2020 | `j313` | `T8103` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 13" (M2) | 2022 | `j413` | `T8112` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 15" (M2) | 2023 | `j415` | `T8112` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 13" (M3) | 2024 | `j613` | `T8122` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 15" (M3) | 2024 | `j615` | `T8122` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 13" (M4) | 2025 | `j713` | `T8132` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Air 15" (M4) | 2025 | `j715` | `T8132` | 🟡 Bring-up in this fork ([`targets/j715/`](targets/j715/README.md)) |
-| MacBook Air 13" (M5) | 2026 | `j813` | `T8142` | ✅ Primary upstream target |
-| MacBook Air 15" (M5) | 2026 | `j815` | `T8142` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> (same SoC as `j813`) |
-
-</details>
-
-<details>
-<summary><strong>MacBook Pro</strong> (28 models)</summary>
-
-| Model | Year | Board | SoC | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| MacBook Pro 13" (M1) | 2020 | `j293` | `T8103` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M1 Pro) | 2021 | `j314s` | `T6000` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M1 Max) | 2021 | `j314c` | `T6001` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M1 Pro) | 2021 | `j316s` | `T6000` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M1 Max) | 2021 | `j316c` | `T6001` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 13" (M2) | 2022 | `j493` | `T8112` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M2 Pro) | 2023 | `j414s` | `T6020` | 🟡 Upstream reference target ([`targets/j414s/`](targets/j414s/)) |
-| MacBook Pro 14" (M2 Max) | 2023 | `j414c` | `T6021` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M2 Pro) | 2023 | `j416s` | `T6020` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M2 Max) | 2023 | `j416c` | `T6021` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M3) | 2023 | `j504` | `T8122` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M3 Pro) | 2023 | `j514s` | `T6030` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M3 Max, 16-core) | 2023 | `j514c` | `T6031` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> (same SoC as `j516c`) |
-| MacBook Pro 14" (M3 Max, 14-core) | 2023 | `j514m` | `T6034` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M3 Pro) | 2023 | `j516s` | `T6030` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M3 Max, 16-core) | 2023 | `j516c` | `T6031` | ✅ Primary upstream target |
-| MacBook Pro 16" (M3 Max, 14-core) | 2023 | `j516m` | `T6034` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M4) | 2024 | `j604` | `T8132` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> (same SoC as `j715`) |
-| MacBook Pro 14" (M4 Pro) | 2024 | `j614s` | `T6040` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M4 Max) | 2024 | `j614c` | `T6041` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M4 Pro) | 2024 | `j616s` | `T6040` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M4 Max) | 2024 | `j616c` | `T6041` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M5) | 2025 | `j704` | `T8142` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M5 Pro) | — | `j714s` | `T6050` | 🟡 Upstream bring-up profile ([`targets/j714s/`](targets/j714s/windows/README.md)) |
-| MacBook Pro 14" (M5 Max) | — | — | `T6050` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M5 Pro) | — | `j716s` | `T6050` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 16" (M5 Max) | — | `j716c` | `T6050` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| MacBook Pro 14" (M6) | — | `j804` | `T8152` | ✅ Upstream carrier-hosted desktop ([`targets/j804/`](targets/j804/windows/README.md)) |
-
-</details>
-
-<details>
-<summary><strong>Mac mini</strong> (5 models)</summary>
-
-| Model | Year | Board | SoC | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| Mac mini (M1) | 2020 | `j274` | `T8103` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac mini (M2) | 2023 | `j473` | `T8112` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac mini (M2 Pro) | 2023 | `j474s` | `T6020` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac mini (M4) | 2024 | `j773g` | `T8132` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> (same SoC as `j715`) |
-| Mac mini (M4 Pro) | 2024 | `j773s` | `T6040` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-
-</details>
-
-<details>
-<summary><strong>iMac</strong> (6 models)</summary>
-
-| Model | Year | Board | SoC | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| iMac 24" (M1, four ports) | 2021 | `j456` | `T8103` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| iMac 24" (M1, two ports) | 2021 | `j457` | `T8103` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| iMac 24" (M3, four ports) | 2023 | `j434` | `T8122` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| iMac 24" (M3, two ports) | 2023 | `j433` | `T8122` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| iMac 24" (M4, four ports) | 2024 | `j624` | `T8132` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> (same SoC as `j715`) |
-| iMac 24" (M4, two ports) | 2024 | `j623` | `T8132` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> (same SoC as `j715`) |
-
-</details>
-
-<details>
-<summary><strong>Mac Studio</strong> (6 models)</summary>
-
-| Model | Year | Board | SoC | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| Mac Studio (M1 Max) | 2022 | `j375c` | `T6001` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M1 Ultra) | 2022 | `j375d` | `T6002` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M2 Max) | 2023 | `j475c` | `T6021` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M2 Ultra) | 2023 | `j475d` | `T6022` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M4 Max) | 2025 | — | `T6041` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-| Mac Studio (M3 Ultra) | 2025 | `j575d` | `T6032` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-
-</details>
-
-<details>
-<summary><strong>Mac Pro</strong> (1 model)</summary>
-
-| Model | Year | Board | SoC | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| Mac Pro (M2 Ultra) | 2023 | `j180d` | `T6022` | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |
-
-</details>
-
-### Subsystem Matrix (Active Targets)
+**Legend:** `✅` Working (hardware-verified on Windows 11 ARM64) · `🟡` Partial / in bring-up · `❌` Not yet supported · `—` Not applicable
 
 | Subsystem | M5 MacBook Air (`j813`) | M3 Max MacBook Pro (`j516c`) | M6 MacBook Pro (`j804`) |
 | :--- | :--- | :--- | :--- |
@@ -280,8 +294,7 @@ sources, and Asahi Linux's device list; `—` means the code or year is not conf
 [^fw]: Requires per-machine vendor firmware extracted from your own macOS installation by [`aurora-installer`](https://github.com/aurora-silicon/aurora-installer) and staged on Windows via [`tools/stage-aurora-vendorfw.ps1`](tools/stage-aurora-vendorfw.ps1) into `C:\Windows\System32\drivers\aurora-firmware\`.
 [^extfw]: Requires user-extracted macOS firmware staged outside source control (Broadcom wireless under `C:\NTASI\wireless\manifest.json`, MTP trackpad `tpmtfw.bin` via `FirmwarePath`).
 
-<details>
-<summary><strong>Reference &amp; Bring-up Targets (M5 Pro <code>j714s</code> &amp; M2 Pro <code>j414s</code>)</strong></summary>
+#### Reference &amp; Bring-up Targets (M5 Pro <code>j714s</code> &amp; M2 Pro <code>j414s</code>)
 
 | Subsystem | M5 Pro MacBook Pro (`j714s` / `T6050`) | M2 Pro MacBook Pro (`j414s` / `T6020`) |
 | :--- | :--- | :--- |
@@ -296,9 +309,8 @@ See [`targets/j714s/windows/README.md`](targets/j714s/windows/README.md) and [`t
 
 </details>
 
----
-
-## External Firmware and Calibration
+<details>
+<summary><strong>Firmware</strong></summary>
 
 No proprietary Apple firmware, calibration blobs, Apple compiler outputs, or
 Microsoft WDK/Windows binaries are distributed in this repository.
@@ -313,7 +325,7 @@ Administrator to verify SHA-256 digests and stage the tree atomically into
 powershell -ExecutionPolicy Bypass -File tools\stage-aurora-vendorfw.ps1
 ```
 
-### Drivers Consuming `aurora-firmware\` Automatically
+#### Drivers Consuming `aurora-firmware\` Automatically
 
 | Hardware | Driver | Staged Path under `C:\Windows\System32\drivers\aurora-firmware\` |
 | :--- | :--- | :--- |
@@ -323,7 +335,7 @@ powershell -ExecutionPolicy Bypass -File tools\stage-aurora-vendorfw.ps1
 | J813 N1 Wi-Fi / Bluetooth | `AppleCentauriBus` | `apple\centauri\j813-ftab.bin` (pass `-ProvisionCentauriHash` to bind `FirmwareSha256`) |
 | Neural Engine Harness | `ane-test.exe` | Pass `--fixture-dir <dir>` with your own compiled `.hwx` + aux sections |
 
-### Drivers Using Separate User-Staged Firmware Paths
+#### Drivers Using Separate User-Staged Firmware Paths
 
 | Hardware | Driver | Expected Runtime Staging |
 | :--- | :--- | :--- |
@@ -332,17 +344,18 @@ powershell -ExecutionPolicy Bypass -File tools\stage-aurora-vendorfw.ps1
 
 See [`LICENSES.md`](LICENSES.md) for the full firmware and provenance policy.
 
----
+</details>
 
-## Quick Start: Build and Test
+<details>
+<summary><strong>Build and test</strong></summary>
 
-### 1. Prerequisites
+#### 1. Prerequisites
 
 - **Portable host tests (Linux or macOS):** `cc` / `clang` (with ASan/UBSan), `python3` (`>= 3.10`), and `git`.
 - **ARM64 Windows driver cross-build (macOS):** Homebrew `llvm` (`clang-cl`, `llvm-readobj`, `llvm-objdump`) + `lld` (`lld-link`), `zsh`, `osslsigncode` (for test-signing), and Microsoft **WDK + Windows SDK `10.0.26100.6584`** NuGet packages extracted locally (`Include/10.0.26100.0/` and `Lib/10.0.26100.0/km/ARM64/`).
 - **Optional companion apps:** `.NET 10 SDK` for `apps/AuroraFanControl`.
 
-### 2. Run Portable Host Tests (No WDK or Mac Hardware Required)
+#### 2. Run Portable Host Tests (No WDK or Mac Hardware Required)
 
 ```sh
 # Kernel safety lint (HVCI / NX-pool & legacy-API bans)
@@ -358,7 +371,7 @@ drivers/AppleDisplay/tests/run-host-tests.sh
 drivers/AppleIsp/tests/run-host-tests.sh
 ```
 
-### 3. Cross-Build ARM64 Windows Drivers on macOS
+#### 3. Cross-Build ARM64 Windows Drivers on macOS
 
 Pass `WDK_ROOT`, `SDK_ROOT`, and `SDK_LIB_ROOT` directly (or set
 `AURORA_ASAHI_WORKSPACE` if using the `build/deps/*-26100.6584/package/c`
@@ -377,9 +390,10 @@ To install built drivers on a Windows 11 ARM64 test machine, enable Test Signing
 `LocalMachine\Root` and `LocalMachine\TrustedPublisher`, and install packages
 with `pnputil /add-driver <driver>.inf /install`.
 
----
+</details>
 
-## Repository Layout
+<details>
+<summary><strong>Repository layout</strong></summary>
 
 | Path | Purpose |
 | :--- | :--- |
@@ -397,15 +411,16 @@ with `pnputil /add-driver <driver>.inf /install`.
 | [`docs/`](docs/) | Architecture notes and subsystem documentation |
 | [`LICENSES/`](LICENSES/) | Full license texts (`MIT.txt`, `GPL-2.0-only.txt`, `Apache-2.0.txt`) |
 
----
+</details>
 
-## Contributing & Where Help Is Needed
+<details>
+<summary><strong>Contributing</strong></summary>
 
 **Pull requests are welcome!** Target **`unified-windows`** on `Glass` (and
 `unified-windows` on `aura`, `mu`, and `mesa` when submitting cross-repo
 changes).
 
-### High-Impact Areas Looking for Contributors
+#### High-Impact Areas Looking for Contributors
 
 | Area | Entry Points | Hardware / WDK Needed? |
 | :--- | :--- | :--- |
@@ -416,15 +431,15 @@ changes).
 | **New Mac Model Profiles** | [`targets/`](targets/), `mu` `unified-windows`, `aura` `unified-windows` | Sibling SoC models (`j815`, `j514c`/`j514m`, `j714s`, `j804`, M1/M4) |
 | **Portable Core Hardening & Host Tests** | `drivers/*/tests/run-host-tests.sh`, `tests/` | **No Mac or WDK required** — runs on any Linux/macOS host |
 
-### Before Opening a Pull Request
+#### Before Opening a Pull Request
 
 1. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and ensure every new source file carries `SPDX-License-Identifier: MIT` (no proprietary Apple binaries, macOS symbols, personal paths, or leaked code).
 2. Run `python3 tests/check-kernel-safety.py` and `tools/driver test all` (or your affected driver's `tests/run-host-tests.sh`).
 3. Include **`Tested:`** and **`Risk: two-way`** (or **`Risk: one-way`**) lines in your PR description — these are checked automatically by CI.
 
----
+</details>
 
-## Security, Provenance, Licensing, & Trademarks
+## Security, licensing and trademarks
 
 - **Security:** Report kernel-driver or firmware-parsing vulnerabilities privately via GitHub Security Advisories — see [`SECURITY.md`](SECURITY.md).
 - **Licensing:** All Glass drivers (including Borealis GPU drivers) and original contributions are licensed under the **MIT License** (with select files dual-licensed `GPL-2.0-only OR MIT` or `BSD-2-Clause-Patent OR MIT`, usable under MIT, and Apache-2.0 for `auroradbg/native/vdm`). Per-file `SPDX-License-Identifier` headers and [`LICENSE`](LICENSE) / [`LICENSES.md`](LICENSES.md) govern each file.
