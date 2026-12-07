@@ -2,6 +2,14 @@
 
 **Open-source Windows 11 ARM64 drivers, HAL extension (`AicHal`), Borealis GPU drivers, media stack, and bring-up tooling for Apple Silicon Macs** — part of the [Aurora Silicon](https://github.com/aurora-silicon) project.
 
+> [!NOTE]
+> **About this fork:** this is a fork of
+> [`aurora-silicon/Glass`](https://github.com/aurora-silicon/Glass) that adds
+> bring-up for the **MacBook Air 15" (M4, `j715`, T8132 / G16G)**. The M4 work
+> is new and partial: see [`targets/j715/`](targets/j715/README.md) for its
+> status, boot chain and the `AppleAgxWddm` G16G port. Everything else is
+> upstream Glass.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Branch: unified-windows](https://img.shields.io/badge/branch-unified--windows-2ea44f.svg)](https://github.com/aurora-silicon/Glass/tree/unified-windows)
 [![Platform: Windows 11 ARM64](https://img.shields.io/badge/Windows%2011-ARM64-0078D6.svg)](#hardware-compatibility)
@@ -78,6 +86,7 @@ flowchart TB
     subgraph glass["Glass (unified-windows, MIT)"]
         hal["AicHal · AppleCpuFreqPep · AppleTso"]
         gfx["Borealis Drivers — AppleAgxWddm (Unified WDDM Render + DCP Display)"]
+        g16["AppleAgxWddm J715 backend (fork) — agx16 G16G firmware session (g16/) + agxw_g16_boot · M4 port in progress"]
         io["AppleNvme · AppleMtpHid · AppleIsp · AppleAne · AppleAvd / AppleAve"]
         net["Wireless (AppleCentauri* / AppleBcm*) · SMC / AOP Sensors · USB-C / USB4 · SDHost"]
         um["Borealis UMD (umd/ AuroraD3D11Triton) · apps/ (AuroraControl, AuroraFanControl)"]
@@ -92,7 +101,11 @@ flowchart TB
     win --- net
     win --- um
     gfx <--> mesa
+    gfx --- g16
 ```
+
+The M4 MacBook Air (`j715`) boots through its own hypervisor and Mu builds; its
+boot chain and driver map are drawn in [`targets/j715/`](targets/j715/README.md).
 
 ---
 
@@ -113,12 +126,14 @@ flowchart TB
 | **MacBook Pro 14" (M6)** | `j804` | `T8152` / G18 | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) carrier + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Carrier-hosted desktop** ([`targets/j804/`](targets/j804/windows/README.md)) — GPU-composited DWM, NVMe/RAM AHCI, input |
 | **MacBook Pro 14" (M5 Pro)** | `j714s` | `T6050` | Aura / SPTM + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Bring-up profile** ([`targets/j714s/`](targets/j714s/windows/README.md)) |
 | **MacBook Pro 14" (M2 Pro)** | `j414s` | `T6020` / G14S | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Reference target** ([`targets/j414s/`](targets/j414s/)) |
+| **MacBook Air 15" (M4)** *(this fork)* | `j715` | `T8132` / G16G | J715 hypervisor (from `aura`) + J715 Mu (from `mu`) | **Bring-up** ([`targets/j715/`](targets/j715/README.md)) — Windows on the internal SSD, Wi-Fi/BT, keyboard + Precision Touchpad, Vulkan/OpenGL on the GPU (companion drivers); `AppleAgxWddm` G16G port in progress |
 
 > [!NOTE]
 > Sibling Macs on the same SoC (for example M5 Air 15" `j815`, M5 Pro/Max
 > variants, or M3 Max 14" `j514c`/`j514m`) share silicon foundations but are
-> **untested** unless explicitly listed above. All other Apple Silicon Macs
-> (M1, M4, A18 Pro) are not yet supported as tested Windows boot targets.
+> **untested** unless explicitly listed above. M1 and A18 Pro Macs are not yet
+> supported as tested Windows boot targets; the M4 MacBook Air 15" (`j715`) is
+> in bring-up in this fork.
 
 ### Subsystem Matrix (Active Targets)
 
@@ -256,7 +271,7 @@ with `pnputil /add-driver <driver>.inf /install`.
 | [`gpu/`](gpu/) | **Borealis** GPU build overlays/patches (`honeykrisp-port`, `dxvk-port`, `vkd3d-port`, `vulkan-loader-port`), probes (`vkprobe`, `vktests`, `dxil-corpus`) |
 | [`apps/`](apps/) | Windows companion utilities (`AuroraControl`, `AuroraFanControl` [.NET 10], `AuroraFurMarkVK`) |
 | [`auroradbg/`](auroradbg/) | `abg` build, boot, recovery, and guest-control CLI/service |
-| [`targets/`](targets/) | Per-machine manifests and target profiles (`j414s`, `j714s`, `j804`; `j813`/`j516c` boot/ACPI profiles live in `aura`/`mu` on `unified-windows`) |
+| [`targets/`](targets/) | Per-machine manifests and target profiles (`j414s`, `j714s`, `j715`, `j804`; `j813`/`j516c` boot/ACPI profiles live in `aura`/`mu` on `unified-windows`) |
 | [`integration/`](integration/) | Host/hardware integration and differential test harnesses |
 | [`tests/`](tests/) | Repository-level host contracts, platform test runner (`run-platform-host-tests.sh`), and `check-kernel-safety.py` |
 | [`tools/`](tools/) | Unified driver CLI (`tools/driver`), signing, packaging, firmware staging, and telemetry decoders |
