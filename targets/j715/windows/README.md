@@ -1,8 +1,9 @@
 # J715 Windows drivers (MacBook Air 15″, M4)
 
-Windows 11 drivers for the MacBook Air 15″ (M4). They work only on that Mac, booted through the J715
-hypervisor and Mu build (see [`targets/j715`](../README.md)). That boot stack sets up the hardware these
-drivers talk to; without it the devices do not exist and nothing installs.
+Windows 11 drivers for the MacBook Air 15″ (M4), where they are tested. They work only under the M4
+hypervisor and Mu build (see [`targets/j715`](../README.md)), which sets up the hardware these drivers talk to;
+without it the devices do not exist and nothing installs. The other M4 Macs use the same drivers through their
+test builds ([`targets/m4`](../../m4/README.md)).
 
 | Feature | Driver | Download |
 | :--- | :--- | :--- |
@@ -11,6 +12,11 @@ drivers talk to; without it the devices do not exist and nothing installs.
 
 The internal SSD, every CPU core, the keyboard and the trackpad need no Windows driver on this Mac:
 the hypervisor presents them as standard devices that Windows' own drivers run.
+
+**Next Wi‑Fi version (1.0.0.23, source here, not released yet):** it picks the board file for its chip from the
+chip's own OTP, as macOS does, so one package fits every M4 module (kos, garden, guam, paradise, prospero,
+sakhalin). Its `copy-firmware.sh` copies the module's files under neutral names (`wlan.*`, `wlan-nvram.txt`).
+The 1.0.0.22 download keeps its own matching script. 1.0.0.23 is released once it has run on the J715.
 
 ## Install
 

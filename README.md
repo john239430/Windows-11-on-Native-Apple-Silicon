@@ -13,7 +13,7 @@ Windows 11 drivers for Mac computers with Apple silicon.
 
 > [!NOTE]
 > A fork of [aurora-silicon/Glass](https://github.com/aurora-silicon/Glass) that adds the
-> **MacBook Air 15″ (M4)**. Everything else is upstream Glass.
+> **MacBook Air 15″ (M4)**, and test builds for the other M4 Macs. Everything else is upstream Glass.
 
 > [!WARNING]
 > Experimental. Windows needs test signing (`bcdedit /set testsigning on`) and can
@@ -49,8 +49,9 @@ Windows 11 drivers for Mac computers with Apple silicon.
 | Starts without test signing | ○ | ○ | ○ | ○ | ○ | ○ |
 
 Click a ● to get that driver. On the MacBook Air 15″ (M4), Wi‑Fi and Bluetooth are downloads
-and its other ● need no Windows driver; it needs the J715 boot stack
-([targets/j715](targets/j715/README.md)). On the other Macs, a ● opens the driver's source in upstream Glass.
+and its other ● need no Windows driver; it needs the M4 boot stack ([targets/j715](targets/j715/README.md);
+source in this fork's [aura](https://github.com/john239430/aura/tree/m4-windows) and [mu](https://github.com/john239430/mu/tree/m4-windows)). On the other Macs, a ● opens the driver's source in upstream
+Glass.
 
 Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac mini are ready to test:
 [help test](targets/m4/README.md).
@@ -190,6 +191,8 @@ Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac
 | [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** | Project Mu UEFI firmware and per-Mac ACPI / CSRT / MADT / SMBIOS publication |
 | [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | **Borealis** user-mode GPU drivers: Vulkan 1.4 ICD (`vulkan_asahi.dll`), native ARM64X Direct3D 12 (`AuroraD3D12.dll`), `AuroraD3D11`, and OpenGL |
 | [`aurora-silicon/aurora-installer`](https://github.com/aurora-silicon/aurora-installer) | **`main`** | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\`) for Windows & Linux |
+| [`john239430/aura`](https://github.com/john239430/aura/tree/m4-windows) *(this fork's)* | **`m4-windows`** | The M4 Macs' hypervisor: native launch from the SSD, emulated NVMe, USB keyboard and Precision Touchpad (fitted to each trackpad), Wi-Fi/BT handoff, CPU clocks, battery |
+| [`john239430/mu`](https://github.com/john239430/mu/tree/m4-windows) *(this fork's)* | **`m4-windows`** | Mu for the six M4 Macs (`MacBookAir15M4`, `MacBookAir13M4`, `MacBookPro14M4`, `iMac24M4`, `iMac24M4TwoPort`, `MacMini2024`) |
 
 Clone the complete Windows stack on the exact matching branches:
 
@@ -237,7 +240,7 @@ flowchart TB
     subgraph glass["Glass (unified-windows, MIT)"]
         hal["AicHal · AppleCpuFreqPep · AppleTso"]
         gfx["Borealis Drivers — AppleAgxWddm (Unified WDDM Render + DCP Display)"]
-        g16["AppleAgxWddm J715 backend (fork) — agx16 G16G firmware session (g16/) + agxw_g16_boot · M4 port in progress"]
+        g16["AppleAgxWddm J715 backend (fork) — agx16 G16G firmware session (g16/) + agxw_g16_boot · boot probe built"]
         io["AppleNvme · AppleMtpHid · AppleIsp · AppleAne · AppleAvd / AppleAve"]
         net["Wireless (AppleCentauri* / AppleBcm*) · SMC / AOP Sensors · USB-C / USB4 · SDHost"]
         um["Borealis UMD (umd/ AuroraD3D11Triton) · apps/ (AuroraControl, AuroraFanControl)"]
@@ -270,14 +273,15 @@ boot chain and driver map are drawn in [`targets/j715/`](targets/j715/README.md)
 | **MacBook Pro 14" (M6)** | `j804` | `T8152` / G18G | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) carrier + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Carrier-hosted desktop** ([`targets/j804/`](targets/j804/windows/README.md)) — 120 Hz VRR/HDR10 GPU desktop, NVMe AHCI, CPPC v3 DVFS + TSO, N1 Wi-Fi/BT, Camera, Audio (mics/jack/speakers), Touch ID (SEP + WBDI), SDXC (`AppleSdHost`), AVE/ANE bring-up, SMC/Fan/Backlight |
 | **MacBook Pro 14" (M5 Pro)** | `j714s` | `T6050` | Aura / SPTM + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Bring-up profile** ([`targets/j714s/`](targets/j714s/windows/README.md)) |
 | **MacBook Pro 14" (M2 Pro)** | `j414s` | `T6020` / G14S | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Reference target** ([`targets/j414s/`](targets/j414s/)) |
-| **MacBook Air 15" (M4)** *(this fork)* | `j715` | `T8132` / G16G | J715 hypervisor (from `aura`) + J715 Mu (from `mu`) | **Bring-up** ([`targets/j715/`](targets/j715/README.md)) — Windows on the internal SSD, Wi-Fi/BT, keyboard + Precision Touchpad, Vulkan/OpenGL on the GPU (companion drivers); `AppleAgxWddm` G16G port in progress |
+| **MacBook Air 15" (M4)** *(this fork)* | `j715` | `T8132` / G16G | [`aura`](https://github.com/john239430/aura/tree/m4-windows) + [`mu`](https://github.com/john239430/mu/tree/m4-windows) (`m4-windows`) | **Bring-up** ([`targets/j715/`](targets/j715/README.md)) — Windows on the internal SSD, Wi-Fi/BT, keyboard + Precision Touchpad, Vulkan/OpenGL on the GPU (companion drivers); `AppleAgxWddm` G16G boot probe built |
+| **MacBook Air 13", MacBook Pro 14", iMac, Mac mini (M4)** *(this fork)* | `j713` `j604` `j623` `j624` `j773g` | `T8132` / G16G | [`aura`](https://github.com/john239430/aura/tree/m4-windows) + [`mu`](https://github.com/john239430/mu/tree/m4-windows) (`m4-windows`) | **Test builds** ([`targets/m4/`](targets/m4/README.md)) — the J715's stack with each Mac's board, trackpad and Wi-Fi module; untested |
 
 > [!NOTE]
 > Sibling Macs on the same SoC (for example M5 Air 15" `j815`, M5 Pro/Max
 > variants, or M3 Max 14" `j514c`/`j514m`) share silicon foundations but are
 > **untested** unless explicitly listed above. M1 and A18 Pro Macs are not yet
 > supported as tested Windows boot targets; the M4 MacBook Air 15" (`j715`) is
-> in bring-up in this fork.
+> in bring-up in this fork, and the other M4 Macs have test builds.
 
 **Legend:** `✅` Working (hardware-verified on Windows 11 ARM64) · `🟡` Partial / in bring-up · `❌` Not yet supported · `—` Not applicable
 

@@ -3,26 +3,29 @@
 **SoC:** T8132 · **GPU:** G16G (one cluster, 10 cores), firmware 25G83 · **CPU:** 4 P + 6 E cores
 
 This fork brings up Windows 11 ARM64 on the M4 MacBook Air 15". The Windows side runs under
-an EL2 hypervisor derived from `aura` and a Project Mu build derived from `mu`, both carrying
-J715 changes. Several J715 drivers are maintained in a companion tree and are **not yet in
-this repository**; the table says where each piece lives.
+an EL2 hypervisor derived from `aura` and a Project Mu build derived from `mu`, both with the
+M4 changes: [john239430/aura](https://github.com/john239430/aura/tree/m4-windows) and [john239430/mu](https://github.com/john239430/mu/tree/m4-windows), branch `m4-windows`. The Wi-Fi and
+Bluetooth drivers are in [windows/](windows/README.md). The display-only and render-only GPU drivers
+are still in a companion tree, **not yet in this repository**. The table says where each piece lives.
+The same stack has test builds for the other M4 Macs: [targets/m4](../m4/README.md).
 
 ## Status
 
 | Subsystem | State | How |
 | :--- | :--- | :--- |
-| **Boot & internal SSD** | ✅ | Windows boots from its own partition on the internal SSD. The hypervisor presents ANS as an emulated PCI NVMe controller. *(companion)* |
-| **Boot without a host Mac** | 🟡 | The hypervisor loads Mu, the loader and the trackpad firmware from Windows' own ESP (verified). The standalone Stage 2 that launches with no host attached is built but not installed yet. *(companion)* |
-| **CPU / SMP & interrupts** | ✅ | 10 cores; the hypervisor's vGIC. No `AicHal`, no kernel patches (PatchGuard stays intact). *(companion)* |
-| **CPU frequency** | 🟡 | P and E clusters set at launch, plus a hypervisor load governor. No PEP yet. *(companion)* |
+| **Boot & internal SSD** | ✅ | Windows boots from its own partition on the internal SSD. The hypervisor presents ANS as an emulated PCI NVMe controller. *(aura, Mu)* |
+| **Boot without a host Mac** | 🟡 | The hypervisor loads Mu, the loader and the trackpad firmware from Windows' own ESP (verified). The standalone Stage 2 that launches with no host attached is built but not installed yet; it can now find Windows' partition by itself. *(aura)* |
+| **CPU / SMP & interrupts** | ✅ | 10 cores; the hypervisor's vGIC. No `AicHal`, no kernel patches (PatchGuard stays intact). *(aura)* |
+| **CPU frequency** | 🟡 | P and E clusters set at launch, plus a hypervisor load governor. No PEP yet. *(aura, Mu)* |
 | **Display** | 🟡 | A display-only WDDM driver on the iBoot framebuffer, which the hypervisor copies to the panel (2880 × 1864). No DCP driver yet. *(companion)* |
-| **3D GPU** | 🟡 | A render-only WDDM adapter runs Vulkan and OpenGL 4.6 apps on the M4 GPU with Mesa's asahi drivers. DWM still composes on the CPU. The `AppleAgxWddm` G16G port (below) is what brings DWM, D3D11 and D3D12. *(companion; port in this repo)* |
-| **Keyboard & trackpad** | ✅ | The hypervisor presents the MTP keyboard and trackpad as USB HID: a keyboard and a Precision Touchpad. *(companion)* |
-| **Wi-Fi** | ✅ | Broadcom BCM4388 (WiFiCx, native 802.11 data path, WPA2). *(companion)* |
-| **Bluetooth** | ✅ | Broadcom BCM4388 HCI. *(companion)* |
-| **USB-C** | 🟡 | The left port works as a USB 2 host (USB Ethernet works). No USB 3, Thunderbolt or right port yet. *(companion)* |
-| **Battery** | 🟡 | The hypervisor reads the SMC battery keys and Mu publishes an ACPI battery. *(companion)* |
-| **Audio, camera, sleep** | ❌ | Not yet. J715 audio is AOP-managed (no MCA node), like the J804 work in `AppleAopAudio`. |
+| **3D GPU** | 🟡 | A render-only WDDM adapter ("Apple M4 Metal Graphics") runs Vulkan and OpenGL 4.6 apps on the M4 GPU with Mesa's asahi drivers. DWM still composes on the CPU. The `AppleAgxWddm` G16G port (below) is what brings DWM, D3D11 and D3D12; its boot probe is built and queued for its first run. *(companion; port in this repo)* |
+| **Keyboard & trackpad** | ✅ | The hypervisor presents the MTP keyboard and trackpad as USB HID: a keyboard and a Precision Touchpad, fitted to the trackpad's own size (asked at start-up; the J715 keeps its measured one). *(aura)* |
+| **Wi-Fi** | ✅ | Broadcom BCM4388 (WiFiCx, native 802.11 data path, WPA2), [`bcm4388wcx`](windows/drivers/bcm4388wcx) 1.0.0.22. 1.0.0.23 picks the board file by the chip's OTP as macOS does, for every M4 module; built and queued for its first run. *(this repo)* |
+| **Bluetooth** | ✅ | Broadcom BCM4388 HCI, [`bcm4388bt`](windows/drivers/bcm4388bt) 1.0.0.6. *(this repo)* |
+| **USB-C** | 🟡 | The left port works as a USB 2 host (USB Ethernet works). No USB 3, Thunderbolt or right port yet. *(aura, Mu)* |
+| **Battery** | 🟡 | The hypervisor reads the SMC battery keys and Mu publishes an ACPI battery. *(aura, Mu)* |
+| **Audio** | ❌ | Not yet. J715 audio is AOP-managed (no MCA node). Upstream's M6 (J804) `AppleAopAudio` has the same CS42L84 codec and SN012776 amps; the M4's addresses for it are worked out and a read-only survey of the AOP is queued ([`aop_survey.py`](../m4/tools/aop_survey.py)). |
+| **Camera, sleep** | ❌ | Not yet. |
 | **Secure Boot (no test signing)** | ❌ | Test Signing required. |
 
 ## Boot chain without a host Mac
@@ -40,7 +43,7 @@ flowchart TB
         dod["Display-only driver (framebuffer)"]
         kmd["Render-only M4 GPU adapter + Mesa Vulkan/OpenGL"]
         wl["BCM4388 Wi-Fi + Bluetooth"]
-        agxw["AppleAgxWddm J715 (this repo): G16G port in progress"]
+        agxw["AppleAgxWddm J715 (this repo): boot probe built, queued"]
     end
 
     iboot --> stage2
@@ -75,7 +78,7 @@ flowchart LR
 
 | Phase | State |
 | :--- | :--- |
-| A · Boot | 🟡 Profile, identity, KMD ranges, the agx3 boot glue and the KMD backend (`km/AppleAgxWddmJ715*.c`, a one-shot boot probe) build; the first run on hardware is next |
+| A · Boot | 🟡 Profile, identity, KMD ranges, the agx3 boot glue and the KMD backend (`km/AppleAgxWddmJ715*.c`, a one-shot boot probe) build; the probe is packaged as a test device ([`agxw-j715-probe`](windows/drivers/agxw-j715-probe/README.md)) and queued for its first run |
 | B · Compute | ❌ |
 | C · Render | ❌ |
 | D · Display | ❌ |
