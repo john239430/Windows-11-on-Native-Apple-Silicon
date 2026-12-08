@@ -93,6 +93,8 @@ Downloads ([release m4-test-2026.12.07](https://github.com/john239430/Windows-11
 - `m4-test-<board>-2026.12.07.zip` for your Mac: `j713` (MacBook Air 13″), `j604` (MacBook Pro 14″), `j623`
   (iMac, two ports), `j624` (iMac, four ports) or `j773g` (Mac mini). aura's Stage 2 for your Mac's EFI
   partition, and Mu and the loader for Windows' EFI partition. Its README says where each file goes.
+  Updated late on 2026-12-07: Stage 2 now sends the SSD's interrupt to the core Windows routes it to. Before,
+  disk requests could wait up to 100 ms, and Task Manager showed the SSD almost always busy.
 - `bcm4388wcx-m4-1.0.0.22.zip` and `bcm4388bt-m4-1.0.0.6.zip`: the Wi‑Fi and Bluetooth drivers, with the
   scripts that copy your module's firmware.
 
