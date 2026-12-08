@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleAgxWddm's J715 (MacBook Air 15" M4, G16G) boot probe as a root-enumerated test device, ROOT\AGXWJ715.
+; It selects the boot probe (AgxwStartMode 'G17B') on the J715 profile (AgxwDiagnosticHardwareProfile 3).
+; Installed like this it touches no hardware: the probe runs only in a boot armed with the driver-key value
+; AgxwBootArm = 'G17B', which it deletes before its first register access. It boots the GPU firmware,
+; records AgxwJ715Probe, AgxwBootTrace and AgxwBootOutcome in its driver key, and fails its start on
+; purpose, so the display driver already on the panel keeps it. The M4's GPU firmware boots once per
+; power-on: arm it only for a boot in which no other driver boots the GPU (agx16kmd: GpuBoot 0).
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/07/2026,0.1.715.1
+CatalogFile = AppleAgxWddmJ715Probe.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAgxWddm.sys = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NTarm64.10.0...26100
+
+[Standard.NTarm64.10.0...26100]
+%J715Probe.DeviceDesc% = AgxwJ715Probe, ROOT\AGXWJ715
+
+[AgxwJ715Probe.NT]
+FeatureScore = D6
+CopyFiles    = AgxwJ715Probe_Driver
+AddReg       = AgxwJ715Probe_Settings
+
+[AgxwJ715Probe_Driver]
+AppleAgxWddm.sys
+
+[AgxwJ715Probe_Settings]
+HKR,, AgxwStartMode, %REG_DWORD%, 0x47313742
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 3
+
+[AgxwJ715Probe.NT.Services]
+AddService = AppleAgxWddmJ715, 0x00000002, AgxwJ715Probe_Service
+
+[AgxwJ715Probe_Service]
+DisplayName   = %SvcDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleAgxWddm.sys
+
+[Strings]
+ProviderString       = "M4 port of Glass (test)"
+StdMfg               = "M4 port of Glass (test)"
+DiskName             = "AppleAgxWddm J715 boot probe"
+J715Probe.DeviceDesc = "Apple M4 GPU boot probe (AppleAgxWddm, J715, test)"
+SvcDesc              = "AppleAgxWddm J715 boot probe"
+REG_DWORD            = 0x00010001
