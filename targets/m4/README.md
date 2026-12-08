@@ -31,8 +31,8 @@ What differs:
   for yours.
 - **Speakers.** The Air 13″ has four speakers, the Air 15″ and Pro 14″ six. Audio doesn't work yet on any M4.
 - **Ports.** The Pro 14″ has a third Thunderbolt port, HDMI and an SD slot. Windows doesn't see them yet.
-- **Trackpad size.** Pointer speed matches, but the edges may not reach the screen edges until we have
-  your Mac's numbers. Step 1's report gives them to us.
+- **Trackpad size.** aura asks each trackpad for its size at start-up and fits Windows' touchpad to it
+  (untested outside the Air 15″; the log shows what the trackpad answered).
 
 ## What you need
 
@@ -73,7 +73,7 @@ The test build for these Macs is the J715's, changed only where your Mac differs
 
 | Piece | What changed for your Mac |
 | :--- | :--- |
-| aura (hypervisor) | Accepts boards J713 (0x2c) and J604 (0x22) for the built-in keyboard and trackpad, and the iMac J623 (0x24), J624 (0x26) and Mac mini J773g (0x2a) without them. Skips the GPU memory reserve on 16 GB Macs. Finds Windows' partition on the SSD by itself (read only), instead of the J715's built-in one |
+| aura (hypervisor) | Accepts boards J713 (0x2c) and J604 (0x22) for the built-in keyboard and trackpad, and the iMac J623 (0x24), J624 (0x26) and Mac mini J773g (0x2a) without them. Fits the touchpad to your trackpad's size. Skips the GPU memory reserve on 16 GB Macs. Finds Windows' partition on the SSD by itself (read only), instead of the J715's built-in one |
 | Mu (UEFI) | Your Mac's name and model number. Takes its memory size from your Mac at start-up. On the iMac and Mac mini: no battery, lid or built-in keyboard |
 | Wi‑Fi and Bluetooth | The same drivers. `copy-firmware.sh` copies your module's firmware from your own macOS |
 | Trackpad firmware (MacBooks) | Made from your own Mac's firmware with [`tools/make_tpmtfw.py`](tools/make_tpmtfw.py). Never shipped here |
