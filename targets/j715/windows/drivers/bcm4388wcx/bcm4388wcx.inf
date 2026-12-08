@@ -1,14 +1,15 @@
 ;
-; bcm4388wcx.inf: Wi-Fi on the MacBook Air M4 (J715) as a native Windows Wi-Fi adapter (WiFiCx): the BCM4388
-; module's Wi-Fi function (ACPI\NTAS4388), driven through Windows' own Wi-Fi stack (networks list, profiles,
-; WPA2). Alternative to bcm4388wl.inf (same device; install one of the two).
+; bcm4388wcx.inf: Wi-Fi on the M4 Macs as a native Windows Wi-Fi adapter (WiFiCx): the BCM4388 module's Wi-Fi
+; function (ACPI\NTAS4388), driven through Windows' own Wi-Fi stack (networks list, profiles, WPA2). Tested on the
+; MacBook Air 15" (J715). The firmware is the Mac's own, copied by copy-firmware.sh under neutral names; the driver
+; picks the board file for its chip from wlan-nvram.txt by the chip's OTP, as macOS does.
 ;
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = Net
 ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %Prov%
-DriverVer   = 12/06/2026,1.0.0.22
+DriverVer   = 12/07/2026,1.0.0.23
 CatalogFile = bcm4388wcx.cat
 PnpLockdown = 1
 
@@ -20,12 +21,11 @@ DefaultDestDir = 13
 
 [SourceDisksFiles]
 bcm4388wcx.sys = 1
-kos.trx       = 1
-kos.sig       = 1
-kos-u.txt     = 1
-kos-a.txt     = 1
-kos.clmb      = 1
-kos.txcb      = 1
+wlan.trx       = 1
+wlan.sig       = 1
+wlan.clmb      = 1
+wlan.txcb      = 1
+wlan-nvram.txt = 1
 
 [Manufacturer]
 %Mfg% = Apple, NTarm64
@@ -49,12 +49,11 @@ CopyFiles           = Wl.Files
 
 [Wl.Files]
 bcm4388wcx.sys
-kos.trx
-kos.sig
-kos-u.txt
-kos-a.txt
-kos.clmb
-kos.txcb
+wlan.trx
+wlan.sig
+wlan.clmb
+wlan.txcb
+wlan-nvram.txt
 
 [Wl.reg]
 HKR, Ndi,            Service,    0, "bcm4388wcx"

@@ -490,14 +490,137 @@ static VOID ReadOtp(PWL_DEV d)
     WlLog(d, "OTP: module '%s' vendor '%s' version '%s'", d->OtpModule, d->OtpVendor, d->OtpVersion);
 }
 
+/* A file of the package under its name, else under the J715's older name (packages before 1.0.0.23). */
+static NTSTATUS WlReadFirmware(PWL_DEV d, PCWSTR name, PCWSTR legacy, PUCHAR *data, ULONG *len)
+{
+    NTSTATUS st = WlReadFile(d, name, data, len);
+    return NT_SUCCESS(st) || !legacy ? st : WlReadFile(d, legacy, data, len);
+}
+
+static CHAR Lower(CHAR c)
+{
+    return c >= 'A' && c <= 'Z' ? (CHAR)(c + 32) : c;
+}
+
+/* The field after `key` in a board file name, up to the next '_' (or the ".txt" for the version, key "__m-"). */
+static BOOLEAN BoardField(const CHAR *name, ULONG n, PCSTR key, BOOLEAN toEnd, CHAR *out, ULONG outsz)
+{
+    ULONG kl = 0;
+    while (key[kl])
+        kl++;
+    for (ULONG i = 0; i + kl <= n; i++) {
+        ULONG k = 0;
+        while (k < kl && name[i + k] == key[k])
+            k++;
+        if (k != kl)
+            continue;
+        ULONG s = i + kl, e = s;
+        ULONG end = toEnd && n >= 4 && name[n - 4] == '.' ? n - 4 : n;
+        while (e < end && (toEnd || name[e] != '_'))
+            e++;
+        if (e - s + 1 > outsz)
+            return FALSE;
+        for (ULONG j = s; j < e; j++)
+            out[j - s] = name[j];
+        out[e - s] = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN SameNoCase(const CHAR *a, const CHAR *b)
+{
+    while (*a && Lower(*a) == Lower(*b))
+        a++, b++;
+    return !*a && !*b;
+}
+
+/*
+ * The board (NVRAM) file macOS picks for this chip: P-<module>_M-<OTP module>_V-<OTP vendor>__m-<OTP version>.txt.
+ * The package carries all of the Mac's module's board files in wlan-nvram.txt, each after a "#### FILE: <name>"
+ * line (copy-firmware.sh); the one whose M and V fields match the chip's OTP is used, and among those the one whose
+ * version matches too. Packages before 1.0.0.23 carry the J715's two as kos-u.txt and kos-a.txt (by OTP vendor).
+ */
+static NTSTATUS ReadBoardFile(PWL_DEV d, PUCHAR *txt, ULONG *len)
+{
+    static const CHAR hdr[] = "#### FILE: ";
+    const ULONG hl = sizeof(hdr) - 1;
+    PUCHAR b;
+    ULONG bl;
+    NTSTATUS st = WlReadFile(d, L"wlan-nvram.txt", &b, &bl);
+    if (NT_SUCCESS(st)) {
+        ULONG bestS = 0, bestE = 0, bestScore = 0, files = 0;
+        CHAR best[96] = {0};
+        for (ULONG i = 0; i < bl;) {
+            BOOLEAN isHdr = i + hl <= bl && RtlCompareMemory(b + i, hdr, hl) == hl;
+            if (!isHdr) {
+                while (i < bl && b[i] != '\n')
+                    i++;
+                i++;
+                continue;
+            }
+            ULONG ns = i + hl, ne = ns;
+            while (ne < bl && b[ne] != '\n' && b[ne] != '\r')
+                ne++;
+            ULONG cs = ne;
+            while (cs < bl && (b[cs] == '\r' || b[cs] == '\n'))
+                cs++;
+            ULONG ce = cs;
+            while (ce < bl && !(b[ce - 1] == '\n' && ce + hl <= bl && RtlCompareMemory(b + ce, hdr, hl) == hl))
+                ce++;
+            CHAR name[96] = {0}, m[16], v[16], ver[16];
+            ULONG nl = ne - ns < sizeof(name) - 1 ? ne - ns : sizeof(name) - 1;
+            RtlCopyMemory(name, b + ns, nl);
+            ULONG score = 0;
+            if (BoardField(name, nl, "_M-", FALSE, m, sizeof(m)) && SameNoCase(m, d->OtpModule))
+                score += 4;
+            if (BoardField(name, nl, "_V-", FALSE, v, sizeof(v)) && SameNoCase(v, d->OtpVendor))
+                score += 2;
+            if (BoardField(name, nl, "__m-", TRUE, ver, sizeof(ver)) && SameNoCase(ver, d->OtpVersion))
+                score += 1;
+            files++;
+            if (score >= 6 && score > bestScore) {
+                bestScore = score;
+                bestS = cs;
+                bestE = ce;
+                RtlCopyMemory(best, name, sizeof(best));
+            }
+            i = ce;
+        }
+        if (bestScore) {
+            PUCHAR t = ExAllocatePool2(POOL_FLAG_PAGED, bestE - bestS + 1, WL_TAG);
+            if (!t) {
+                ExFreePoolWithTag(b, WL_TAG);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            RtlCopyMemory(t, b + bestS, bestE - bestS);
+            t[bestE - bestS] = 0;
+            ExFreePoolWithTag(b, WL_TAG);
+            if (best[0] == 'P' && best[1] == '-')
+                BoardField(best, (ULONG)strlen(best), "P-", FALSE, d->Instance, sizeof(d->Instance));
+            WlLog(d, "board file %s (of %u in wlan-nvram.txt), module '%s'", best, files, d->Instance);
+            *txt = t;
+            *len = bestE - bestS;
+            return STATUS_SUCCESS;
+        }
+        WlLog(d, "wlan-nvram.txt: none of its %u board files is for OTP module '%s' vendor '%s'", files, d->OtpModule,
+              d->OtpVendor);
+        ExFreePoolWithTag(b, WL_TAG);
+    }
+    WCHAR name[32];
+    RtlStringCbPrintfW(name, sizeof(name), L"kos-%ws.txt", d->OtpVendor[0] == 'a' ? L"a" : L"u");
+    st = WlReadFile(d, name, txt, len);
+    if (NT_SUCCESS(st))
+        RtlStringCbCopyA(d->Instance, sizeof(d->Instance), "kos");
+    return st;
+}
+
 /* key=value lines -> NUL-separated entries, macaddr from the ADT, padding and the length token */
 static NTSTATUS BuildNvram(PWL_DEV d, PUCHAR *out, ULONG *outLen)
 {
-    WCHAR name[32];
     PUCHAR txt;
     ULONG len;
-    RtlStringCbPrintfW(name, sizeof(name), L"kos-%ws.txt", d->OtpVendor[0] == 'a' ? L"a" : L"u");
-    NTSTATUS st = WlReadFile(d, name, &txt, &len);
+    NTSTATUS st = ReadBoardFile(d, &txt, &len);
     if (!NT_SUCCESS(st))
         return st;
     PUCHAR nv = ExAllocatePool2(POOL_FLAG_PAGED, len + 64, WL_TAG);
@@ -543,7 +666,7 @@ static NTSTATUS BuildNvram(PWL_DEV d, PUCHAR *out, ULONG *outLen)
     tok = ((~tok & 0xffff) << 16) | (tok & 0xffff);
     RtlCopyMemory(nv + n, &tok, 4);
     n += 4;
-    WlLog(d, "NVRAM %ws: %u entries, %u bytes", name, entries + 1, n);
+    WlLog(d, "NVRAM for module '%s': %u entries, %u bytes", d->Instance, entries + 1, n);
     *out = nv;
     *outLen = n;
     return STATUS_SUCCESS;
@@ -566,8 +689,9 @@ static NTSTATUS Download(PWL_DEV d)
     ULONG fwLen, sigLen, nvLen;
     NTSTATUS st;
 
-    if (!NT_SUCCESS(st = WlReadFile(d, L"kos.trx", &fw, &fwLen)) ||
-        !NT_SUCCESS(st = WlReadFile(d, L"kos.sig", &sig, &sigLen)) || !NT_SUCCESS(st = BuildNvram(d, &nv, &nvLen)))
+    if (!NT_SUCCESS(st = WlReadFirmware(d, L"wlan.trx", L"kos.trx", &fw, &fwLen)) ||
+        !NT_SUCCESS(st = WlReadFirmware(d, L"wlan.sig", L"kos.sig", &sig, &sigLen)) ||
+        !NT_SUCCESS(st = BuildNvram(d, &nv, &nvLen)))
         goto out;
     if (fwLen >= 0x74 && *(ULONG UNALIGNED *)(fw + 0x6c) == 0x534d4152) { /* "SMAR": the image sets the RAM size */
         ULONG rs = *(ULONG UNALIGNED *)(fw + 0x70);

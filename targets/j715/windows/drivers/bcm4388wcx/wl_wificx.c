@@ -746,7 +746,8 @@ static VOID LoadBlob(PWCX c, PCSTR var, const UCHAR *data, ULONG len)
     WlLog(d, "%s: %u bytes, %#x (firmware %ld)", var, len, st, fe);
 }
 
-static VOID LoadFileBlob(PWCX c, PCSTR var, PCWSTR file)
+/* `file`, else `legacy` (the J715's name in packages before 1.0.0.23), from the driver's own folder. */
+static VOID LoadFileBlob(PWCX c, PCSTR var, PCWSTR file, PCWSTR legacy)
 {
     UNICODE_STRING us;
     OBJECT_ATTRIBUTES oa;
@@ -756,10 +757,16 @@ static VOID LoadFileBlob(PWCX c, PCSTR var, PCWSTR file)
         WlLog(&c->Dev, "%s: no driver directory", var);
         return;
     }
-    RtlInitUnicodeString(&us, file);
-    InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, dir, NULL);
-    NTSTATUS st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-                               FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+    for (int k = 0; k < 2 && !NT_SUCCESS(st); k++) {
+        PCWSTR f = k ? legacy : file;
+        if (!f)
+            break;
+        RtlInitUnicodeString(&us, f);
+        InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, dir, NULL);
+        st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                          FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    }
     ZwClose(dir);
     if (!NT_SUCCESS(st)) {
         WlLog(&c->Dev, "%s: cannot open its file (%#x)", var, st);
@@ -783,8 +790,8 @@ static VOID FirmwareInit(PWCX c)
     CHAR ver[256] = {0};
     if (NT_SUCCESS(WlIovarGet(d, "ver", ver, sizeof(ver) - 1)))
         WlLog(d, "firmware: %s", ver);
-    LoadFileBlob(c, "clmload", L"kos.clmb");
-    LoadFileBlob(c, "txcapload", L"kos.txcb");
+    LoadFileBlob(c, "clmload", L"wlan.clmb", L"kos.clmb");
+    LoadFileBlob(c, "txcapload", L"wlan.txcb", L"kos.txcb");
     HV_WLAN_INFO *in = d->Info;
     if (in && in->blob_len[HV_WLAN_BLOB_WIFI_CAL] &&
         in->blob_off[HV_WLAN_BLOB_WIFI_CAL] + in->blob_len[HV_WLAN_BLOB_WIFI_CAL] <= d->InfoLen)
@@ -1599,7 +1606,8 @@ static NTSTATUS SetCapabilities(PWCX c)
     WIFI_DEVICE_CAPABILITIES_INIT(&dc);
     dc.HardwareRadioState = TRUE;
     dc.SoftwareRadioState = TRUE;
-    RtlStringCbCopyA((PCHAR)dc.FirmwareVersion, sizeof(dc.FirmwareVersion), "BCM4388C2 kos");
+    RtlStringCbPrintfA((PCHAR)dc.FirmwareVersion, sizeof(dc.FirmwareVersion), "BCM4388 %s",
+                       c->Dev.Instance[0] ? c->Dev.Instance : "(module unknown)");
     dc.NumRxStreams = 2;
     dc.NumTxStreams = 2;
     dc.NumRadios = 1;

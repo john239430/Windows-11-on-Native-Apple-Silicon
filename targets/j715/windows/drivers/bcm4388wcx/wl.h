@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: ISC */
 /*
- * bcm4388wl.sys: Wi-Fi for the MacBook Air M4 (J715): the BCM4388 C2 "kos" module's Wi-Fi function
+ * bcm4388wl.sys: Wi-Fi for the M4 Macs (first the MacBook Air J715, module "kos"): the BCM4388 module's Wi-Fi function
  * (PCIe function 0) on Windows.
  *
  * The chip/firmware/msgbuf protocol facts come from Linux's brcmfmac (ISC License,
@@ -166,6 +166,7 @@ struct _WL_DEV {
     ULONG MboxInt, MboxMask, H2dMb0, H2dMb1;
     UCHAR P2Rev;
     CHAR OtpModule[16], OtpVendor[16], OtpVersion[16];
+    CHAR Instance[16]; /* the Wi-Fi module (kos, garden, guam, ...): the board file's P- field */
     /* shared */
     ULONG Shared, Flags, Version, RxDataOffset, MaxRxBufPost, Console;
     ULONG IdxSz;

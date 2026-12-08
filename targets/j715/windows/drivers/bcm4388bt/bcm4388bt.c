@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * bcm4388bt.sys: Bluetooth for the MacBook Air M4 (J715): the BCM4388 C2 "Kos" module's Bluetooth
- * function (PCIe function 1), as a Bluetooth Extensible Transport (BthX) for Windows' inbox stack.
+ * bcm4388bt.sys: Bluetooth for the M4 Macs (tested on the MacBook Air J715, module "kos"): the BCM4388 module's
+ * Bluetooth function (PCIe function 1), as a Bluetooth Extensible Transport (BthX) for Windows' inbox stack. Its
+ * firmware files have neutral names (bt-usi/bt-amkor .bin/.ptb); copy-firmware.sh copies the Mac's own module's.
  *
  * Device: ACPI\NTAS438B (Mu DSDT BTH0). Resources: aura's info page (where the function's BARs,
  * config space and DMA window are; the ADT's calibration blob and Bluetooth address), the DMA
