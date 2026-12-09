@@ -136,6 +136,24 @@ static const uint32_t counter_offsets[AGXW_G17_ROLES][3] = {
     {0x300u, 0x310u, 0x320u},
     {0x1773c0u, 0x1773d0u, 0x1773e0u},
 };
+/* common26: the control-state words of each state grid (grids 0x0 and
+ * 0x177400, words at +0x300/+0x310/+0x320; Linux m5 wait_for_opening). */
+static const uint32_t counter_offsets_26b123[AGXW_G17_ROLES][3] = {
+    {0x300u, 0x310u, 0x320u},
+    {0x177700u, 0x177710u, 0x177720u},
+};
+#define COMMON26(b) ((b)->profile == AGXW_G17_PROFILE_26B123)
+/* Host log buffer handed to each coprocessor on the crashlog endpoint before
+ * its init (Linux MSG_LOG_BUFFER: type 9, size in 4 KiB pages at bit 44). */
+#define LOG_BUFFER_TYPE UINT64_C(0x0090000000000000)
+/* Lower-root pages whose tables a common26 firmware samples only at start:
+ * the boot link, the PB/UMA views, the four completion rings and the first
+ * page of the canonical arena (Linux m5_lower_links). */
+static const uint64_t lower_links_26b123[] = {
+    UINT64_C(0x1000080000), UINT64_C(0x7201838000), UINT64_C(0x7201840000),
+    UINT64_C(0x7201848000), UINT64_C(0x7201870000), UINT64_C(0x7201898000),
+    UINT64_C(0x72018c0000), UINT64_C(0x8000000000),
+};
 #define GFX_CONSUMER 0x300u
 #define GFX_PRODUCER 0x320u
 #define CONTROL_RING 0x1ea80u /* shared: 0x1e5c0 + 0x4c0 */
@@ -145,12 +163,26 @@ static const uint32_t counter_offsets[AGXW_G17_ROLES][3] = {
 #define IDLE_RECORD_SIZE CONTROL_RECORD_SIZE
 #define IDLE_OPCODE 0x0au
 #define TVB_GROW_REPLY_OPCODE 0x08u
-/* 25G76 unshifted Region C power_assert_tally (common26 0xe75 - 4). */
-#define REGION_C_POWER_ASSERT_TALLY 0xe71u
+/* Region C per-layout offsets: common26 (26B123) shifts every field from 0x38
+ * upward by +4 bytes relative to 25G76 (Linux g17/fw/m5/power.rs EFFORT /
+ * EFFORT_OVERRIDE and common26 power_assert_tally at 0xe75). */
+struct region_c_layout
+{
+    uint32_t effort;
+    uint32_t effort_override;
+    uint32_t power_assert_tally;
+};
+static const struct region_c_layout region_c_layouts[2] = {
+    {0xe4u, 0xe8u, 0xe71u}, /* 25G76 */
+    {0xe8u, 0xecu, 0xe75u}, /* common26 (26B123) */
+};
 #define STATUS_A_GFX 0xee40u
 #define REPORT_RECORD 0x48u
 #define REPORT_LIMIT 128u
 static const uint32_t status_a[AGXW_G17_ROLES] = {0xee40u, 0xc3100u};
+/* common26 status_a blocks (encode_common26_private_cluster layout); the
+ * report channels keep their offsets inside the block. */
+static const uint32_t status_a_26b123[AGXW_G17_ROLES] = {0xf180u, 0xc3440u};
 static const struct
 {
     uint32_t cursor, records, capacity;
@@ -813,9 +845,21 @@ static int region_overlap(const struct agxw_g17_memory_region *a,
 static int admit(struct agxw_g17_boot *b)
 {
     const struct agxw_g17_memory_region *g = b->config.regions;
-    static const uint64_t minimum[AGXW_G17_REGIONS] = {
+    uint64_t minimum[AGXW_G17_REGIONS] = {
         AGXW_G17_HANDOFF_MIN, AGXW_G17_TTBS_MIN, AGXW_G17_PAGETABLES_MIN, PAGE,
         AGXW_G17_DATA_SIZE_GFX, AGXW_G17_DATA_SIZE_GFX1};
+
+    /* The DATA sizes name the firmware layout: 25G76, or 26B123 (common26),
+     * whose build the loader measured and the UEFI matched before publishing
+     * these sizes. Anything else is refused below. */
+    b->profile = AGXW_G17_PROFILE_25G76;
+    if (g[AGXW_G17_REGION_DATA_GFX].size == AGXW_G17_DATA_SIZE_GFX_26B123 &&
+        g[AGXW_G17_REGION_DATA_GFX1].size == AGXW_G17_DATA_SIZE_GFX1_26B123)
+    {
+        b->profile = AGXW_G17_PROFILE_26B123;
+        minimum[AGXW_G17_REGION_DATA_GFX] = AGXW_G17_DATA_SIZE_GFX_26B123;
+        minimum[AGXW_G17_REGION_DATA_GFX1] = AGXW_G17_DATA_SIZE_GFX1_26B123;
+    }
 
     /* COUNTER-RATE-FAILURES.md: the wait rate comes from the platform. A whole
      * number of ticks per microsecond, 1 to 1000 (24 MHz and 1 GHz alike), and
@@ -1102,6 +1146,23 @@ static int uat_prepare(struct agxw_g17_boot *b)
     barrier(b);
     handoff_unlock(b, handoff);
 
+    if (COMMON26(b))
+    {
+        /* common26: no host crash views (its crash log stays firmware-owned
+         * and its request is echoed); the lower root's tables must be linked
+         * before the start instead (Linux prepare_lower_tables). */
+        status = agxw_kernel_uat_link_tables(
+            &b->mapper, lower_links_26b123,
+            (uint32_t)(sizeof(lower_links_26b123) / sizeof(lower_links_26b123[0])),
+            b->journal, AGXW_G17_MAX_OBJECT_PAGES);
+        if (status)
+        {
+            b->trace.uat_status = status;
+            return fail(b, AGXW_G17_BOOT_ERR_UAT, UINT64_C(0x11C0000000000000));
+        }
+        hw_tlbi(b);
+        return 0;
+    }
     /* Crash-log views, before either instance starts (live_boot.rs new_uat). */
     for (uint32_t role = 0; role < AGXW_G17_ROLES; role++)
     {
@@ -1173,7 +1234,8 @@ uint32_t agxw_g17_counters(const struct agxw_g17_boot *b, uint32_t out[6])
         return 0;
     for (uint32_t r = 0; r < AGXW_G17_ROLES; r++)
         for (uint32_t i = 0; i < 3; i++)
-            out[r * 3 + i] = ld32(p, counter_offsets[r][i]);
+            out[r * 3 + i] = ld32(p, COMMON26(b) ? counter_offsets_26b123[r][i]
+                                                 : counter_offsets[r][i]);
     b->ops.barrier(b->ops.context); /* acquire */
     return 6;
 }
@@ -1297,7 +1359,7 @@ static int publish_tvb_grow_reply(struct agxw_g17_boot *b, uint32_t vm_slot, uin
     st32(shared, off + 0x18u, (uint32_t)halt_count);
     st32(shared, off + 0x1cu, (uint32_t)(halt_count >> 32));
     if (rc != NULL)
-        add32_unaligned(rc, REGION_C_POWER_ASSERT_TALLY, 1u);
+        add32_unaligned(rc, region_c_layouts[COMMON26(b)].power_assert_tally, 1u);
     barrier(b);
     st32(p, GFX_PRODUCER, next);
     barrier(b);
@@ -1314,8 +1376,9 @@ static int drain_reports(struct agxw_g17_boot *b, int *recovery)
     {
         for (uint32_t c = 0; c < 2u; c++)
         {
-            size_t cursor = status_a[role] + report_channels[c].cursor;
-            size_t records = status_a[role] + report_channels[c].records;
+            const uint32_t base = COMMON26(b) ? status_a_26b123[role] : status_a[role];
+            size_t cursor = base + report_channels[c].cursor;
+            size_t records = base + report_channels[c].records;
             uint32_t capacity = report_channels[c].capacity;
             for (uint32_t n = 0; n < REPORT_LIMIT; n++)
             {
@@ -1407,8 +1470,9 @@ uint64_t agxw_g17_initdata_doorbell(uint64_t va, int *valid)
 static int initdata(struct agxw_g17_boot *b, uint32_t role)
 {
     struct agxw_g17_role *r = &b->roles[role];
-    uint64_t va = agxw_g17_object(role == AGXW_G17_ROLE_GFX ? AGXW_G17_PRIMARY_INITDATA
-                                                             : AGXW_G17_SECONDARY_INITDATA)->va;
+    uint64_t va = agxw_g17_profile_object(b->profile, role == AGXW_G17_ROLE_GFX
+                                                          ? AGXW_G17_PRIMARY_INITDATA
+                                                          : AGXW_G17_SECONDARY_INITDATA)->va;
     int valid, status;
     uint64_t doorbell = agxw_g17_initdata_doorbell(va, &valid);
 
@@ -1433,7 +1497,9 @@ static int initdata(struct agxw_g17_boot *b, uint32_t role)
             if (r->acked)
             {
                 wait_done(b, AGXW_G17_WAIT_INITDATA, start);
-                return 0;
+                /* common26: answer the ACK on the doorbell endpoint (Linux
+                 * MSG_INITDATA_DONE, 0x89 with the host bit). */
+                return COMMON26(b) ? send(b, role, EP_CONTROL, POWER_TRANSITION_END) : 0;
             }
             if ((why = wait_expired(b, start, ACK_WAIT_US, i, BACKSTOP(ACK_WAIT_US, ACK_POLL_US))) != 0)
                 return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
@@ -1497,7 +1563,7 @@ static int retire_idle_policy(struct agxw_g17_boot *b)
     st32(shared, IDLE_RECORD, IDLE_OPCODE);
     if (b->graph.buffers[AGXW_G17_REGION_C].cpu != NULL)
         add32_unaligned((uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu,
-                        REGION_C_POWER_ASSERT_TALLY, 1u);
+                        region_c_layouts[COMMON26(b)].power_assert_tally, 1u);
     barrier(b);
     st32(p, GFX_PRODUCER, 2u);
     barrier(b);
@@ -1554,6 +1620,15 @@ static int run(struct agxw_g17_boot *b)
     enter(b, AGXW_G17_STAGE_RTKIT_GFX);
     if ((status = rtkit_boot(b, AGXW_G17_ROLE_GFX)) != 0)
         return status;
+    if (COMMON26(b))
+    {
+        /* common26 clears the gating once both coprocessors run (Linux
+         * boot_m5: right after the boots, before the root adoption). */
+        enter(b, AGXW_G17_STAGE_GATING);
+        b->trace.gating_before = sgx_read(b, GATING_CONTROL);
+        sgx_write(b, GATING_CONTROL, b->trace.gating_before & ~GATING_DISABLE);
+        b->trace.gating_after = sgx_read(b, GATING_CONTROL);
+    }
 
     enter(b, AGXW_G17_STAGE_ADOPT_ROOTS);
     if ((status = service(b)) != 0)
@@ -1563,19 +1638,21 @@ static int run(struct agxw_g17_boot *b)
     enter(b, AGXW_G17_STAGE_GRAPH_BUILD);
     b->trace.timestamp = b->ops.counter(b->ops.context);
     agxw_g17_graph_init(&b->graph);
-    status = agxw_g17_graph_build(&b->graph, &b->config.graph_ops, AGXW_G17_PROFILE_25G76,
+    status = agxw_g17_graph_build(&b->graph, &b->config.graph_ops, b->profile,
                                   b->trace.timestamp);
     if (status)
     {
         b->trace.graph_error = status;
         return fail(b, AGXW_G17_BOOT_ERR_GRAPH, (uint64_t)(uint32_t)status);
     }
-    if (b->config.trace_flags)
+    /* The trace, perf-policy and idle words below are 25G76 offsets; common26
+     * runs with the encoder's values. */
+    if (b->config.trace_flags && !COMMON26(b))
     {
         uint8_t *p = private_cpu(b);
         st32(p, STATUS_A_GFX, ld32(p, STATUS_A_GFX) | b->config.trace_flags);
     }
-    if (b->config.perf_policy == AGXW_G17_PERF_NO_BOOST)
+    if (b->config.perf_policy == AGXW_G17_PERF_NO_BOOST && !COMMON26(b))
     {
         /* Items P1-P2: exactly the three controller words, only if they hold
          * the generated values, before any initdata doorbell. */
@@ -1587,8 +1664,8 @@ static int run(struct agxw_g17_boot *b)
         st32(sh, 0x5d70, 100u);
         st32(sh, 0x5dcc, 100u);
     }
-    b->perf_policy_applied = b->config.perf_policy;
-    if (b->config.idle_off_us != 0u)
+    b->perf_policy_applied = COMMON26(b) ? AGXW_G17_PERF_NATIVE : b->config.perf_policy;
+    if (b->config.idle_off_us != 0u && !COMMON26(b))
     {
         uint8_t *rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
         uint32_t clamped = b->config.idle_off_us;
@@ -1618,10 +1695,30 @@ static int run(struct agxw_g17_boot *b)
     enter(b, AGXW_G17_STAGE_MIRROR_ROOT);
     mirror_root(b);
 
-    enter(b, AGXW_G17_STAGE_GATING);
-    b->trace.gating_before = sgx_read(b, GATING_CONTROL);
-    sgx_write(b, GATING_CONTROL, b->trace.gating_before & ~GATING_DISABLE);
-    b->trace.gating_after = sgx_read(b, GATING_CONTROL);
+    if (COMMON26(b))
+    {
+        /* Host log buffers, GFX1's first and then GFX's, before their init
+         * endpoints start; without them the firmware asks for its log buffer
+         * a second time, which reads as a crash. */
+        static const uint32_t order[AGXW_G17_ROLES] = {AGXW_G17_ROLE_GFX1, AGXW_G17_ROLE_GFX};
+        for (uint32_t i = 0; i < AGXW_G17_ROLES; i++)
+        {
+            const struct agxw_g17_object_info *log = agxw_g17_profile_object(
+                b->profile, order[i] == AGXW_G17_ROLE_GFX ? AGXW_G17_FW_LOG_GFX
+                                                         : AGXW_G17_FW_LOG_GFX1);
+            uint64_t msg = LOG_BUFFER_TYPE | ((uint64_t)(log->bytes >> 12) << 44) |
+                           (log->va & IOVA44);
+            if ((status = send(b, order[i], EP_CRASHLOG, msg)) != 0)
+                return status;
+        }
+    }
+    else
+    {
+        enter(b, AGXW_G17_STAGE_GATING);
+        b->trace.gating_before = sgx_read(b, GATING_CONTROL);
+        sgx_write(b, GATING_CONTROL, b->trace.gating_before & ~GATING_DISABLE);
+        b->trace.gating_after = sgx_read(b, GATING_CONTROL);
+    }
 
     /* GFX1 publishes and ACKs first, then GFX. */
     enter(b, AGXW_G17_STAGE_INITDATA_GFX1);
@@ -1636,6 +1733,13 @@ static int run(struct agxw_g17_boot *b)
     enter(b, AGXW_G17_STAGE_OPENINGS);
     if ((status = retire_openings(b)) != 0)
         return status;
+    if (COMMON26(b))
+    {
+        /* The 25G76 idle-policy record offsets do not apply to common26:
+         * the probe ends with the opening records retired. */
+        enter(b, AGXW_G17_STAGE_RUNNING);
+        return 0;
+    }
     enter(b, AGXW_G17_STAGE_IDLE_POLICY);
     if ((status = retire_idle_policy(b)) != 0)
         return status;
@@ -1688,7 +1792,8 @@ int agxw_g17_boot_reports_pending(struct agxw_g17_boot *b)
     {
         for (uint32_t c = 0; c < 2u; c++)
         {
-            size_t cursor = status_a[role] + report_channels[c].cursor;
+            size_t cursor = (COMMON26(b) ? status_a_26b123[role] : status_a[role]) +
+                            report_channels[c].cursor;
             uint32_t capacity = report_channels[c].capacity;
             uint32_t consumer = ld32(p, cursor);
             uint32_t producer = ld32(p, cursor + 0x20u);
@@ -1715,7 +1820,8 @@ int agxw_g17_boot_reports_need_wake(struct agxw_g17_boot *b)
     {
         for (uint32_t c = 0; c < 2u; c++)
         {
-            size_t cursor = status_a[role] + report_channels[c].cursor;
+            size_t cursor = (COMMON26(b) ? status_a_26b123[role] : status_a[role]) +
+                            report_channels[c].cursor;
             uint32_t capacity = report_channels[c].capacity;
             uint32_t consumer = ld32(p, cursor);
             uint32_t producer = ld32(p, cursor + 0x20u);
@@ -2491,16 +2597,16 @@ int agxw_g17_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
     rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
     if (rc == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
-    /* 25G76 M5 Region C layout is unshifted (common26 shifts >=0x38 by +4 to
-     * 0xe8/0xec, see Linux m5/initdata.rs encode_common26_region_c). On 25G76
-     * effort_override is 0xe8 and effort is 0xe4. Write override=0 first, then
-     * effort, publishing via full system barrier. */
-    st32(rc, 0xe8u, 0u);
-    if (b->ops.barrier)
-        b->ops.barrier(b->ops.context);
-    st32(rc, 0xe4u, effort);
-    if (b->ops.barrier)
-        b->ops.barrier(b->ops.context);
+    /* Write override=0 first, then effort, publishing via full system barrier. */
+    {
+        const struct region_c_layout *rcl = &region_c_layouts[COMMON26(b)];
+        st32(rc, rcl->effort_override, 0u);
+        if (b->ops.barrier)
+            b->ops.barrier(b->ops.context);
+        st32(rc, rcl->effort, effort);
+        if (b->ops.barrier)
+            b->ops.barrier(b->ops.context);
+    }
     b->current_effort = effort;
     return AGXW_G17_BOOT_OK;
 }

@@ -59,6 +59,7 @@
     <ClCompile Include="..\AppleSmc\AppleSmcCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAscCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleRtkitCore.c" />
+    <ClCompile Include="..\AppleAgxGpu\cores\agx-dsd-core\agx_dsd.c" />
     <ClInclude Include="AppleSmcGpio.h" />
     <ClInclude Include="AppleSmcGpioCore.h" />
     <ClInclude Include="AppleSmcGpioHw.h" />

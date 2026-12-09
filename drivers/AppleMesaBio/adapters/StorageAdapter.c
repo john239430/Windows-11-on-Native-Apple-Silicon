@@ -86,7 +86,7 @@ StorageAdapterAttach(
     if (ctx == NULL)
         return E_OUTOFMEMORY;
 
-    Pipeline->StorageContext = ctx;
+    Pipeline->StorageContext = (PWINIBIO_STORAGE_CONTEXT)ctx;
     return S_OK;
 }
 
@@ -209,6 +209,11 @@ StorageAdapterCloseDatabase(
     return S_OK;
 }
 
+static const GUID MESA_STORAGE_VENDOR_FORMAT = {
+    0x6b3a3e1c, 0x2b4d, 0x4e6f,
+    { 0x9a, 0x11, 0x0c, 0x5e, 0x7d, 0x2f, 0x8a, 0x02 }
+};
+
 static HRESULT WINAPI
 StorageAdapterGetDataFormat(
     _Inout_ PWINBIO_PIPELINE Pipeline,
@@ -221,8 +226,8 @@ StorageAdapterGetDataFormat(
     if (Format == NULL || Version == NULL)
         return E_POINTER;
 
-    /* Mirrors the engine adapter's vendor format; records carry no template. */
-    memset(Format, 0, sizeof(*Format));
+    /* Must match EngineAdapterQueryPreferredFormat and WbioSrvc\Databases\Format. */
+    *Format = MESA_STORAGE_VENDOR_FORMAT;
     Version->MajorVersion = 1;
     Version->MinorVersion = 0;
     return S_OK;
@@ -367,7 +372,7 @@ static HRESULT WINAPI
 StorageAdapterQueryByContent(
     _Inout_ PWINBIO_PIPELINE         Pipeline,
     _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor,
-    _In_    PUCHAR                   IndexVector,
+    _In_    PULONG                   IndexVector,
     _In_    SIZE_T                   IndexElementCount
     )
 {
@@ -438,8 +443,8 @@ StorageAdapterGetCurrentRecord(
 
 static HRESULT WINAPI
 StorageAdapterNotifyPowerChange(
-    _Inout_ PWINBIO_PIPELINE          Pipeline,
-    _In_    WINBIO_POWER_CHANGE_STATE PowerEventType
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    ULONG            PowerEventType
     )
 {
     PMESA_STORAGE_CONTEXT ctx;
@@ -449,7 +454,9 @@ StorageAdapterNotifyPowerChange(
 
     /* Our snapshot may be stale across a sleep the SEP also went through. */
     ctx = (PMESA_STORAGE_CONTEXT)Pipeline->StorageContext;
-    if (PowerEventType == WINBIO_POWER_RESUME && ctx->DatabaseOpen)
+    if ((PowerEventType == PBT_APMRESUMEAUTOMATIC ||
+         PowerEventType == PBT_APMRESUMESUSPEND) &&
+        ctx->DatabaseOpen)
         (void)MesaStorageRefresh(Pipeline, ctx);
     return S_OK;
 }
@@ -517,7 +524,7 @@ static const GUID MESA_STORAGE_ADAPTER_ID = {
 };
 
 static WINBIO_STORAGE_INTERFACE g_StorageInterface = {
-    .Version               = { WINBIO_STORAGE_INTERFACE_VERSION_1 },
+    .Version               = WINBIO_STORAGE_INTERFACE_VERSION_2,
     .Type                  = WINBIO_ADAPTER_TYPE_STORAGE,
     .Size                  = sizeof(WINBIO_STORAGE_INTERFACE),
     .AdapterId             = { 0 },

@@ -151,6 +151,10 @@ struct agxw_g17_job_ops {
      * hardware ring (1..AGXW_G17_JOB_MAX_INFLIGHT). 0 selects the compile-time
      * maximum (AGXW_G17_JOB_MAX_INFLIGHT); 1 runs strictly solo on slot 0. */
     uint32_t max_inflight;
+    /* Low byte of the work doorbell (priority << 2 | pipe). 0 keeps the M5
+     * form 0xa (priority 2, pipe 2); otherwise 0x8..0xb (priority 2, any pipe),
+     * anything else is refused at the open. */
+    uint32_t doorbell_low;
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u
 /* Item 87: allocate only ever returns memory that is already zero and was
@@ -528,6 +532,40 @@ struct agxw_g17_target_cache_extra {
     struct agxw_g17_job_object deflake;
 };
 
+/* 26B123 queue-registration evidence (AgxwC26Locator, little-endian, 0x58 bytes).
+ * The 25G76 replay reads the firmware's registration table at fixed DATA offsets;
+ * the 26B123 DATA (0xc0000 bytes) keeps it elsewhere. Once the firmware has
+ * written a queue's control words (its install witness), the DATA is scanned
+ * once for that queue's ring addresses and the scheduler pointer. */
+#define AGXW_G17_JOB_C26_MAGIC UINT32_C(0x43323631) /* "C261" */
+#define AGXW_G17_JOB_C26_UNKNOWN UINT32_C(0xffffffff)
+#define AGXW_G17_JOB_C26_SCANS_MAX 4u
+enum agxw_g17_job_c26_flag {
+    AGXW_G17_JOB_C26_ACTIVE = 1u << 0,          /* the job runs the 26B123 layouts */
+    AGXW_G17_JOB_C26_RENDER_WITNESS = 1u << 1,  /* queues 10/11 control words written */
+    AGXW_G17_JOB_C26_COMPUTE_WITNESS = 1u << 2, /* queue 12 control words written */
+    AGXW_G17_JOB_C26_REG_FOUND = 1u << 3,       /* registration slot located */
+    AGXW_G17_JOB_C26_SCHED_FOUND = 1u << 4,     /* scheduler pointer located */
+    AGXW_G17_JOB_C26_SYNTH_RENDER = 1u << 5,    /* render install taken on the witness alone */
+    AGXW_G17_JOB_C26_SYNTH_COMPUTE = 1u << 6,   /* compute install taken on the witness alone */
+    AGXW_G17_JOB_C26_SCAN_EXHAUSTED = 1u << 7   /* AGXW_G17_JOB_C26_SCANS_MAX scans found nothing */
+};
+struct agxw_g17_job_c26 {
+    uint32_t magic;
+    uint32_t flags;
+    uint32_t data_bytes;  /* the DATA view size the job admitted */
+    uint32_t outer_ring;  /* work channel 8 ring offset in the shared cluster */
+    uint32_t reg_base;    /* DATA offset of registration slot 0, or UNKNOWN */
+    uint32_t reg_qid;     /* the queue whose slot located it */
+    uint32_t sched_base;  /* DATA offset of scheduler pointer 0, or UNKNOWN */
+    uint32_t sched_qid;
+    uint32_t scans;
+    uint32_t doorbell_low; /* low 32 bits of the doorbell the job rings */
+    uint64_t slot[5];      /* the located slot as the firmware wrote it */
+    uint64_t scheduler;    /* the located scheduler pointer */
+};
+_Static_assert(sizeof(struct agxw_g17_job_c26) == 0x58, "AgxwC26Locator layout");
+
 struct agxw_g17_job {
     struct agxw_g17_job_ops ops;
     struct agxw_g17_boot *boot;
@@ -677,6 +715,9 @@ struct agxw_g17_job {
     /* Opaque G15C 26B123 job/queue/pool runtime state (allocated via ops->allocate
      * when boot->config.is_g15c != 0; NULL on J813 G17). */
     void *g15;
+    /* G17G on GPU firmware 26B123 (AGXW_G17_PROFILE_26B123): where the firmware's
+     * queue registration table was found in its DATA, persisted as AgxwC26Locator. */
+    struct agxw_g17_job_c26 c26;
 };
 
 enum agxw_g17_job_phase {

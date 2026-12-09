@@ -25,8 +25,18 @@ typedef struct _CEN_WIFI_BSS {
     UCHAR Ssid[32];
     USHORT RsnCapabilities;
     UCHAR Wpa2Ccmp;
-    UCHAR Reserved;
+    UCHAR Flags; /* CEN_BSS_*; was Reserved (always 0), so the ABI size is unchanged */
 } CEN_WIFI_BSS;
+/* Flags, from the beacon/probe response. AKM bits are set only when the RSN
+ * element's group and a pairwise cipher are CCMP-128. PHY bits name the
+ * highest capability elements the BSS advertises. */
+#define CEN_BSS_AKM_8021X 0x01u  /* 00-0f-ac:1, WPA2-Enterprise */
+#define CEN_BSS_AKM_SAE 0x02u    /* 00-0f-ac:8 (informational: SAE is not implemented) */
+#define CEN_BSS_AKM_PSK256 0x04u /* 00-0f-ac:6 (informational) */
+#define CEN_BSS_PHY_HT 0x10u
+#define CEN_BSS_PHY_VHT 0x20u
+#define CEN_BSS_PHY_HE 0x40u
+#define CEN_BSS_PHY_EHT 0x80u
 typedef struct _CEN_WIFI_SCAN_RESULT {
     ULONG Version, Count;
     CEN_WIFI_BSS Entries[CEN_BSS_LIMIT];

@@ -5,6 +5,27 @@
 
 /* ---- SoC OPP & SMC Sensor Tables ----------------------------------------- */
 
+/* T8152 (Apple M6 / J804) cluster OPP ladders. Index 0 unused; state 1 = 300 MHz;
+ * states 2..8 (ECPU0) and 2..21 (PCPU0) match ADT voltage-states1/5-sram. */
+static const uint32_t kT8152EcpuMhz[9] = {
+    0u, 300u, 972u, 1152u, 1584u, 1980u, 2304u, 2640u, 2940u
+};
+static const uint32_t kT8152PcpuMhz[22] = {
+    0u,    300u,  1440u, 1728u, 2040u, 2340u, 2640u, 2940u,
+    3216u, 3468u, 3696u, 3924u, 4092u, 4272u, 4416u, 4476u,
+    4512u, 4536u, 4584u, 4644u, 4692u, 4788u
+};
+static const char kT8152DieKeys[4][4] = {
+    { 'T', 'V', 'D', '0' },
+    { 'T', 'p', '0', '0' },
+    { 'T', 'g', '0', '4' },
+    { 'T', 'a', '0', '0' },
+};
+static const char kT8152SkinKeys[2][4] = {
+    { 'T', 's', '0', 'P' },
+    { 'T', 's', '1', 'P' },
+};
+
 /* T8142 (Apple M5) cluster OPP ladders. Index 0 unused; state 1 = 300 MHz.
  * E8 (2964 MHz) and E9 (3048 MHz) match ADT pmgr J813_CPU_OPP_KHZ[0]. */
 static const uint32_t kT8142EcpuMhz[10] = {
@@ -161,10 +182,62 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6031 = {
     },
 };
 
+static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8152 = {
+    .ChipId = 0x8152u,
+    .Name = "Apple M6 (T8152)",
+    .DomainCount = 2u,
+    .MaxCpus = 12u,
+    .HasStatusCurPs = false,
+    .AcpiPathKind = AppleCpuFreqAcpiPathT8152,
+    .Domains = {
+        {
+            .Name = "ECPU0",
+            .BasePa = UINT64_C(0x210E20000),
+            .FirstCpuUid = 0u,
+            .Members = 6u,
+            .MinState = 2u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 8u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 9u,
+            .StateMhz = kT8152EcpuMhz,
+            .ThermalMaxState = { 8u, 7u, 6u, 5u },
+        },
+        {
+            .Name = "PCPU0",
+            .BasePa = UINT64_C(0x211E20000),
+            .FirstCpuUid = 6u,
+            .Members = 6u,
+            .MinState = 2u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 21u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 22u,
+            .StateMhz = kT8152PcpuMhz,
+            .ThermalMaxState = { 21u, 14u, 11u, 9u },
+        },
+    },
+    .Thermal = {
+        .DieWarmUpDc = 850,  .DieWarmDnDc = 810,
+        .DieHotUpDc  = 910,  .DieHotDnDc  = 870,
+        .DieCritUpDc = 955,  .DieCritDnDc = 920,
+        .UseSkinTemp = true,
+        .SkinWarmUpDc = 480, .SkinWarmDnDc = 450,
+        .SkinHotUpDc  = 520, .SkinHotDnDc  = 490,
+        .SkinCritUpDc = 560, .SkinCritDnDc = 530,
+        .DieSmcKeyCount = 4u,
+        .DieSmcKeys = kT8152DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8152SkinKeys,
+    },
+};
+
 const APPLE_CPUFREQ_SOC_PROFILE *
 AppleCpuFreqProfileForChipId(uint32_t ChipId)
 {
     switch (ChipId) {
+    case 0x8152u:
+        return &kProfileT8152;
     case 0x8142u:
         return &kProfileT8142;
     case 0x6031u:
@@ -382,6 +455,39 @@ AppleCpuFreqIdentifyAcpiProcessor(
         }
         uid = (uint32_t)(Name[pos + 2u] - (uint16_t)'0') * 10u +
               (uint32_t)(Name[pos + 3u] - (uint16_t)'0');
+    } else if (Profile->AcpiPathKind == AppleCpuFreqAcpiPathT8152) {
+        /* Optional SOC. / SOC_. container */
+        if (pos + 4u <= CharCount && MatchAscii(Name + pos, 3u, "SOC")) {
+            pos += 3u;
+            if (pos < CharCount && Name[pos] == (uint16_t)'_')
+                pos++;
+            if (pos >= CharCount || Name[pos] != (uint16_t)'.')
+                return false;
+            pos++;
+        }
+        /* CLU<0|1|2>. where CLU1 (P) and CLU2 (M) share DVFS domain 1 (PCPU0) */
+        if (pos + 5u > CharCount || !MatchAscii(Name + pos, 3u, "CLU") ||
+            Name[pos + 3u] < (uint16_t)'0' || Name[pos + 3u] > (uint16_t)'2' ||
+            Name[pos + 4u] != (uint16_t)'.') {
+            return false;
+        }
+        domain = (Name[pos + 3u] == (uint16_t)'0') ? 0u : 1u;
+        pos += 5u;
+
+        /* CPU<u> (0..9) or CP<uu> (10..11) */
+        if (pos + 4u != CharCount)
+            return false;
+        if (MatchAscii(Name + pos, 3u, "CPU") &&
+            Name[pos + 3u] >= (uint16_t)'0' && Name[pos + 3u] <= (uint16_t)'9') {
+            uid = (uint32_t)(Name[pos + 3u] - (uint16_t)'0');
+        } else if (MatchAscii(Name + pos, 2u, "CP") &&
+                   Name[pos + 2u] >= (uint16_t)'0' && Name[pos + 2u] <= (uint16_t)'9' &&
+                   Name[pos + 3u] >= (uint16_t)'0' && Name[pos + 3u] <= (uint16_t)'9') {
+            uid = (uint32_t)(Name[pos + 2u] - (uint16_t)'0') * 10u +
+                  (uint32_t)(Name[pos + 3u] - (uint16_t)'0');
+        } else {
+            return false;
+        }
     } else {
         return false;
     }

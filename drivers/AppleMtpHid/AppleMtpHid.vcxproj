@@ -34,6 +34,7 @@
     <ClCompile Include="AppleMtpProtocol.c" />
     <ClCompile Include="AppleMtpBootstrap.c" />
     <ClCompile Include="AppleMtpHid.c" />
+    <ClCompile Include="AppleTrackpadHaptics.c" />
     <ClCompile Include="..\AppleSpiHid\AppleTrackpadPrecision.c" />
     <ClCompile Include="AppleMtpHidDriver.c" />
     <ClInclude Include="AppleDockChannel.h" />
@@ -41,6 +42,7 @@
     <ClInclude Include="AppleMtpProtocol.h" />
     <ClInclude Include="AppleMtpBootstrap.h" />
     <ClInclude Include="AppleMtpHid.h" />
+    <ClInclude Include="AppleTrackpadHaptics.h" />
     <ClInclude Include="..\AppleSpiHid\AppleTrackpadPrecision.h" />
     <ClInclude Include="AppleMtpHidDriver.h" />
     <Inf Include="AppleMtpHid.inx"><Architecture>$(InfArch)</Architecture><SpecifyArchitecture>true</SpecifyArchitecture><CopyOutput>$(IntDir)\AppleMtpHid.inf</CopyOutput></Inf>

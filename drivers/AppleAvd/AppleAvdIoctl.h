@@ -45,8 +45,10 @@
 #define APPLE_AVD_CAP_AV1        (1u << 3)
 
 /* Hardware / codec quirks reported to user-mode instruction packers. */
-#define APPLE_AVD_QUIRK_HEVC_V5_HEADER  (1u << 2)
-#define APPLE_AVD_QUIRK_H264_MV_128     (1u << 4)
+#define APPLE_AVD_QUIRK_HEVC_V5_HEADER    (1u << 2)
+#define APPLE_AVD_QUIRK_H264_MV_128       (1u << 4)
+#define APPLE_AVD_QUIRK_NO_RECOVERY_RESET (1u << 5)
+#define APPLE_AVD_QUIRK_DIRECT_HOST       (1u << 6)
 
 /* Maximum instruction words accepted in a single IOCTL_AVD_SUBMIT call. */
 #define APPLE_AVD_MAX_PROG_WORDS 16384u

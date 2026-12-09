@@ -96,7 +96,7 @@ int agxw_unified_resources_with_pool(
                                AGXW_G17_GFX1_WRAPPER_BASE};
     const uint64_t sizes[3] = {AGXW_G17_SGX_SIZE, AGXW_G17_WRAPPER_SIZE,
                                AGXW_G17_WRAPPER_SIZE};
-    const uint64_t minimum[6] = {AGXW_G17_HANDOFF_MIN, AGXW_G17_TTBS_MIN,
+    uint64_t minimum[6] = {AGXW_G17_HANDOFF_MIN, AGXW_G17_TTBS_MIN,
         AGXW_G17_PAGETABLES_MIN, 0x4000u,
         AGXW_G17_DATA_SIZE_GFX, AGXW_G17_DATA_SIZE_GFX1};
     struct agxw_unified_inventory result;
@@ -113,6 +113,14 @@ int agxw_unified_resources_with_pool(
         interrupt_count > AGXW_UNIFIED_MAX_INTERRUPTS) return -1;
     memset(&result, 0, sizeof(result));
     memset(&local_pool, 0, sizeof(local_pool));
+    /* The DATA pair names the firmware layout, as in the G17 boot admission
+     * (agxw_agx3_boot.c admit): 25G76, or 26B123 when both DATA windows have
+     * that build's exact sizes. Any other pair is refused below. */
+    if (memory[7].length == AGXW_G17_DATA_SIZE_GFX_26B123 &&
+        memory[8].length == AGXW_G17_DATA_SIZE_GFX1_26B123) {
+        minimum[4] = AGXW_G17_DATA_SIZE_GFX_26B123;
+        minimum[5] = AGXW_G17_DATA_SIZE_GFX1_26B123;
+    }
     for (size_t i = 0; i < count; i++) {
         uint32_t flags = i == AGXW_UNIFIED_RESOURCES
                              ? AGXW_UNIFIED_MEMORY_COMBINEDWRITE

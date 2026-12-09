@@ -176,6 +176,17 @@ int agxw_kernel_uat_reconcile_pages(
 int agxw_kernel_uat_adopt_mapping(
     struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
     uint32_t page_count);
+/* Link (or reclaim) the L2/L3 tables covering each page without a leaf and
+ * without an ownership record. Unlink skips pages that hold a mapping record;
+ * unmap of empty tables is the same reclaim the core performs on unmap. */
+int agxw_kernel_uat_link_tables(
+    struct agxw_kernel_uat_mapper *mapper, const uint64_t *device_addresses,
+    uint32_t count, struct ntasi_agx_uat_path_snapshot *journal,
+    size_t journal_count);
+int agxw_kernel_uat_unlink_tables(
+    struct agxw_kernel_uat_mapper *mapper, const uint64_t *device_addresses,
+    uint32_t count, struct ntasi_agx_uat_path_snapshot *journal,
+    size_t journal_count);
 int agxw_kernel_uat_unmap_pages(
     struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
     uint32_t page_count, struct ntasi_agx_uat_path_snapshot *journal,

@@ -19,7 +19,8 @@ wdf_lib=$wdk/Lib/wdf/kmdf/ARM64/1.33
 wdk_lib=$wdk/Lib/10.0.26100.0/km/ARM64
 
 for required in "$compiler" "$linker" "$readobj" \
-    "$wdf_lib/wdfdriverentry.lib"; do
+    "$wdf_lib/wdfdriverentry.lib" "$sdk_include/shared/vhf.h" \
+    "$wdk_lib/vhfkm.lib"; do
     [[ -e $required ]] || { print -u2 "missing dependency: $required"; exit 2; }
 done
 
@@ -49,6 +50,7 @@ flags=(
 )
 sources=(
     "$driver/AppleKbdBacklightCore.c"
+    "$driver/AppleKbdBacklightLampArray.c"
     "$project_dir/drivers/ApplePmgr/ApplePmgrCore.c"
     "$driver/AppleKbdBacklight.c"
 )
@@ -67,7 +69,7 @@ done
     /debug:full /timestamp:0 "/out:$out/AppleKbdBacklight.sys" \
     "/pdb:$out/AppleKbdBacklight.pdb" $objects \
     "$wdf_lib/wdfdriverentry.lib" "$wdf_lib/wdfldr.lib" \
-    "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib" "$wdk_lib/libcntpr.lib" \
+    "$wdk_lib/vhfkm.lib" "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib" "$wdk_lib/libcntpr.lib" \
     "$wdk_lib/bufferoverflowfastfailk.lib"
 
 sed 's/\$ARCH\$/arm64/g' "$driver/AppleKbdBacklight.inx" > "$out/AppleKbdBacklight.inf"

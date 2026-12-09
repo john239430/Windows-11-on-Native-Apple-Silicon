@@ -4,8 +4,14 @@
 #include "agxw_kernel_uat.h"
 #define AGXW_G17_OBJECT_COUNT 15u
 #define AGXW_G17_MAPPING_COUNT 43u
+/* common26 (GPU firmware 26B123, macOS 27.2 layout) adds the KICK_SHARED page
+ * and the two firmware log buffers the host publishes before init. */
+#define AGXW_G17_OBJECT_COUNT_26B123 18u
+#define AGXW_G17_MAPPING_COUNT_26B123 46u
+#define AGXW_G17_OBJECT_COUNT_MAX 18u
 #define AGXW_G17_MAX_OBJECT_PAGES 94u
 #define AGXW_G17_PROFILE_25G76 UINT32_C(0x32354776)
+#define AGXW_G17_PROFILE_26B123 UINT32_C(0x32364231)
 enum agxw_g17_object_id
 {
     AGXW_G17_PRIMARY_INITDATA,
@@ -22,7 +28,10 @@ enum agxw_g17_object_id
     AGXW_G17_COMPLETION_0,
     AGXW_G17_COMPLETION_1,
     AGXW_G17_COMPLETION_2,
-    AGXW_G17_COMPLETION_3
+    AGXW_G17_COMPLETION_3,
+    AGXW_G17_KICK_SHARED,
+    AGXW_G17_FW_LOG_GFX,
+    AGXW_G17_FW_LOG_GFX1
 };
 enum agxw_g17_state
 {
@@ -71,13 +80,19 @@ struct agxw_g17_object_info
 struct agxw_g17_graph
 {
     struct agxw_g17_ops ops;
-    struct agxw_g17_buffer buffers[AGXW_G17_OBJECT_COUNT];
+    struct agxw_g17_buffer buffers[AGXW_G17_OBJECT_COUNT_MAX];
     struct agxw_kernel_uat_mapper *mapper;
+    uint32_t profile, object_count;
     enum agxw_g17_state state;
     uint32_t owned_count, mapped_count;
     int platform_error;
 };
+/* 25G76 table (the original profile). */
 const struct agxw_g17_object_info *agxw_g17_object(uint32_t object);
+/* Object table of one firmware profile; NULL for an unknown profile or id. */
+const struct agxw_g17_object_info *agxw_g17_profile_object(uint32_t profile,
+                                                           uint32_t object);
+uint32_t agxw_g17_profile_object_count(uint32_t profile);
 void agxw_g17_graph_init(struct agxw_g17_graph *);
 int agxw_g17_graph_build(struct agxw_g17_graph *, const struct agxw_g17_ops *,
                          uint32_t firmware_profile, uint64_t timestamp);

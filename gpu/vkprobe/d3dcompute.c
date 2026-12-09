@@ -21,12 +21,26 @@
  * than on descriptor plumbing, which is validated separately.
  *
  * Exit codes: 0 pass, 2 DLL/shader load failure, 3 missing export,
- * 4 a D3D12 call failed, 5 the computed values were WRONG.
+ * 4 a D3D12 call failed, 5 the computed values were WRONG, 6 no adapter
+ * matched --adapter.
+ *
+ * usage: d3dcompute [--adapter NAME] [--dxbc | SHADER.dxil]
+ *   --adapter NAME  create the device on the first DXGI adapter whose
+ *                   description contains NAME (default: the default adapter,
+ *                   which is the display adapter and may be WARP)
+ *   --dxbc          compile the same shader (01_cs_buffer_add.hlsl, embedded)
+ *                   to cs_5_0 DXBC with the system d3dcompiler_47.dll instead
+ *                   of reading a DXIL container: for drivers that also take
+ *                   DXBC, on machines without a DXIL compiler
+ * d3d12.dll is the one next to the executable if there is one (an app-local
+ * runtime), else the system one.
  */
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_4.h>
+#include <d3dcompiler.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +50,20 @@
 typedef HRESULT (WINAPI *PFN_D3D12CreateDevice_)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
 typedef HRESULT (WINAPI *PFN_D3D12SerializeRootSignature_)(const D3D12_ROOT_SIGNATURE_DESC *,
     D3D_ROOT_SIGNATURE_VERSION, ID3DBlob **, ID3DBlob **);
+typedef HRESULT (WINAPI *PFN_CreateDXGIFactory1_)(REFIID, void **);
+typedef HRESULT (WINAPI *PFN_D3DCompile_)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *,
+    ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+
+/* gpu/dxil-corpus/hlsl/01_cs_buffer_add.hlsl */
+static const char cs_buffer_add_hlsl[] =
+    "RWStructuredBuffer<float> Out : register(u0);\n"
+    "StructuredBuffer<float> A : register(t0);\n"
+    "StructuredBuffer<float> B : register(t1);\n"
+    "[numthreads(64, 1, 1)]\n"
+    "void main(uint3 tid : SV_DispatchThreadID)\n"
+    "{\n"
+    "    Out[tid.x] = A[tid.x] + B[tid.x];\n"
+    "}\n";
 
 static HMODULE load_sibling(const char *dll)
 {
@@ -46,7 +74,61 @@ static HMODULE load_sibling(const char *dll)
     if (!slash) return NULL;
     slash[1] = '\0';
     strcat(path, dll);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
+        return LoadLibraryExA(dll, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return LoadLibraryA(path);
+}
+
+/* The first DXGI adapter whose description contains name, or NULL. */
+static IDXGIAdapter1 *find_adapter(const char *name)
+{
+    WCHAR want[128];
+    if (MultiByteToWideChar(CP_UTF8, 0, name, -1, want, 128) == 0) return NULL;
+    HMODULE dxgi = LoadLibraryExA("dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dxgi) { printf("adapter: cannot load dxgi.dll\n"); return NULL; }
+    PFN_CreateDXGIFactory1_ create =
+        (PFN_CreateDXGIFactory1_)(void *)GetProcAddress(dxgi, "CreateDXGIFactory1");
+    IDXGIFactory1 *f = NULL;
+    if (!create || FAILED(create(&IID_IDXGIFactory1, (void **)&f))) {
+        printf("adapter: CreateDXGIFactory1 failed\n"); return NULL;
+    }
+    IDXGIAdapter1 *a = NULL, *hit = NULL;
+    for (UINT i = 0; IDXGIFactory1_EnumAdapters1(f, i, &a) == S_OK; i++) {
+        DXGI_ADAPTER_DESC1 d;
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &d))) {
+            printf("adapter %u: %ls | vendor 0x%04x device 0x%04x | luid %08lx:%08lx | flags 0x%x\n",
+                   i, d.Description, d.VendorId, d.DeviceId,
+                   (unsigned long)d.AdapterLuid.HighPart, (unsigned long)d.AdapterLuid.LowPart,
+                   d.Flags);
+            if (!hit && wcsstr(d.Description, want)) { hit = a; continue; }
+        }
+        IDXGIAdapter1_Release(a);
+    }
+    IDXGIFactory1_Release(f);
+    return hit;
+}
+
+/* cs_5_0 DXBC for cs_buffer_add_hlsl from the system d3dcompiler_47.dll. */
+static void *compile_dxbc(SIZE_T *out_len)
+{
+    HMODULE c = LoadLibraryExA("d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!c) { printf("FAIL: cannot load d3dcompiler_47.dll\n"); return NULL; }
+    PFN_D3DCompile_ compile = (PFN_D3DCompile_)(void *)GetProcAddress(c, "D3DCompile");
+    if (!compile) { printf("FAIL: no D3DCompile\n"); return NULL; }
+    ID3DBlob *code = NULL, *err = NULL;
+    HRESULT hr = compile(cs_buffer_add_hlsl, sizeof(cs_buffer_add_hlsl) - 1, "01_cs_buffer_add.hlsl",
+                         NULL, NULL, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+    if (FAILED(hr)) {
+        printf("FAIL: D3DCompile 0x%08lx %s\n", (unsigned long)hr,
+               err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "");
+        return NULL;
+    }
+    SIZE_T n = ID3D10Blob_GetBufferSize(code);
+    void *buf = malloc(n);
+    if (!buf) return NULL;
+    memcpy(buf, ID3D10Blob_GetBufferPointer(code), n);
+    *out_len = n;
+    return buf;
 }
 
 static void *read_file(const char *path, SIZE_T *out_len)
@@ -98,14 +180,30 @@ static HRESULT make_buffer(ID3D12Device *dev, UINT64 bytes, D3D12_HEAP_TYPE heap
 
 int main(int argc, char **argv)
 {
-    const char *dxil_path = (argc > 1) ? argv[1] : "01_cs_buffer_add.dxil";
-    printf("d3dcompute -- full D3D12 execution path, real signed DXIL\n");
-    printf("shader: %s\n\n", dxil_path);
+    const char *dxil_path = "01_cs_buffer_add.dxil";
+    const char *adapter_name = NULL;
+    int use_dxbc = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--adapter") && i + 1 < argc) adapter_name = argv[++i];
+        else if (!strcmp(argv[i], "--dxbc")) use_dxbc = 1;
+        else dxil_path = argv[i];
+    }
+    printf("d3dcompute -- full D3D12 execution path, %s\n",
+           use_dxbc ? "cs_5_0 DXBC from d3dcompiler_47" : "real signed DXIL");
+    if (!use_dxbc) printf("shader: %s\n", dxil_path);
+    printf("\n");
 
     SIZE_T dxil_len = 0;
-    void *dxil = read_file(dxil_path, &dxil_len);
-    if (!dxil) { printf("FAIL: cannot read %s\n", dxil_path); return 2; }
-    printf("DXIL: %llu bytes, magic %.4s\n", (unsigned long long)dxil_len, (char *)dxil);
+    void *dxil = use_dxbc ? compile_dxbc(&dxil_len) : read_file(dxil_path, &dxil_len);
+    if (!dxil) { if (!use_dxbc) printf("FAIL: cannot read %s\n", dxil_path); return 2; }
+    printf("%s: %llu bytes, magic %.4s\n", use_dxbc ? "DXBC" : "DXIL",
+           (unsigned long long)dxil_len, (char *)dxil);
+
+    IDXGIAdapter1 *adapter = NULL;
+    if (adapter_name) {
+        adapter = find_adapter(adapter_name);
+        if (!adapter) { printf("FAIL: no adapter matches \"%s\"\n", adapter_name); return 6; }
+    }
 
     HMODULE h = load_sibling("d3d12.dll");
     if (!h) { printf("FAIL: cannot load d3d12.dll\n"); return 2; }
@@ -117,7 +215,7 @@ int main(int argc, char **argv)
     if (!pCreateDevice || !pSerializeRS) { printf("FAIL: missing d3d12 exports\n"); return 3; }
 
     ID3D12Device *dev = NULL;
-    HRESULT hr = pCreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev);
+    HRESULT hr = pCreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev);
     if (FAILED(hr) || !dev) { printf("FAIL: D3D12CreateDevice 0x%08lx\n", (unsigned long)hr); return 4; }
     printf("device: created\n");
 

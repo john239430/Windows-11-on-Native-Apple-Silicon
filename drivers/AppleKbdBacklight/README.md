@@ -51,18 +51,37 @@ tables and the driver would disagree about the platform.
   `IOCTL_APPLE_KBL_GET_BRIGHTNESS` / `IOCTL_APPLE_KBL_SET_BRIGHTNESS`
   (`AppleKbdBacklightIoctl.h`) on a power-managed sequential queue.
 - The boot brightness comes from the `DefaultBrightness` service parameter
-  (INF default 128) so the very first hardware boot is visibly
-  self-announcing.
+  (INF default 128).
+- **Windows Dynamic Lighting.** The driver is also a Virtual HID Framework
+  source (`vhf.sys` is installed as its lower filter) and publishes one HID
+  LampArray collection (usage page 0x59): LampArrayKind Keyboard, four
+  programmable RGB zone lamps across a 275 x 110 mm key field, purposes
+  Control|Illumination, 10 ms MinUpdateInterval.  The descriptor is
+  Microsoft's ArduinoHidForWindows LampArray descriptor byte for byte.
+  Report parsing and the state machine live in the host-tested
+  `AppleKbdBacklightLampArray.c`.  The one white PWM channel shows the
+  brightest committed lamp, each lamp's level being max(R, G, B) (the
+  intensity channel is ignored because the lamps declare a single intensity
+  level, as in Microsoft's reference device); that 0..255 level then goes
+  through the same leds-pwm/pwm-apple mapping as before.  Batches apply on
+  LampUpdateComplete; malformed updates are ignored as HUT 26.11 requires.
+  While the LampArray is autonomous (Dynamic Lighting off, or no
+  controlling app) the driver-owned level is shown; disabling autonomous
+  mode keeps that level until Windows commits its first update.
+  VHF creation is best-effort: without it the backlight still runs at the
+  driver level.
 - D0 exit stops the PWM and restores the FPWM leaf to its pre-driver state.
   A shared parent such as `ps_sio` is never lowered.
 
-The brightness function keys (F5/F6) arrive as HID input on the MTP
-keyboard endpoint and are a separate, user-mode concern once MTP input
-works; nothing here depends on them.
+`AppleMtpHid` maps the top-row F5/F6 keys (in media mode) to
+`IOCTL_APPLE_KBL_GET/SET_BRIGHTNESS` steps of 16.  Those change the
+driver-owned level, which is visible only while the LampArray is
+autonomous.  Nothing here depends on them.
 
 ## Build and tests
 
-Portable brightness/cycle arithmetic and register contract:
+Portable brightness/cycle arithmetic, register contract, and LampArray
+descriptor/report parsing and color mapping:
 
 ```sh
 sh drivers/AppleKbdBacklight/tests/run-host-tests.sh

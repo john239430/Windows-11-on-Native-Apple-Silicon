@@ -46,12 +46,14 @@ REPO = Path(__file__).resolve().parents[1]
 GUARDED_DRIVERS = (
     "drivers/AppleDisplay",
     "drivers/AppleDcp",
+    "drivers/AppleMesaBio",
 )
 
 # Drivers additionally required to make the runtime NX opt-in call. Only
 # drivers with their own DriverEntry belong here.
 REQUIRE_POOL_NX_RUNTIME = {
     "drivers/AppleDisplay": "AppleDisplay.c",
+    "drivers/AppleMesaBio": "AppleMesaBio.c",
 }
 
 

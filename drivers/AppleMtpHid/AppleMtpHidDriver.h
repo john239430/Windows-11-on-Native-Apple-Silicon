@@ -11,7 +11,9 @@
 #include "AppleMtpHid.h"
 #include "AppleMtpPrebootHandoff.h"
 #include "AppleMtpStream.h"
+#include "AppleTrackpadHaptics.h"
 #include "../AppleSpiHid/AppleTrackpadPrecision.h"
+#include "../../include/AppleMtpHidIoctl.h"
 
 #define APPLE_MTP_HID_POOL_TAG              'ptMA'
 #define APPLE_MTP_HID_DOCKCHANNEL_INDEX     1U
@@ -29,6 +31,21 @@
 #define APPLE_MTP_HID_WATCHDOG_PERIOD_MS    100U
 #define APPLE_MTP_HID_TAP_MAX_TIME_MS_DEFAULT 220U
 #define APPLE_MTP_HID_TAP_MAX_DISTANCE_DEFAULT 250U
+#define APPLE_MTP_HID_PALM_REJECTION_ENABLED_DEFAULT 1U
+#define APPLE_MTP_HID_PALM_TYPING_DELAY_MS_MAX 2000U
+#define APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX 35U
+#define APPLE_MTP_HID_PALM_AREA_MAX 32767U
+#define APPLE_MTP_HID_TELEMETRY_INTERVAL_100NS (500ULL * 10000ULL)
+#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00020C00UL
+#define APPLE_MTP_HID_ACTUATOR_INIT_TIMEOUT_100NS (1500ULL * 10000ULL)
+
+typedef enum _APPLE_MTP_ACTUATOR_INIT_STAGE {
+    AppleMtpActuatorInitIdle = 0,
+    AppleMtpActuatorInitGetPress,
+    AppleMtpActuatorInitGetRelease,
+    AppleMtpActuatorInitSetHostMode,
+    AppleMtpActuatorInitDone
+} APPLE_MTP_ACTUATOR_INIT_STAGE;
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS 8U
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_BUFFER_CHARS \
     (APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS + 1U)
@@ -92,6 +109,7 @@ typedef struct _APPLE_MTP_ENDPOINT {
     ULONGLONG BootstrapDeadline100ns;
     ULONG FirmwareLength;
     APPLE_KBD_FN_STATE KeyboardFn;
+    UCHAR LastPressedKeys[6];
     APPLE_TRACKPAD_PRECISION_STATE Precision;
     ULONG PrecisionReportsTranslated;
     BOOLEAN PrecisionDimensionsPending;
@@ -125,6 +143,21 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     APPLE_MTP_GPIO_CONNECTION
         GpioConnections[APPLE_MTP_HID_GPIO_CONNECTION_COUNT];
     APPLE_MTP_GPIO_INTERFACE GpioInterfaces[APPLE_MTP_MAX_INTERFACES];
+    WDFIOTARGET Pm2AfeResetTarget;
+    /* TransportLock: coordinates concurrent bootstrap send passes across the
+     * unlocked AFE reset / settle window and prevents stalled bounces. */
+    APPLE_MTP_BOOTSTRAP_SEND_GATE BootstrapSendGate;
+    ULONG MtDiagLastState;
+    NTSTATUS MtDiagGpioStatus;
+    NTSTATUS MtDiagFwStatus;
+    ULONG MtDiagLastCmd;
+    NTSTATUS MtDiagLastCmdStatus;
+    NTSTATUS MtDiagVhfStatus;
+    ULONG MtDiagGpioWrites;
+    /* AFE reset writes that went through AppleSmcGpio's SET_MTP_RESET (the
+     * GpioClx connection missing or refused), and that path's last status. */
+    ULONG MtDiagGpioSmcWrites;
+    NTSTATUS MtDiagGpioSmcStatus;
     KSPIN_LOCK TransportLock;
     APPLE_MTP_STREAM Stream;
     APPLE_MTP_ENDPOINT Endpoints[APPLE_MTP_HID_ENDPOINT_COUNT];
@@ -139,10 +172,33 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONG ReportsSubmitted;
     ULONG ReportsDropped;
     ULONG VhfChildrenSeeded;
+    ULONG KeyboardDwtTriggers;
+    ULONG LastTelemetrySeq;
+    ULONGLONG LastTelemetryPublish100ns;
+    BOOLEAN TelemetryForcePublish;
+    BOOLEAN SettingsPersistPending;
+    APPLE_HAPTIC_STATE Haptics;
+    APPLE_MTP_ACTUATOR_INIT_STAGE ActuatorInitStage;
+    BOOLEAN ActuatorInitPending;
+    UCHAR ActuatorInitSequence;
+    UCHAR ActuatorInitReportId;
+    APPLE_MTP_REQUEST_TYPE ActuatorInitRequestType;
+    ULONGLONG ActuatorInitDeadline100ns;
+    BOOLEAN HapticFeedbackEnabled;
+    UCHAR HapticIntensity;
+    UCHAR ClickLevel;
+    BOOLEAN SilentClick;
+    BOOLEAN ForceClickEnabled;
     BOOLEAN TapToClickFallback;
     BOOLEAN ButtonDisabled;
     USHORT TapMaxTime100us;
     USHORT TapMaxDistanceRaw;
+    BOOLEAN PalmRejectionEnabled;
+    USHORT PalmClassToolMajor;
+    USHORT PalmLargeToolMajor;
+    USHORT PalmTouchMajor;
+    USHORT PalmTypingDelayMs;
+    UCHAR PalmEdgeZonePercent;
     ULONG OperationTimeoutMs;
     ULONG FnMode;
     WCHAR FirmwarePath[APPLE_MTP_HID_FIRMWARE_PATH_CHARS];
@@ -169,6 +225,7 @@ EVT_WDF_INTERRUPT_ISR AppleMtpEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleMtpEvtInterruptDpc;
 EVT_WDF_WORKITEM AppleMtpEvtEndpointWorkItem;
 EVT_WDF_WORKITEM AppleMtpEvtKblWorkItem;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleMtpEvtIoDeviceControl;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfGetFeature;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfSetFeature;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfWriteReport;

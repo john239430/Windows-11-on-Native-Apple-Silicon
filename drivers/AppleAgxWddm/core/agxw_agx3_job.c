@@ -246,6 +246,19 @@ static int pb_blocks_valid(uint32_t count)
 #define REGISTRATION (0x127430u - 0x4c000u)
 #define SCHEDULER_POINTERS (0x1257e0u - 0x4c000u)
 
+/* 26B123 (macOS 27.2, AGXW_G17_PROFILE_26B123). The firmware is handed the same
+ * M5 install and dispatch records. Its shared cluster packs the 27.2 policy
+ * (0x7860 instead of 0x6a30), which moves work channel 8 (priority 2,
+ * compute) to bundle +0x1ad40: work_ring_offsets(COMMON26B123_SHARED_LAYOUT)[8]
+ * in g17/fw/m5/initdata.rs, printed by the generator harness of 064fab2c. The
+ * channel states keep their private-cluster offsets (state grid 0, +0x240). Its
+ * DATA view is 0xc0000 bytes and keeps no registration table at the 25G76
+ * offsets: the queue's own control words, which the firmware writes when it
+ * installs the queue, are the install witness there (struct agxw_g17_job_c26). */
+#define OUTER_RING_26B123 0x1ad40u
+#define GFX_DATA_BYTES_26B123 UINT64_C(0xc0000)
+#define DOORBELL_LOW_M5 0x0au
+
 /* live_boot.rs: install 1000 x 1 ms; generation 1 draw 10000 x 20 x 1 ms.
  * Stage B (waits design 2a-2c, rulings of 2026-11-17): measured on the counter
  * (at the boot's admitted rate) instead of counted: the install 1.5 s from its doorbell; generation
@@ -519,6 +532,84 @@ static void barrier(struct agxw_g17_job *j)
 static uint8_t *cluster(struct agxw_g17_job *j, uint32_t object)
 {
     return (uint8_t *)j->boot->graph.buffers[object].cpu;
+}
+
+/* ---- Firmware 26B123 (AGXW_G17_PROFILE_26B123) ------------------------------------------ */
+
+static int common26(const struct agxw_g17_job *j)
+{
+    return j->boot != NULL && j->boot->profile == AGXW_G17_PROFILE_26B123;
+}
+static size_t outer_ring(const struct agxw_g17_job *j)
+{
+    return common26(j) ? OUTER_RING_26B123 : OUTER_RING;
+}
+static uint64_t gfx_data_bytes(const struct agxw_g17_job *j)
+{
+    return common26(j) ? GFX_DATA_BYTES_26B123 : GFX_DATA_BYTES;
+}
+static uint64_t doorbell_value(const struct agxw_g17_job *j)
+{
+    const uint32_t low = j->ops.doorbell_low != 0u ? j->ops.doorbell_low : DOORBELL_LOW_M5;
+    return (DOORBELL & ~UINT64_C(0xff)) | low;
+}
+
+static void c26_init(struct agxw_g17_job *j)
+{
+    struct agxw_g17_job_c26 *c = &j->c26;
+    memset(c, 0, sizeof(*c));
+    if (!common26(j))
+        return;
+    c->magic = AGXW_G17_JOB_C26_MAGIC;
+    c->flags = AGXW_G17_JOB_C26_ACTIVE;
+    c->data_bytes = (uint32_t)GFX_DATA_BYTES_26B123;
+    c->outer_ring = OUTER_RING_26B123;
+    c->reg_base = c->reg_qid = AGXW_G17_JOB_C26_UNKNOWN;
+    c->sched_base = c->sched_qid = AGXW_G17_JOB_C26_UNKNOWN;
+    c->doorbell_low = (uint32_t)doorbell_value(j);
+}
+
+/* Evidence only, at most AGXW_G17_JOB_C26_SCANS_MAX passes per job and only
+ * after the queue's install witness: where the 26B123 DATA keeps queue `qid`'s
+ * registration slot (+8 ring high, +0x10 ring low, as 25G76) and its
+ * scheduler pointer, if it keeps them at all. */
+static void c26_scan(struct agxw_g17_job *j, uint32_t qid, uint64_t ring_high, uint64_t ring_low,
+                     uint64_t scheduler)
+{
+    struct agxw_g17_job_c26 *c = &j->c26;
+    const uint32_t both = AGXW_G17_JOB_C26_REG_FOUND | AGXW_G17_JOB_C26_SCHED_FOUND;
+    const size_t n = (size_t)GFX_DATA_BYTES_26B123;
+    if (!common26(j) || j->gfx_data == NULL || (c->flags & both) == both)
+        return;
+    if (c->scans >= AGXW_G17_JOB_C26_SCANS_MAX)
+    {
+        c->flags |= AGXW_G17_JOB_C26_SCAN_EXHAUSTED;
+        return;
+    }
+    c->scans++;
+    for (size_t at = 0; at + 16u <= n; at += 8u)
+    {
+        const uint64_t v = get64(j->gfx_data, at);
+        if ((c->flags & AGXW_G17_JOB_C26_REG_FOUND) == 0u && v == ring_high &&
+            at >= 8u + (size_t)qid * 0x28u && get64(j->gfx_data, at + 8u) == ring_low)
+        {
+            const size_t slot = at - 8u;
+            c->reg_base = (uint32_t)(slot - (size_t)qid * 0x28u);
+            c->reg_qid = qid;
+            for (unsigned i = 0; i < 5u; i++)
+                c->slot[i] = slot + (i + 1u) * 8u <= n ? get64(j->gfx_data, slot + i * 8u) : 0u;
+            c->flags |= AGXW_G17_JOB_C26_REG_FOUND;
+        }
+        if ((c->flags & AGXW_G17_JOB_C26_SCHED_FOUND) == 0u && v == scheduler &&
+            at >= (size_t)qid * 8u)
+        {
+            c->sched_base = (uint32_t)(at - (size_t)qid * 8u);
+            c->sched_qid = qid;
+            c->scheduler = v;
+            c->flags |= AGXW_G17_JOB_C26_SCHED_FOUND;
+        }
+    }
+    barrier(j);
 }
 
 /* ---- Allocation and mapping ------------------------------------------------------------- */
@@ -1872,6 +1963,33 @@ static void read_progress_slot(struct agxw_g17_job *j, uint32_t slot, uint32_t p
 static void read_registration(struct agxw_g17_job *j, uint64_t slots[2][5], uint64_t pointers[2],
                               uint64_t control[2])
 {
+    if (common26(j))
+    {
+        /* 26B123: the registration installed() expects, once the firmware wrote
+         * queues 10/11's control words; nothing before (struct agxw_g17_job_c26). */
+        memset(slots, 0, 2u * 5u * sizeof(slots[0][0]));
+        pointers[0] = pointers[1] = 0u;
+        if (j->queues.cpu == NULL) { control[0] = control[1] = 0; return; }
+        control[0] = get32(j->queues.cpu, CONTROL);
+        control[1] = get64(j->queues.cpu, CONTROL + 0x12u);
+        if ((control[0] & 0xffu) != 0xffu && ((control[0] >> 8) & 0xffu) != 0xffu &&
+            ((control[0] >> 16) & 0xffu) == 4u &&
+            control[1] == ((UINT64_C(1) << queue_ids[0]) | (UINT64_C(1) << queue_ids[1])))
+        {
+            j->c26.flags |= AGXW_G17_JOB_C26_RENDER_WITNESS | AGXW_G17_JOB_C26_SYNTH_RENDER;
+            c26_scan(j, queue_ids[0], ENTRY_HIGH, ENTRY_LOW, QUEUE_HIGH + CONTROL);
+            for (unsigned s = 0; s < 2u; s++)
+            {
+                slots[s][0] = 1u;
+                slots[s][1] = ENTRY_HIGH + s * ENTRY_BYTES;
+                slots[s][2] = ENTRY_LOW + s * ENTRY_BYTES;
+                slots[s][3] = UINT64_C(4) << 32;
+                slots[s][4] = s;
+                pointers[s] = QUEUE_HIGH + CONTROL;
+            }
+        }
+        return;
+    }
     for (unsigned s = 0; s < 2u; s++)
     {
         for (unsigned i = 0; i < 5u; i++)
@@ -1982,7 +2100,7 @@ static int publish_record_range(struct agxw_g17_job *j, uint32_t outer_index, ui
     }
     for (uint32_t s = first; s < first + count; s++)
     {
-        size_t at = OUTER_RING + ((outer_index + s - first) % OUTER_RECORDS) * OUTER_RECORD;
+        size_t at = outer_ring(j) + ((outer_index + s - first) % OUTER_RECORDS) * OUTER_RECORD;
         for (unsigned i = 0; i < OUTER_RECORD; i++)
             put8(shared, at + i, 0);
         put64(shared, at + 8u, queue_address(s));
@@ -2014,7 +2132,7 @@ static uint32_t split_delay(const struct agxw_g17_job *j)
 
 static int doorbell(struct agxw_g17_job *j)
 {
-    int status = agxw_g17_boot_send_control(j->boot, AGXW_G17_ROLE_GFX, DOORBELL);
+    int status = agxw_g17_boot_send_control(j->boot, AGXW_G17_ROLE_GFX, doorbell_value(j));
     j->trace.doorbells++;
     if (status != 0)
         return fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status);
@@ -2320,7 +2438,7 @@ static int32_t copy_kernel_view(struct agxw_g17_job *j, uint64_t va, uint8_t *ou
         const uint8_t *cpu = NULL;
         if (agxw_kernel_uat_translate(&j->boot->mapper, page_va, &pa, &pte) != 0)
             return (int32_t)(done / PAGE) + 1;
-        for (uint32_t o = 0; o < AGXW_G17_OBJECT_COUNT && cpu == NULL; o++)
+        for (uint32_t o = 0; o < g->object_count && cpu == NULL; o++)
             for (uint32_t k = 0; g->buffers[o].cpu && g->buffers[o].pages && k < g->buffers[o].page_count; k++)
                 if (g->buffers[o].pages[k] == (pa & ~(uint64_t)(PAGE - 1u)))
                 {
@@ -2344,7 +2462,8 @@ static void copy_data_view(const struct agxw_g17_job *j, uint32_t data_offset, u
 {
     size_t view = (size_t)data_offset - 0x4c000u;
     memset(out, 0, bytes);
-    if (j->gfx_data == NULL || view + bytes > GFX_DATA_BYTES)
+    /* The views are 25G76 DATA offsets; 26B123 keeps other data there. */
+    if (j->gfx_data == NULL || common26(j) || view + bytes > GFX_DATA_BYTES)
         return;
     for (size_t i = 0; i + 4u <= bytes; i += 4u)
     {
@@ -3326,6 +3445,33 @@ static void compute_registration(struct agxw_g17_job *j, struct agxw_g17_compute
         *r = j->compute_reg_cached;
         return;
     }
+    if (common26(j))
+    {
+        /* 26B123: as read_registration, on queue 12's control words. */
+        const uint8_t *g = j->compute_graph.cpu;
+        memset(r, 0, sizeof(*r));
+        if (g != NULL)
+        {
+            const uint32_t header = get32(g, AGXW_G17_COMPUTE_CONTROL);
+            const uint64_t bitmap = get64(g, AGXW_G17_COMPUTE_CONTROL + 0x12u);
+            if ((header & 0xffu) != 0xffu && ((header >> 8) & 0xffu) != 0xffu &&
+                ((header >> 16) & 0xffu) == 4u &&
+                bitmap == (UINT64_C(1) << AGXW_G17_COMPUTE_QUEUE_ID))
+            {
+                j->c26.flags |= AGXW_G17_JOB_C26_COMPUTE_WITNESS | AGXW_G17_JOB_C26_SYNTH_COMPUTE;
+                c26_scan(j, AGXW_G17_COMPUTE_QUEUE_ID, AGXW_G17_COMPUTE_ENTRY,
+                         AGXW_G17_COMPUTE_ENTRY_LOW, AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_CONTROL);
+                r->slot[0] = 1u;
+                r->slot[1] = AGXW_G17_COMPUTE_ENTRY;
+                r->slot[2] = AGXW_G17_COMPUTE_ENTRY_LOW;
+                r->slot[3] = UINT64_C(4) << 32;
+                r->slot[4] = 2u;
+                r->scheduler = AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_CONTROL;
+            }
+        }
+        barrier(j);
+        return;
+    }
     for (unsigned i = 0; i < 5u; i++)
         r->slot[i] = get64(j->gfx_data, REGISTRATION + AGXW_G17_COMPUTE_QUEUE_ID * 0x28u + i * 8u);
     r->scheduler = get64(j->gfx_data, SCHEDULER_POINTERS + AGXW_G17_COMPUTE_QUEUE_ID * 8u);
@@ -3844,7 +3990,7 @@ static int publish_compute_record(struct agxw_g17_job *j, uint8_t dispatch, uint
     if (agxw_g17_compute_outer_record(dispatch, generation, record) != 0)
         return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0xc0e00000u | (generation & 0xffffu));
     for (unsigned i = 0; i < OUTER_RECORD; i++)
-        put8(shared, OUTER_RING + (size_t)index * OUTER_RECORD + i, record[i]);
+        put8(shared, outer_ring(j) + (size_t)index * OUTER_RECORD + i, record[i]);
     barrier(j);
     put32(p, OUTER_STATE + 2u * OUTER_SPACING, (index + 1u) % OUTER_RECORDS);
     j->outer_head = (index + 1u) % OUTER_RECORDS;
@@ -4406,7 +4552,10 @@ static int admit_session(struct agxw_g17_job *j)
     if (!b->running || b->faulted || b->roles[0].crashed || b->roles[1].crashed ||
         b->trace.stage != AGXW_G17_STAGE_RUNNING || b->trace.failed_stage != 0u)
         return fail(j, AGXW_G17_JOB_ERR_STATE, b->trace.stage);
-    if (b->config.regions[AGXW_G17_REGION_DATA_GFX].size != GFX_DATA_BYTES ||
+    c26_init(j);
+    if (j->ops.doorbell_low != 0u && (j->ops.doorbell_low & ~3u) != 0x8u)
+        return fail(j, AGXW_G17_JOB_ERR_ARGUMENT, 0xb0d0u | (j->ops.doorbell_low & 0xfu));
+    if (b->config.regions[AGXW_G17_REGION_DATA_GFX].size != gfx_data_bytes(j) ||
         b->config.regions[AGXW_G17_REGION_TTBS].cpu == NULL ||
         cluster(j, AGXW_G17_PRIVATE_CLUSTER) == NULL || cluster(j, AGXW_G17_SHARED_CLUSTER) == NULL ||
         cluster(j, AGXW_G17_PB_DESCRIPTOR) == NULL || cluster(j, AGXW_G17_UMA_DESCRIPTOR) == NULL ||

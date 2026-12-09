@@ -90,12 +90,28 @@ done
     /merge:memcmp_=.text /merge:memcpy_=.text /merge:memmove_=.text \
     /merge:memset_=.text /section:.text,ERP /section:.rdata,RP \
     /section:.data,RWP /section:.pdata,RP /entry:FxDriverEntry \
-    /debug:full /timestamp:0 "/out:$out/AppleAopAudio.sys" \
+    /debug:full /timestamp:0 "/out:$out/AppleAopAudio.unsigned.sys" \
     "/pdb:$out/AppleAopAudio.pdb" $objects \
     "$acx_lib/acxstub.lib" \
     "$wdf_lib/wdfdriverentry.lib" "$wdf_lib/wdfldr.lib" \
     "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib" "$wdk_lib/libcntpr.lib" \
     "$wdk_lib/ksguid.lib" "$wdk_lib/bufferoverflowfastfailk.lib"
+
+certs=${CERTS_ROOT:-$wdk/tools/certificates}
+rm -f "$out/AppleAopAudio.sys"
+if [[ -f "$certs/OEM_Test_Cert_2017.pfx" ]] && command -v osslsigncode >/dev/null 2>&1; then
+    osslsigncode sign \
+        -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \
+        -pass "" \
+        -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
+        -h sha256 \
+        -n "Aurora AppleAopAudio Driver" \
+        -in "$out/AppleAopAudio.unsigned.sys" \
+        -out "$out/AppleAopAudio.sys"
+    rm -f "$out/AppleAopAudio.unsigned.sys"
+else
+    mv "$out/AppleAopAudio.unsigned.sys" "$out/AppleAopAudio.sys"
+fi
 
 # DriverVer is generated, never literal. See the block comment above DriverVer
 # in AppleAopAudio.inx: an unchanged DriverVer makes pnputil/dism silently keep

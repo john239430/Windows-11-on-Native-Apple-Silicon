@@ -23,15 +23,21 @@ extern "C" {
 #include "CentauriWifi.h"
 
 /* The firmware associates with RSNA-PSK/CCMP and, as an open station, with no
- * security at all. Everything else (WEP, TKIP, WPA, enterprise AKMs) is not
- * implemented by the radio code and must not be advertised. */
+ * security at all. With WifiEnterprise (default) RSNA (802.1X)/CCMP is added:
+ * the join is the same keyless one, Windows runs EAP and the 4-way handshake
+ * over the EAPOL gate and installs CCMP keys as for PSK. WEP, TKIP, WPA, SAE
+ * (needs host-SAE frame exchange the firmware protocol does not expose), GCMP
+ * and the PMF-only AKMs are not implemented and must not be advertised. The
+ * RSNA pair is last so that the PSK-only list is a prefix of it. */
 static const DOT11_AUTH_CIPHER_PAIR CxUnicastAlgorithms[] = {
     { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
     { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP },
+    { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP },
 };
 static const DOT11_AUTH_CIPHER_PAIR CxMulticastAlgorithms[] = {
     { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
     { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP },
+    { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP },
 };
 
 /* Channels the firmware was measured on: 2.4 GHz 1-11 and 5 GHz UNII-1/2/3. */
@@ -47,15 +53,26 @@ static WDI_CHANNEL_MAPPING_ENTRY CxChannels5[] = {
     { 132, 5660 }, { 136, 5680 }, { 140, 5700 }, { 144, 5720 },
     { 149, 5745 }, { 153, 5765 }, { 157, 5785 }, { 161, 5805 }, { 165, 5825 },
 };
-static WDI_PHY_TYPE CxPhys24[] = { WDI_PHY_TYPE_DSSS, WDI_PHY_TYPE_HRDSSS, WDI_PHY_TYPE_ERP, WDI_PHY_TYPE_HT };
-static WDI_PHY_TYPE CxPhys5[] = { WDI_PHY_TYPE_OFDM, WDI_PHY_TYPE_HT, WDI_PHY_TYPE_VHT };
-static UINT32 CxWidths24[] = { 20 };
-static UINT32 CxWidths5[] = { 20, 40, 80 };
+/* Extended tables first (HE/EHT, 160 MHz: the N1 is a 2x2 Wi-Fi 7 radio and the
+ * firmware builds the association request from its own capabilities); the
+ * legacy HT/VHT tables are what earlier builds advertised and are the fallback
+ * if WiFiCx refuses the extended ones. 320 MHz exists only in 6 GHz, which is
+ * not advertised (it needs SAE). */
+static WDI_PHY_TYPE CxPhys24[] = { WDI_PHY_TYPE_DSSS, WDI_PHY_TYPE_HRDSSS, WDI_PHY_TYPE_ERP, WDI_PHY_TYPE_HT,
+                                   WDI_PHY_TYPE_HE, WDI_PHY_TYPE_EHT };
+static WDI_PHY_TYPE CxPhys5[] = { WDI_PHY_TYPE_OFDM, WDI_PHY_TYPE_HT, WDI_PHY_TYPE_VHT, WDI_PHY_TYPE_HE,
+                                  WDI_PHY_TYPE_EHT };
+static UINT32 CxWidths24[] = { 20, 40 };
+static UINT32 CxWidths5[] = { 20, 40, 80, 160 };
 static WIFI_BAND_INFO CxBandInfo[] = {
     { WDI_BAND_ID_2400, TRUE, RTL_NUMBER_OF(CxPhys24), CxPhys24,
       RTL_NUMBER_OF(CxChannels24), CxChannels24, RTL_NUMBER_OF(CxWidths24), CxWidths24 },
     { WDI_BAND_ID_5000, TRUE, RTL_NUMBER_OF(CxPhys5), CxPhys5,
       RTL_NUMBER_OF(CxChannels5), CxChannels5, RTL_NUMBER_OF(CxWidths5), CxWidths5 },
+};
+static WIFI_BAND_INFO CxBandInfoLegacy[] = {
+    { WDI_BAND_ID_2400, TRUE, 4, CxPhys24, RTL_NUMBER_OF(CxChannels24), CxChannels24, 1, CxWidths24 },
+    { WDI_BAND_ID_5000, TRUE, 3, CxPhys5, RTL_NUMBER_OF(CxChannels5), CxChannels5, 3, CxWidths5 },
 };
 
 #define CEN_RATE(Value) { WDI_DATA_RATE_TX_RATE | WDI_DATA_RATE_RX_RATE, (Value) }
@@ -76,6 +93,17 @@ static WDI_DATA_RATE_ENTRY CxRatesVht[] = {
     CEN_RATE(520), CEN_RATE(585), CEN_RATE(650), CEN_RATE(780), CEN_RATE(867),
     CEN_RATE(1170), CEN_RATE(1300), CEN_RATE(1560), CEN_RATE(1733),
 };
+/* HE 2x2 0.8 us GI: 80 MHz MCS0-11, then 160 MHz MCS7/9/11. */
+static WDI_DATA_RATE_ENTRY CxRatesHe[] = {
+    CEN_RATE(144), CEN_RATE(288), CEN_RATE(432), CEN_RATE(576), CEN_RATE(865), CEN_RATE(1153),
+    CEN_RATE(1297), CEN_RATE(1441), CEN_RATE(1729), CEN_RATE(1922), CEN_RATE(2162), CEN_RATE(2402),
+    CEN_RATE(2882), CEN_RATE(3843), CEN_RATE(4804),
+};
+/* EHT 2x2 0.8 us GI: 160 MHz MCS12/13, 320 MHz MCS11/12/13. */
+static WDI_DATA_RATE_ENTRY CxRatesEht[] = {
+    CEN_RATE(5188), CEN_RATE(5765), CEN_RATE(9608), CEN_RATE(10376), CEN_RATE(11529),
+};
+/* The legacy tables are the first six entries (WifiCxSetCapabilities). */
 static WIFI_PHY_INFO CxPhyInfo[] = {
     { WDI_PHY_TYPE_DSSS, RTL_NUMBER_OF(CxRates24Legacy), {} },
     { WDI_PHY_TYPE_HRDSSS, RTL_NUMBER_OF(CxRates24Legacy), {} },
@@ -83,7 +111,10 @@ static WIFI_PHY_INFO CxPhyInfo[] = {
     { WDI_PHY_TYPE_OFDM, RTL_NUMBER_OF(CxRates5Legacy), {} },
     { WDI_PHY_TYPE_HT, RTL_NUMBER_OF(CxRatesHt), {} },
     { WDI_PHY_TYPE_VHT, RTL_NUMBER_OF(CxRatesVht), {} },
+    { WDI_PHY_TYPE_HE, RTL_NUMBER_OF(CxRatesHe), {} },
+    { WDI_PHY_TYPE_EHT, RTL_NUMBER_OF(CxRatesEht), {} },
 };
+#define CX_PHY_LEGACY 6u
 
 static VOID CxQueueWork(WIFI_DEVICE *W);
 static NTSTATUS CxCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit);
@@ -125,7 +156,7 @@ static NTSTATUS CxSetDeviceCapabilities(WDFDEVICE Device) {
     return status;
 }
 
-static NTSTATUS CxSetStationCapabilities(WDFDEVICE Device) {
+static NTSTATUS CxSetStationCapabilities(WDFDEVICE Device, BOOLEAN Enterprise) {
     /* Windows 11 26100.4202 WifiCx.sys passes a WiFiCx 1.0 (0x88-byte)
      * WIFI_STATION_CAPABILITIES pointer straight to its internal 1.2 handler,
      * which reads +0x88..+0xb8 (NumAkmsSupported, AkmsList, etc.) without
@@ -161,9 +192,9 @@ static NTSTATUS CxSetStationCapabilities(WDFDEVICE Device) {
     capabilities.HESSIDConnectionSupported = FALSE;
     capabilities.FTMAsInitiatorSupport = FALSE;
     capabilities.FTMNumberOfSupportedTargets = 0;
-    capabilities.NumSupportedUnicastAlgorithms = RTL_NUMBER_OF(CxUnicastAlgorithms);
+    capabilities.NumSupportedUnicastAlgorithms = RTL_NUMBER_OF(CxUnicastAlgorithms) - (Enterprise ? 0u : 1u);
     capabilities.UnicastAlgorithmsList = const_cast<PDOT11_AUTH_CIPHER_PAIR>(CxUnicastAlgorithms);
-    capabilities.NumSupportedMulticastDataAlgorithms = RTL_NUMBER_OF(CxMulticastAlgorithms);
+    capabilities.NumSupportedMulticastDataAlgorithms = RTL_NUMBER_OF(CxMulticastAlgorithms) - (Enterprise ? 0u : 1u);
     capabilities.MulticastDataAlgorithmsList = const_cast<PDOT11_AUTH_CIPHER_PAIR>(CxMulticastAlgorithms);
     capabilities.NumSupportedMulticastMgmtAlgorithms = 0;
     capabilities.MulticastMgmtAlgorithmsList = NULL;
@@ -175,27 +206,28 @@ static NTSTATUS CxSetStationCapabilities(WDFDEVICE Device) {
     return WifiDeviceSetStationCapabilities(Device, &capabilities);
 }
 
-static NTSTATUS CxSetBandCapabilities(WDFDEVICE Device) {
+static NTSTATUS CxSetBandCapabilities(WDFDEVICE Device, BOOLEAN Extended) {
     WIFI_BAND_CAPABILITIES capabilities;
     RtlZeroMemory(&capabilities, sizeof(capabilities));
     capabilities.Size = sizeof(capabilities);
     capabilities.NumBands = RTL_NUMBER_OF(CxBandInfo);
-    capabilities.BandInfoList = CxBandInfo;
+    capabilities.BandInfoList = Extended ? CxBandInfo : CxBandInfoLegacy;
     return WifiDeviceSetBandCapabilities(Device, &capabilities);
 }
 
-static NTSTATUS CxSetPhyCapabilities(WDFDEVICE Device) {
+static NTSTATUS CxSetPhyCapabilities(WDFDEVICE Device, BOOLEAN Extended) {
     WIFI_PHY_CAPABILITIES capabilities;
     ULONG i;
     /* The generator hands out arrays of rates per PHY; fill each PHY entry from
      * its own rate table so no data rate is repeated across PHY types. */
     static const PWDI_DATA_RATE_ENTRY rateTables[] = {
         CxRates24Legacy, CxRates24Legacy, CxRates24Legacy,
-        CxRates5Legacy, CxRatesHt, CxRatesVht,
+        CxRates5Legacy, CxRatesHt, CxRatesVht, CxRatesHe, CxRatesEht,
     };
     static const SIZE_T rateCounts[] = {
         RTL_NUMBER_OF(CxRates24Legacy), RTL_NUMBER_OF(CxRates24Legacy), RTL_NUMBER_OF(CxRates24Legacy),
         RTL_NUMBER_OF(CxRates5Legacy), RTL_NUMBER_OF(CxRatesHt), RTL_NUMBER_OF(CxRatesVht),
+        RTL_NUMBER_OF(CxRatesHe), RTL_NUMBER_OF(CxRatesEht),
     };
     static_assert(RTL_NUMBER_OF(rateTables) == RTL_NUMBER_OF(CxPhyInfo), "rate table count");
     static_assert(RTL_NUMBER_OF(rateCounts) == RTL_NUMBER_OF(CxPhyInfo), "rate count table");
@@ -205,7 +237,7 @@ static NTSTATUS CxSetPhyCapabilities(WDFDEVICE Device) {
     }
     RtlZeroMemory(&capabilities, sizeof(capabilities));
     capabilities.Size = sizeof(capabilities);
-    capabilities.NumPhyTypes = RTL_NUMBER_OF(CxPhyInfo);
+    capabilities.NumPhyTypes = Extended ? RTL_NUMBER_OF(CxPhyInfo) : CX_PHY_LEGACY;
     capabilities.PhyInfoList = CxPhyInfo;
     return WifiDeviceSetPhyCapabilities(Device, &capabilities);
 }
@@ -216,9 +248,17 @@ extern "C" NTSTATUS WifiCxSetCapabilities(WIFI_DEVICE *W) {
     if (!device) return STATUS_INVALID_DEVICE_STATE;
     if (W->Cx.CapabilitiesSet) return STATUS_SUCCESS;
     status = CxSetDeviceCapabilities(device);
-    if (NT_SUCCESS(status)) status = CxSetStationCapabilities(device);
-    if (NT_SUCCESS(status)) status = CxSetBandCapabilities(device);
-    if (NT_SUCCESS(status)) status = CxSetPhyCapabilities(device);
+    if (NT_SUCCESS(status)) status = CxSetStationCapabilities(device, W->Tune.Enterprise ? TRUE : FALSE);
+    /* HE/EHT and 160 MHz first; if this WifiCx refuses them, the HT/VHT tables
+     * earlier builds published, so a refusal cannot cost the adapter. */
+    W->Cx.PhyExtended = FALSE;
+    if (NT_SUCCESS(status) && W->Tune.PhyExtended &&
+        NT_SUCCESS(CxSetBandCapabilities(device, TRUE)) && NT_SUCCESS(CxSetPhyCapabilities(device, TRUE))) {
+        W->Cx.PhyExtended = TRUE;
+    } else if (NT_SUCCESS(status)) {
+        status = CxSetBandCapabilities(device, FALSE);
+        if (NT_SUCCESS(status)) status = CxSetPhyCapabilities(device, FALSE);
+    }
     if (NT_SUCCESS(status)) W->Cx.CapabilitiesSet = TRUE;
     return status;
 }
@@ -323,7 +363,7 @@ static VOID CxScanIndicate(WIFI_DEVICE *W) {
     for (i = 0; i < W->Scan.Count && i < CEN_BSS_LIMIT; ++i) {
         message = NULL;
         length = 0;
-        if (NT_SUCCESS(WifiScanEncodeWindowsBss(&state->Entries[i], state->PortId, FALSE,
+        if (NT_SUCCESS(WifiScanEncodeWindowsBss(&state->Entries[i], state->PortId, cx->ScanDeferred,
                                                 cx->PeerVersion, &message, &length))) {
             WdfWaitLockRelease(W->Bus.Lock);
             CxIndicate(W, WDI_INDICATION_BSS_ENTRY_LIST, message, length);
@@ -335,6 +375,7 @@ static VOID CxScanIndicate(WIFI_DEVICE *W) {
     CxSendIndication(W, WDI_INDICATION_SCAN_COMPLETE, completion, completionMemory);
     WdfWaitLockAcquire(W->Bus.Lock, NULL);
     cx->ScanTransaction = 0;
+    cx->ScanDeferred = FALSE;
     ++cx->Scans;
     WdfWaitLockRelease(W->Bus.Lock);
     CxRecordScanDiag(W);
@@ -379,6 +420,32 @@ static VOID CxDrainScan(WIFI_DEVICE *W) {
     }
 }
 
+/* Bus.Lock held. While associated with data moving (WIFI_BUSY_FRAMES in a
+ * 500 ms window within the last WifiBusyScanDeferMs), a manual or background
+ * scan would take the radio off channel for about two seconds (38 channels,
+ * three chunks) and stall TCP; answer it from the last scan's results instead,
+ * indicated as cached. Roam, connect and other targeted triggers always scan,
+ * as does the first scan of a session (nothing cached) and any scan on a
+ * quiet link. */
+static BOOLEAN CxScanDeferred(WIFI_DEVICE *W, const UCHAR *Buffer, UINT Length) {
+    WDI_MESSAGE_HEADER header;
+    ULONG trigger = (W->Cx.LastScanDiag.ModeWords >> 16) & 0xffu;
+    UINT64 now = CenNow(), last = W->BusyTime;
+    if (!W->Tune.BusyScanDeferMs || !W->Cx.Associated || !W->Connected || W->Port != CenPortOpen ||
+        !W->Scan.Count || W->ScanState.Phase != CenScanDone || !last || now < last ||
+        now - last >= W->Tune.BusyScanDeferMs ||
+        (trigger && trigger != WDI_SCAN_TRIGGER_MANUAL && trigger != WDI_SCAN_TRIGGER_BACKGROUND) ||
+        !Buffer || Length < sizeof(header))
+        return FALSE;
+    RtlCopyMemory(&header, Buffer, sizeof(header));
+    if (header.Reserved || !header.TransactionId || header.PortId == WDI_PORT_ID_ADAPTER) return FALSE;
+    WifiScanBindWindows(W, header.PortId, header.TransactionId);
+    W->ScanState.Status = STATUS_SUCCESS;
+    W->Cx.ScanDeferred = TRUE;
+    ++W->Cx.BusyScansDeferred;
+    return TRUE;
+}
+
 static NTSTATUS CxScan(WIFI_DEVICE *W, UCHAR *Buffer, UINT Length) {
     NTSTATUS status;
     WdfWaitLockAcquire(W->Bus.Lock, NULL);
@@ -386,7 +453,12 @@ static NTSTATUS CxScan(WIFI_DEVICE *W, UCHAR *Buffer, UINT Length) {
         status = STATUS_INVALID_DEVICE_STATE;
     else if (W->Cx.ScanTransaction || W->Cx.ScanTask || W->Cx.ScanCompletePending || W->Cx.ConnectPending)
         status = STATUS_DEVICE_BUSY;
-    else {
+    else if (CxScanDeferred(W, Buffer, Length)) {
+        /* The scan "completes" at the next tick, after M3, from the cache. */
+        W->Cx.ScanPort = W->ScanState.PortId;
+        W->Cx.ScanTransaction = W->ScanState.TransactionId;
+        status = STATUS_PENDING;
+    } else {
         status = WifiScanBeginWindows(W, Buffer, Length, W->Cx.PeerVersion);
         if (status == STATUS_PENDING) {
             W->Cx.ScanPort = W->ScanState.PortId;
@@ -490,14 +562,29 @@ static NTSTATUS CxConnectBegin(WIFI_DEVICE *W, const WDI_MESSAGE_HEADER *Header,
     return status;
 }
 
+/* A BSS the keyless join can use with this AKM (CEN_JOIN_AKM_*). */
+static BOOLEAN CxBssUsable(const WIFI_DEVICE *W, const CEN_WIFI_BSS *B, UCHAR Akm) {
+    if (B->Band > 1) return FALSE;
+    return Akm == CEN_JOIN_AKM_8021X ? (W->Tune.Enterprise && (B->Flags & CEN_BSS_AKM_8021X)) : B->Wpa2Ccmp;
+}
+/* The active PHY indicated in the association result: the highest the BSS
+ * advertises, limited to what WiFiCx accepted in the capabilities. */
+static ULONG CxBssPhy(const WIFI_DEVICE *W, const CEN_WIFI_BSS *B) {
+    if (W->Cx.PhyExtended && (B->Flags & CEN_BSS_PHY_EHT)) return WDI_PHY_TYPE_EHT;
+    if (W->Cx.PhyExtended && (B->Flags & CEN_BSS_PHY_HE)) return WDI_PHY_TYPE_HE;
+    if (B->Band && (B->Flags & CEN_BSS_PHY_VHT)) return WDI_PHY_TYPE_VHT;
+    if (B->Flags & CEN_BSS_PHY_HT) return WDI_PHY_TYPE_HT;
+    return 0;
+}
+
 static const CEN_WIFI_BSS *CxLookupBss(WIFI_DEVICE *W, const UCHAR Bssid[6], const UCHAR *Ssid,
                                        UCHAR SsidLength, UCHAR **FrameOut, ULONG *FrameLenOut,
-                                       BOOLEAN *ProbeOut) {
+                                       BOOLEAN *ProbeOut, UCHAR Akm) {
     ULONG i;
     for (i = 0; i < W->Scan.Count && i < CEN_BSS_LIMIT; ++i) {
         const CEN_WIFI_BSS *b = &W->Scan.Entries[i];
         if (RtlCompareMemory(b->Bssid, Bssid, 6) == 6 && b->SsidLength == SsidLength &&
-            RtlCompareMemory(b->Ssid, Ssid, SsidLength) == SsidLength && b->Wpa2Ccmp && b->Band <= 1) {
+            RtlCompareMemory(b->Ssid, Ssid, SsidLength) == SsidLength && CxBssUsable(W, b, Akm)) {
             const CEN_SCAN_BSS *sb = &W->ScanState.Entries[i];
             if (sb->FrameLength >= 36 && sb->FrameLength <= CEN_SCAN_FRAME_MAX) {
                 UCHAR *copy = static_cast<UCHAR *>(ExAllocatePool2(POOL_FLAG_NON_PAGED, sb->FrameLength, 'fneC'));
@@ -514,7 +601,7 @@ static const CEN_WIFI_BSS *CxLookupBss(WIFI_DEVICE *W, const UCHAR Bssid[6], con
     for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
         const CEN_WIFI_BSS *b = &W->Known[i];
         if (RtlCompareMemory(b->Bssid, Bssid, 6) == 6 && b->SsidLength == SsidLength &&
-            RtlCompareMemory(b->Ssid, Ssid, SsidLength) == SsidLength && b->Wpa2Ccmp && b->Band <= 1)
+            RtlCompareMemory(b->Ssid, Ssid, SsidLength) == SsidLength && CxBssUsable(W, b, Akm))
             return b;
     }
     return NULL;
@@ -559,6 +646,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
     ULONG connectRecord[WIFI_CONNECT_RECORD], connectCount = 0;
     NTSTATUS status = STATUS_NOT_SUPPORTED;
     ULONG i;
+    UCHAR akm = CEN_JOIN_AKM_PSK;
     RtlZeroMemory(&chosenBss, sizeof(chosenBss));
     WdfWaitLockAcquire(W->Bus.Lock, NULL);
     if (!cx->ConnectPending) {
@@ -567,6 +655,8 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
     }
     req = cx->ConnectReq;
     portId = cx->ConnectPort;
+    /* WPA2-Personal when offered, else WPA2-Enterprise (WifiEnterprise). */
+    if (!req.RsnaPsk && req.Rsna && W->Tune.Enterprise) akm = CEN_JOIN_AKM_8021X;
     completeMsg = cx->ConnectComplete;
     completeMem = cx->ConnectCompleteMemory;
     cx->ConnectComplete = NULL;
@@ -576,7 +666,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
         status = STATUS_CANCELLED;
     } else if (!cx->RadioOn || !W->Ready || !CenHealthy(&W->Bus)) {
         status = STATUS_INVALID_DEVICE_STATE;
-    } else if (!req.SsidLength || !req.RsnaPsk || !req.Ccmp) {
+    } else if (!req.SsidLength || !(req.RsnaPsk || akm == CEN_JOIN_AKM_8021X) || !req.Ccmp) {
         status = STATUS_NOT_SUPPORTED;
     } else {
         /* Keyless join: no key lookup. Windows' supplicant runs the handshake
@@ -593,7 +683,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             CHAR bestRssi = -127;
             for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
                 const CEN_WIFI_BSS *b = &W->Known[i];
-                if (b->Wpa2Ccmp && b->Band <= 1 && !(b->RsnCapabilities & 0x40u) &&
+                if (CxBssUsable(W, b, akm) && !(b->RsnCapabilities & 0x40u) &&
                     b->SsidLength == req.SsidLength &&
                     RtlCompareMemory(b->Ssid, req.Ssid, req.SsidLength) == req.SsidLength &&
                     (!req.BssCount || b->Rssi > bestRssi)) {
@@ -611,7 +701,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             const CEN_WIFI_BSS *best5 = NULL;
             for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
                 const CEN_WIFI_BSS *b = &W->Known[i];
-                if (b->Wpa2Ccmp && b->Band == 1 && !(b->RsnCapabilities & 0x40u) &&
+                if (CxBssUsable(W, b, akm) && b->Band == 1 && !(b->RsnCapabilities & 0x40u) &&
                     b->SsidLength == req.SsidLength &&
                     RtlCompareMemory(b->Ssid, req.Ssid, req.SsidLength) == req.SsidLength &&
                     RtlCompareMemory(b->Bssid, req.Bss[0].Bssid, 6) != 6 &&
@@ -636,10 +726,10 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             for (pass = 0; pass < req.BssCount; ++pass) {
                 for (j = 0; j + 1 < req.BssCount; ++j) {
                     const CEN_WIFI_BSS *a = CxLookupBss(W, req.Bss[j].Bssid, req.Ssid, req.SsidLength,
-                                                        &frameCopy, &frameLen, &probeResp);
+                                                        &frameCopy, &frameLen, &probeResp, akm);
                     if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
                     const CEN_WIFI_BSS *b = CxLookupBss(W, req.Bss[j + 1].Bssid, req.Ssid, req.SsidLength,
-                                                        &frameCopy, &frameLen, &probeResp);
+                                                        &frameCopy, &frameLen, &probeResp, akm);
                     if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
                     if (a && b && a->Band == 0 && b->Band == 1) {
                         auto tmp = req.Bss[j];
@@ -654,7 +744,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             if (cx->ConnectAbort || W->Stopping) { status = STATUS_CANCELLED; break; }
             if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
             const CEN_WIFI_BSS *bss = CxLookupBss(W, req.Bss[i].Bssid, req.Ssid, req.SsidLength,
-                                                  &frameCopy, &frameLen, &probeResp);
+                                                  &frameCopy, &frameLen, &probeResp, akm);
             if (!bss) continue;
             if (bss->RsnCapabilities & 0x40u) {
                 status = STATUS_NOT_SUPPORTED;
@@ -665,6 +755,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             RtlZeroMemory(&join, sizeof(join));
             RtlCopyMemory(join.Bssid, chosenBss.Bssid, 6);
             join.SsidLength = req.SsidLength;
+            join.Akm = akm;
             RtlCopyMemory(join.Ssid, req.Ssid, req.SsidLength);
             status = WifiConnect(W, &join);
             /* Only the last attempt's record survives (one registry value). */
@@ -672,6 +763,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             if (NT_SUCCESS(status)) {
                 cx->Associated = TRUE;
                 cx->AssociatedPort = portId;
+                cx->IndicatedTxKbps = cx->IndicatedRxKbps = cx->IndicatedBandwidth = 0;
                 cx->DisconnectNotify = FALSE;
                 RtlCopyMemory(cx->Bssid, chosenBss.Bssid, 6);
                 cx->Band = chosenBss.Band;
@@ -689,7 +781,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             const CEN_WIFI_BSS *best = NULL;
             for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
                 const CEN_WIFI_BSS *b = &W->Known[i];
-                if (b->Wpa2Ccmp && b->Band <= 1 && !(b->RsnCapabilities & 0x40u) &&
+                if (CxBssUsable(W, b, akm) && !(b->RsnCapabilities & 0x40u) &&
                     b->SsidLength == req.SsidLength &&
                     RtlCompareMemory(b->Ssid, req.Ssid, req.SsidLength) == req.SsidLength &&
                     (!best || b->Rssi > best->Rssi)) {
@@ -699,19 +791,21 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             if (best) {
                 if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
                 const CEN_WIFI_BSS *bss = CxLookupBss(W, best->Bssid, req.Ssid, req.SsidLength,
-                                                      &frameCopy, &frameLen, &probeResp);
+                                                      &frameCopy, &frameLen, &probeResp, akm);
                 if (bss) {
                     chosenBss = *bss;
                     attempted = TRUE;
                     RtlZeroMemory(&join, sizeof(join));
                     RtlCopyMemory(join.Bssid, chosenBss.Bssid, 6);
                     join.SsidLength = req.SsidLength;
+                    join.Akm = akm;
                     RtlCopyMemory(join.Ssid, req.Ssid, req.SsidLength);
                     status = WifiConnect(W, &join);
                     connectCount = WifiConnectSnapshot(W, connectRecord);
                     if (NT_SUCCESS(status)) {
                         cx->Associated = TRUE;
                         cx->AssociatedPort = portId;
+                        cx->IndicatedTxKbps = cx->IndicatedRxKbps = cx->IndicatedBandwidth = 0;
                         cx->DisconnectNotify = FALSE;
                         RtlCopyMemory(cx->Bssid, chosenBss.Bssid, 6);
                         cx->Band = chosenBss.Band;
@@ -761,6 +855,9 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
         assoc.PortAuthorized = FALSE;
         assoc.Pmf = FALSE;
         assoc.ProbeResponse = probeResp;
+        assoc.AuthAlgorithm = akm == CEN_JOIN_AKM_8021X ? WDI_AUTH_ALGO_RSNA : WDI_AUTH_ALGO_RSNA_PSK;
+        assoc.Phy = CxBssPhy(W, &chosenBss);
+        cx->AuthAlgorithm = assoc.AuthAlgorithm;
         assoc.Status = WDI_ASSOC_STATUS_SUCCESS;
         assoc.StatusCode = 0;
         assoc.Frame = frameCopy;
@@ -794,6 +891,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
         assoc.Success = FALSE;
         assoc.PortAuthorized = FALSE;
         assoc.Pmf = FALSE;
+        assoc.AuthAlgorithm = akm == CEN_JOIN_AKM_8021X ? WDI_AUTH_ALGO_RSNA : WDI_AUTH_ALGO_RSNA_PSK;
         assoc.Status = status == STATUS_CANCELLED ? WDI_ASSOC_STATUS_ABORTED : WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED;
         assoc.StatusCode = 1;
         if (NT_SUCCESS(WifiWdiEncodeAssociation(&assoc, portId, cx->PeerVersion, &msg, &len)))
@@ -1180,6 +1278,56 @@ static void CxCommand(WIFI_DEVICE *W, WIFIREQUEST Request) {
         CxSendIndication(W, completionId, completion, completionMemory);
 }
 
+/*--------------------------------------------------------------- link stats */
+
+/* Worker, PASSIVE_LEVEL: query the firmware's link status and station rates
+ * (WifiLinkStatsQuery), report the measured speed to NetAdapterCx, and send a
+ * WDI link-state indication when the rate moved by 10% or the width changed,
+ * so "netsh wlan show interfaces" shows the real receive/transmit rate. */
+static VOID CxLinkStats(WIFI_DEVICE *W) {
+    WIFI_CX *cx = &W->Cx;
+    CEN_WDI_LINK_STATE link = {};
+    UCHAR *msg = NULL;
+    ULONG len = 0, tx, rx, bw;
+    USHORT portId = 0;
+    BOOLEAN indicate = FALSE;
+    WdfWaitLockAcquire(W->Bus.Lock, NULL);
+    if (!cx->LinkStatsDue) { WdfWaitLockRelease(W->Bus.Lock); return; }
+    cx->LinkStatsDue = FALSE;
+    if (!cx->Associated || !W->Connected || W->Port != CenPortOpen || W->Stopping || cx->ConnectPending ||
+        WifiScanActive(W) || !CenHealthy(&W->Bus)) {
+        WdfWaitLockRelease(W->Bus.Lock);
+        return;
+    }
+    (VOID)WifiLinkStatsQuery(W);
+    if (W->LinkStatsValid && W->Connected && cx->Associated) {
+        tx = W->LinkTxKbps ? W->LinkTxKbps : W->LinkRxKbps;
+        rx = W->LinkRxKbps ? W->LinkRxKbps : tx;
+        bw = W->LinkBandwidthMhz ? W->LinkBandwidthMhz : (cx->Band ? 80u : 20u);
+        indicate = bw != cx->IndicatedBandwidth ||
+                   tx * 10u > cx->IndicatedTxKbps * 11u || tx * 11u < cx->IndicatedTxKbps * 10u ||
+                   rx * 10u > cx->IndicatedRxKbps * 11u || rx * 11u < cx->IndicatedRxKbps * 10u;
+        if (indicate) {
+            RtlZeroMemory(&link, sizeof(link));
+            RtlCopyMemory(link.LocalAddress, W->Address, 6);
+            RtlCopyMemory(link.Peer, cx->Bssid, 6);
+            link.Channel = W->LinkChannel && W->LinkBand == cx->Band ? W->LinkChannel : cx->Channel;
+            link.Band = cx->Band;
+            link.Rssi = W->LinkRssi ? W->LinkRssi : cx->Rssi;
+            link.Quality = CxRssiQuality(link.Rssi);
+            link.TxKbps = tx; link.RxKbps = rx; link.BandwidthMhz = bw;
+            link.TxMcs = cx->Band ? 9u : 7u; link.RxMcs = link.TxMcs;
+            cx->IndicatedTxKbps = tx; cx->IndicatedRxKbps = rx; cx->IndicatedBandwidth = bw;
+            portId = cx->AssociatedPort;
+            /* NetAdapterCx link speed, under the lock that orders link changes. */
+            WifiLinkRefresh(W);
+        }
+    }
+    WdfWaitLockRelease(W->Bus.Lock);
+    if (indicate && NT_SUCCESS(WifiWdiEncodeLinkState(&link, portId, cx->PeerVersion, &msg, &len)))
+        CxIndicate(W, WDI_INDICATION_LINK_STATE_CHANGE, msg, len);
+}
+
 /*------------------------------------------------------------------- worker */
 
 static VOID CxWorker(WDFWORKITEM Item) {
@@ -1212,6 +1360,7 @@ static VOID CxWorker(WDFWORKITEM Item) {
         (void)WifiCxGuard(W, 0x51);
         CxDisassocIndicate(W);
         (void)WifiCxGuard(W, 0x52);
+        CxLinkStats(W);
         if (!CxConnectRun(W)) break;
     }
 }
@@ -1338,7 +1487,13 @@ extern "C" VOID WifiCxTick(WIFI_DEVICE *W) {
         cx->DisconnectPort = (USHORT)cx->StationPort;
         cx->DisconnectNotify = TRUE;
     }
-    if (cx->ScanCompletePending || cx->DisconnectNotify || cx->ConnectPending)
+    /* Link status/rates every WifiLinkStatsMs while the port is open. */
+    if (W->Tune.LinkStatsMs && !W->LinkStatsOff && cx->Associated && W->Connected && W->Port == CenPortOpen &&
+        !cx->ConnectPending && !cx->LinkStatsDue && !WifiScanActive(W) && CenNow() >= W->LinkStatsNext) {
+        W->LinkStatsNext = CenNow() + W->Tune.LinkStatsMs;
+        cx->LinkStatsDue = TRUE;
+    }
+    if (cx->ScanCompletePending || cx->DisconnectNotify || cx->ConnectPending || cx->LinkStatsDue)
         CxQueueWork(W);
 }
 

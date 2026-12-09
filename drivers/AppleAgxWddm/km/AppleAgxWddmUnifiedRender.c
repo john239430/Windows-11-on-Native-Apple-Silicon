@@ -4855,9 +4855,9 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
             AgxwG17rCaptureDriverPdesLocked(St, Vm);
         }
     }
-    /* 0.48.0.0: publish active host effort floor (25G76 RegionC + 0xe4) capped by
-     * fanless SMC thermal guard before ringing the firmware doorbell so GFX1
-     * boosts from 338 MHz P1 up to 1578 MHz P12 under load. */
+    /* 0.48.0.0: publish active host effort floor (Region C effort: 0xe4 on 25G76,
+     * 0xe8 on 26B123) capped by fanless SMC thermal guard before ringing the
+     * firmware doorbell so GFX1 boosts from 338 MHz P1 up to 1578 MHz P12 under load. */
     if (St->BoostEffort != 0u && St->Boot != NULL)
     {
         ULONG cap = (ULONG)InterlockedCompareExchange(&St->ThermalEffortCap, 0, 0);

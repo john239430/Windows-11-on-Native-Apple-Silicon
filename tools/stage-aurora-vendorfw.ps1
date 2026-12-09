@@ -560,10 +560,16 @@ try {
         }
 
         if ($ProvisionCentauriHash) {
-            if ($CentauriModel -cnotmatch '^[jk][0-9]+[a-z]*$') {
+            $centauriKey = "apple/centauri/$CentauriModel-ftab.bin"
+            if (-not $PSBoundParameters.ContainsKey('CentauriModel') -and -not $verifiedByName.ContainsKey($centauriKey)) {
+                $avail = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/centauri/*-ftab.bin' })
+                if ($avail.Count -eq 1) {
+                    $centauriKey = $avail[0].RelativePath
+                }
+            }
+            if ($centauriKey -cnotmatch '^apple/centauri/[jk][0-9]+[a-z]*-ftab\.bin$') {
                 throw "Invalid CentauriModel identifier: '$CentauriModel'"
             }
-            $centauriKey = "apple/centauri/$CentauriModel-ftab.bin"
             if (-not $verifiedByName.ContainsKey($centauriKey)) {
                 throw "Cannot provision Centauri hash: '$centauriKey' is absent from staged vendorfw."
             }
@@ -588,7 +594,7 @@ try {
     }
 
     $ispCount = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/isp_*.dat' }).Count
-    $alsPresent = $verifiedByName.ContainsKey('apple/aop-als-cal.bin') -or $verifiedByName.ContainsKey('apple/j700-aop-als-cal.bin')
+    $alsPresent = $verifiedByName.ContainsKey('apple/aop-als-cal.bin') -or $verifiedByName.ContainsKey('apple/j700-aop-als-cal.bin') -or $verifiedByName.ContainsKey('apple/j804-aop-als-cal.bin')
     $centauriList = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/centauri/*-ftab.bin' })
     $brcmCount = @($verifiedFiles | Where-Object { $_.RelativePath -like 'brcm/*' }).Count
     $mtpCount = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/tpmtfw-*.bin' }).Count

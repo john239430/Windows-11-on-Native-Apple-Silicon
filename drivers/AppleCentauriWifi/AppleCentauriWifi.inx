@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
-DriverVer = 11/17/2026,0.2.1.0
+DriverVer = 12/09/2026,0.2.2.0
 CatalogFile = AppleCentauriWifi.cat
 PnpLockdown = 1
 
@@ -60,6 +60,12 @@ HKR,,DeviceCharacteristics,0x00010001,0x100
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 ; Device-specific REG_BINARY WifiAddress (6 bytes) and WifiCountry (2 ASCII bytes)
 ; must be supplied from the target's identity/configuration. No shared defaults.
+; Optional REG_DWORD tunables in the same key, read at device start (absent =
+; default; see README.md): WifiRoamScanOff, WifiBusyScanDeferMs,
+; WifiRxExtendedPrefix, WifiRxBadSkip, WifiDataPollUs, WifiDataIdleUs,
+; WifiDataHoldMs, WifiDoorbellMinUs, WifiTxInflightMax, WifiLinkStatsMs,
+; WifiEnterprise, WifiEnterpriseFwAkm, WifiPhyExtended. None is set here, so an
+; update keeps whatever an administrator configured.
 
 [DriverFiles]
 AppleCentauriWifi.sys

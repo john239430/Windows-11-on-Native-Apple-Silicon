@@ -148,11 +148,12 @@ complete as invalid device requests. Connecting is done from Windows, whose
 supplicant owns the credentials. The utility does not install the driver,
 change boot settings or handle secrets.
 
-It supports 2.4/5-GHz WPA2-PSK/CCMP only. WPA3, enterprise authentication,
-roaming, 6 GHz/MLO,
-power save, wake and suspend/resume remain outside this implementation.
-The NetAdapterCx capability ceiling is 1 Gbit/s; the live link speed is reported
-unknown, not claimed as a measured rate. Packet-copy acceptance and actual
+It supports 2.4/5-GHz WPA2-PSK/CCMP and WPA2-Enterprise (RSNA 802.1X/CCMP,
+Windows-run EAP; firmware AKM code unmeasured, see the Wi-Fi README). WPA3,
+roaming, 6 GHz/MLO, power save, wake and suspend/resume remain outside this
+implementation. The NetAdapterCx capability ceiling is 5.76 Gbit/s; the link
+speed is the firmware's measured station rate (commands 20 and 0xb0001) once
+read, the previous static estimate before. Packet-copy acceptance and actual
 firmware TX completions are separate counters.
 
 Bluetooth supports only the first controller Reset and one D0 session. SCO,

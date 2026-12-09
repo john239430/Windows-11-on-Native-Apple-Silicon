@@ -22,6 +22,147 @@
 #define T8152_LOG(lvl, fmt, ...) \
     DbgPrintEx(DPFLTR_IHVAUDIO_ID, (lvl), "AppleAopT8152: " fmt "\n", ##__VA_ARGS__)
 
+typedef struct _NTASI_AOP_BROKER_CTX {
+    PNTASI_AOP_T8152_STATE State;
+} NTASI_AOP_BROKER_CTX, *PNTASI_AOP_BROKER_CTX;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_AOP_BROKER_CTX, T8152BrokerGetContext)
+
+static VOID T8152BrokerEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
+                                          size_t OutputLength, size_t InputLength,
+                                          ULONG IoControlCode)
+{
+    PNTASI_AOP_BROKER_CTX ctx = T8152BrokerGetContext(WdfIoQueueGetDevice(Queue));
+    PNTASI_AOP_T8152_STATE st = (ctx != NULL) ? ctx->State : NULL;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t written = 0;
+
+    if (st == NULL) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
+
+    switch (IoControlCode) {
+    case IOCTL_NTASI_AOP_SENSOR_GET_INFO: {
+        PNTASI_AOP_SENSOR_BROKER_INFO info = NULL;
+        if (OutputLength < sizeof(*info)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*info), (PVOID *)&info, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        status = AppleAopT8152SensorGetInfo(st, info);
+        if (NT_SUCCESS(status))
+            written = sizeof(*info);
+        break;
+    }
+    case IOCTL_NTASI_AOP_SENSOR_EPIC_CALL: {
+        PNTASI_AOP_SENSOR_EPIC_REQ req = NULL;
+        PNTASI_AOP_SENSOR_EPIC_RESP resp = NULL;
+        NTASI_AOP_SENSOR_EPIC_REQ reqCopy;
+        NTASI_AOP_SENSOR_EPIC_RESP respCopy;
+        if (InputLength < sizeof(*req) || OutputLength < sizeof(*resp)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*resp), (PVOID *)&resp, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        /* METHOD_BUFFERED aliases input and output to the same SystemBuffer! */
+        reqCopy = *req;
+        RtlZeroMemory(&respCopy, sizeof(respCopy));
+        status = AppleAopT8152SensorEpicCall(st, &reqCopy, &respCopy);
+        if (NT_SUCCESS(status)) {
+            *resp = respCopy;
+            written = sizeof(*resp);
+        }
+        break;
+    }
+    case IOCTL_NTASI_AOP_SENSOR_POLL_REPORTS: {
+        PNTASI_AOP_SENSOR_POLL_OUT out = NULL;
+        if (OutputLength < sizeof(*out)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        status = AppleAopT8152SensorPollReports(st, out);
+        if (NT_SUCCESS(status))
+            written = sizeof(*out);
+        break;
+    }
+    case IOCTL_NTASI_AOP_GET_T8152_STATUS: {
+        PNTASI_AOP_T8152_STATUS_REPORT rep = NULL;
+        if (OutputLength < sizeof(*rep)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*rep), (PVOID *)&rep, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        AppleAopT8152FillStatusReport(st, rep);
+        written = sizeof(*rep);
+        status = STATUS_SUCCESS;
+        break;
+    }
+    default:
+        break;
+    }
+
+    WdfRequestCompleteWithInformation(Request, status, written);
+}
+
+static VOID T8152CreateBrokerControlDevice(PNTASI_AOP_T8152_STATE State)
+{
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    DECLARE_CONST_UNICODE_STRING(devName, NTASI_AOP_BROKER_DEVICE_NAME);
+    PWDFDEVICE_INIT ctlInit;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_IO_QUEUE_CONFIG qCfg;
+    WDFDEVICE ctlDev = NULL;
+    NTSTATUS st;
+
+    if (State == NULL || State->BrokerDevice != NULL)
+        return;
+
+    ctlInit = WdfControlDeviceInitAllocate(WdfGetDriver(), &sddl);
+    if (ctlInit == NULL)
+        return;
+
+    WdfDeviceInitSetDeviceType(ctlInit, NTASI_AOP_DEVICE_TYPE);
+    WdfDeviceInitSetIoType(ctlInit, WdfDeviceIoBuffered);
+    st = WdfDeviceInitAssignName(ctlInit, &devName);
+    if (!NT_SUCCESS(st)) {
+        WdfDeviceInitFree(ctlInit);
+        return;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, NTASI_AOP_BROKER_CTX);
+    st = WdfDeviceCreate(&ctlInit, &attrs, &ctlDev);
+    if (!NT_SUCCESS(st)) {
+        if (ctlInit != NULL)
+            WdfDeviceInitFree(ctlInit);
+        return;
+    }
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
+    qCfg.EvtIoDeviceControl = T8152BrokerEvtIoDeviceControl;
+    st = WdfIoQueueCreate(ctlDev, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+    if (!NT_SUCCESS(st)) {
+        WdfObjectDelete(ctlDev);
+        return;
+    }
+
+    T8152BrokerGetContext(ctlDev)->State = State;
+    WdfControlFinishInitializing(ctlDev);
+    State->BrokerDevice = ctlDev;
+}
+
 /* ======================================================================== */
 /*  MMIO, Sleep & Time Helpers                                              */
 /* ======================================================================== */
@@ -664,6 +805,26 @@ static VOID T8152AfkDrainRx(PNTASI_AOP_T8152_STATE State, UCHAR Ep,
                 hdr.subtype == NTASI_AOP_EPIC_SUBTYPE_STD_SERVICE) {
                 struct ntasi_aop_service_announce svc;
                 if (ntasi_aop_service_announce_parse(body, bodyLen, &svc) == NTASI_AOP_OK) {
+                    ULONG k;
+                    BOOLEAN dup = FALSE;
+                    if (hdr.sub_version != 0u)
+                        Slot->SubVersion = hdr.sub_version;
+                    for (k = 0u; k < State->BrokerServiceCount; k++) {
+                        if (State->BrokerServices[k].Ep == Ep &&
+                            State->BrokerServices[k].Chan == svc.channel) {
+                            dup = TRUE;
+                            break;
+                        }
+                    }
+                    if (!dup && State->BrokerServiceCount < NTASI_AOP_BROKER_MAX_SERVICES) {
+                        PNTASI_AOP_SENSOR_SVC_ENTRY se =
+                            &State->BrokerServices[State->BrokerServiceCount++];
+                        RtlZeroMemory(se, sizeof(*se));
+                        se->Ep = Ep;
+                        se->Chan = svc.channel;
+                        for (k = 0u; k < sizeof(se->Name) - 1u && svc.name[k] != '\0'; k++)
+                            se->Name[k] = svc.name[k];
+                    }
                     T8152_LOG(DPFLTR_INFO_LEVEL,
                               "AFK ep 0x%02x announced service '%s' chan=%u sub_ver=%u",
                               Ep, svc.name, svc.channel, hdr.sub_version);
@@ -678,18 +839,62 @@ static VOID T8152AfkDrainRx(PNTASI_AOP_T8152_STATE State, UCHAR Ep,
                         State->AudioServiceFound = TRUE;
                     }
                 }
-            } else if (Ep == State->AudioEp && hdr.category == NTASI_AOP_EPIC_CATEGORY_REPLY) {
-                struct ntasi_aop_reply rep;
-                if (ntasi_aop_reply_parse(&hdr, body, bodyLen, &rep) == NTASI_AOP_OK) {
-                    (VOID)ntasi_aop_call_complete(&State->Calls, hdr.tag, rep.retcode);
-                    State->LastReplyHdr = hdr;
-                    State->LastReplyRetcode = rep.retcode;
-                    State->LastReplyLen = (ULONG)(bodyLen < sizeof(State->LastReplyBuf)
-                                                      ? bodyLen
-                                                      : sizeof(State->LastReplyBuf));
-                    if (State->LastReplyLen > 0u)
-                        RtlCopyMemory(State->LastReplyBuf, body, State->LastReplyLen);
-                    State->LastReplyValid = TRUE;
+            } else if (hdr.category == NTASI_AOP_EPIC_CATEGORY_REPORT &&
+                       (hdr.subtype == 0x00C4u || hdr.subtype == 0x00C2u ||
+                        hdr.subtype == 0x00C1u)) {
+                ULONG slotIdx;
+                ULONG copyLen = (ULONG)(bodyLen < NTASI_AOP_BROKER_REPORT_MAX_BYTES
+                                            ? bodyLen
+                                            : NTASI_AOP_BROKER_REPORT_MAX_BYTES);
+                if (State->SensorReportCount >= NTASI_AOP_BROKER_MAX_REPORTS) {
+                    slotIdx = State->SensorReportHead;
+                    State->SensorReportHead =
+                        (State->SensorReportHead + 1u) % NTASI_AOP_BROKER_MAX_REPORTS;
+                } else {
+                    slotIdx = (State->SensorReportHead + State->SensorReportCount) %
+                              NTASI_AOP_BROKER_MAX_REPORTS;
+                    State->SensorReportCount++;
+                }
+                State->SensorReports[slotIdx].Ep = Ep;
+                State->SensorReports[slotIdx].Reserved0 = 0u;
+                State->SensorReports[slotIdx].Subtype = hdr.subtype;
+                State->SensorReports[slotIdx].Chan = qeChannel;
+                State->SensorReports[slotIdx].Len = copyLen;
+                if (copyLen > 0u)
+                    RtlCopyMemory(State->SensorReports[slotIdx].Data, body, copyLen);
+            } else if (hdr.category == NTASI_AOP_EPIC_CATEGORY_REPLY) {
+                /* Capture reply for any brokered AFK endpoint/channel. */
+                State->BrokerReplyReceived = TRUE;
+                State->BrokerReplyEp = Ep;
+                State->BrokerReplyChan = qeChannel;
+                State->BrokerReplySub = hdr.subtype;
+                if (bodyLen >= 4u) {
+                    ULONG extra = (ULONG)(bodyLen - 4u);
+                    State->BrokerReplyRc = (ULONG)body[0] | ((ULONG)body[1] << 8) |
+                                           ((ULONG)body[2] << 16) | ((ULONG)body[3] << 24);
+                    if (extra > sizeof(State->BrokerReplyExtra))
+                        extra = (ULONG)sizeof(State->BrokerReplyExtra);
+                    State->BrokerReplyExtraLen = extra;
+                    if (extra > 0u)
+                        RtlCopyMemory(State->BrokerReplyExtra, body + 4u, extra);
+                } else {
+                    State->BrokerReplyRc = 0xFFFFFFFFu;
+                    State->BrokerReplyExtraLen = 0u;
+                }
+
+                if (Ep == State->AudioEp) {
+                    struct ntasi_aop_reply rep;
+                    if (ntasi_aop_reply_parse(&hdr, body, bodyLen, &rep) == NTASI_AOP_OK) {
+                        (VOID)ntasi_aop_call_complete(&State->Calls, hdr.tag, rep.retcode);
+                        State->LastReplyHdr = hdr;
+                        State->LastReplyRetcode = rep.retcode;
+                        State->LastReplyLen = (ULONG)(bodyLen < sizeof(State->LastReplyBuf)
+                                                          ? bodyLen
+                                                          : sizeof(State->LastReplyBuf));
+                        if (State->LastReplyLen > 0u)
+                            RtlCopyMemory(State->LastReplyBuf, body, State->LastReplyLen);
+                        State->LastReplyValid = TRUE;
+                    }
                 }
             }
         }
@@ -1110,6 +1315,7 @@ static NTSTATUS T8152EpicWrappedCall(PNTASI_AOP_T8152_STATE State,
     wptrOff = ntasi_aop_afk_ring_wptr_offset(tx);
     dataOff = ntasi_aop_afk_ring_data_offset(tx);
     rptr = *(volatile ULONG *)(State->AfkSharedVa + rptrOff);
+    State->AfkTxWptr = *(volatile ULONG *)(State->AfkSharedVa + wptrOff);
 
     if (ntasi_aop_afk_tx_plan(tx, rptr, State->AfkTxWptr, totalPayload, &plan) !=
         NTASI_AOP_OK) {
@@ -2382,6 +2588,11 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
         T8152JackSyncPlug(st);
     }
 
+    /* 3. Drain AOP mailboxes so late AFK announcements & sensor reports stay fresh. */
+    if (st->AopBooted) {
+        (VOID)T8152PumpMailboxesOnce(st);
+    }
+
     if (st->WatchdogActive && st->WatchdogTimer != NULL) {
         (VOID)WdfTimerStart(st->WatchdogTimer,
                             WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_WATCHDOG_TIMER_MS));
@@ -3074,6 +3285,7 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     }
     st->HandoffValid = TRUE;
     st->ArenaVa = (PUCHAR)st->Mapped[NTASI_T8152_RES_ARENA];
+    RtlZeroMemory(st->ArenaVa + NTASI_T8152_ARENA_SENSORS_OFF, NTASI_T8152_PAGE_SIZE);
 
     ntasi_t8152_bump_init(&st->SetupAlloc, NTASI_T8152_ARENA_SETUP_OFF,
                           NTASI_T8152_ARENA_SETUP_SIZE, st->Handoff.dva_sid1_base);
@@ -3176,6 +3388,9 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         return status;
     }
 
+    /* Publish non-ACX control device \Device\AppleAopBroker for AppleAopSensors.sys. */
+    T8152CreateBrokerControlDevice(st);
+
     /* Start periodic DMA poll & re-arming PASSIVE safety/jack watchdog timers. */
     st->WatchdogActive = TRUE;
     (VOID)WdfTimerStart(st->DmaTimer, WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_DMA_TIMER_MS));
@@ -3230,6 +3445,11 @@ VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
         return;
 
     st->WatchdogActive = FALSE;
+    if (st->BrokerDevice != NULL) {
+        T8152BrokerGetContext(st->BrokerDevice)->State = NULL;
+        WdfObjectDelete(st->BrokerDevice);
+        st->BrokerDevice = NULL;
+    }
     if (st->DmaTimer != NULL)
         (VOID)WdfTimerStop(st->DmaTimer, TRUE);
     if (st->WatchdogTimer != NULL)
@@ -3340,4 +3560,240 @@ VOID AppleAopT8152FillStatusReport(PNTASI_AOP_T8152_STATE State,
         Report->PmgrBaseNsWord = T8152Read32(State->Mapped[NTASI_T8152_RES_PMGR_G1],
                                              NTASI_T8152_PMGR_G1_AUDIO_BASE_NS_A);
     }
+}
+
+/* ======================================================================== */
+/*  AOP Sensor Broker Interface (AppleAopSensors.sys consumer)              */
+/* ======================================================================== */
+
+NTSTATUS AppleAopT8152SensorGetInfo(PNTASI_AOP_T8152_STATE State,
+                                    PNTASI_AOP_SENSOR_BROKER_INFO OutInfo)
+{
+    ULONG i;
+
+    if (State == NULL || OutInfo == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    RtlZeroMemory(OutInfo, sizeof(*OutInfo));
+    OutInfo->Version = NTASI_AOP_SENSOR_BROKER_VERSION;
+    OutInfo->Size = sizeof(*OutInfo);
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    if (State->AopBooted)
+        (VOID)T8152PumpMailboxesOnce(State);
+
+    OutInfo->Ready = (State->AopBooted && State->AudioServiceFound) ? 1u : 0u;
+    /* T8152 (Setup-Port AOP) sensor services always use EPIC v4 (sub_version=4) even
+     * though STD_SERVICE announcements carry sub_version=2 in the outer envelope. */
+    OutInfo->EpicSubVersion = 4u;
+    OutInfo->ServiceCount = State->BrokerServiceCount;
+    if (OutInfo->ServiceCount > NTASI_AOP_BROKER_MAX_SERVICES)
+        OutInfo->ServiceCount = NTASI_AOP_BROKER_MAX_SERVICES;
+    for (i = 0u; i < OutInfo->ServiceCount; i++)
+        OutInfo->Services[i] = State->BrokerServices[i];
+
+    if (State->HandoffValid) {
+        OutInfo->DmRingDva = State->Handoff.dva_sid0_base + NTASI_T8152_ARENA_SENSORS_OFF;
+        OutInfo->DmRingSize = NTASI_T8152_PAGE_SIZE;
+        if ((State->Handoff.flags & J804_AUDIO_FLAG_SENSOR_CAL_VALID) != 0u) {
+            OutInfo->SensorCalMask = State->Handoff.sensor_cal_mask;
+            for (i = 0u; i < 3u; i++) {
+                ULONG aLen = State->Handoff.accel_cal[i].len;
+                ULONG gLen = State->Handoff.gyro_cal[i].len;
+                if (aLen > NTASI_AOP_BROKER_CAL_MAX_BYTES)
+                    aLen = NTASI_AOP_BROKER_CAL_MAX_BYTES;
+                if (gLen > NTASI_AOP_BROKER_CAL_MAX_BYTES)
+                    gLen = NTASI_AOP_BROKER_CAL_MAX_BYTES;
+                OutInfo->AccelCal[i].Len = aLen;
+                if (aLen > 0u)
+                    RtlCopyMemory(OutInfo->AccelCal[i].Data, State->Handoff.accel_cal[i].data, aLen);
+                OutInfo->GyroCal[i].Len = gLen;
+                if (gLen > 0u)
+                    RtlCopyMemory(OutInfo->GyroCal[i].Data, State->Handoff.gyro_cal[i].data, gLen);
+            }
+        }
+    }
+    WdfWaitLockRelease(State->CtrlLock);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleAopT8152SensorEpicCall(PNTASI_AOP_T8152_STATE State,
+                                     const NTASI_AOP_SENSOR_EPIC_REQ *Req,
+                                     PNTASI_AOP_SENSOR_EPIC_RESP Resp)
+{
+    PNTASI_T8152_AFK_SLOT slot;
+    const struct ntasi_aop_afk_ring *tx;
+    struct ntasi_aop_afk_tx_plan plan;
+    uint8_t qeHdr[NTASI_AOP_QE_SIZE];
+    uint8_t epicHdr[NTASI_AOP_EPIC_HEADER_SIZE];
+    ULONG rptrOff;
+    ULONG wptrOff;
+    ULONG dataOff;
+    ULONG rptr;
+    ULONG wptr;
+    ULONG totalPayload;
+    ULONGLONG callDeadline;
+    ULONGLONG lastAct;
+    NTSTATUS status;
+
+    if (State == NULL || Req == NULL || Resp == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Req->Ep < 0x20u || (ULONG)(Req->Ep - 0x20u) >= NTASI_T8152_AFK_SLOT_COUNT ||
+        Req->BodyLen > NTASI_AOP_BROKER_EPIC_BODY_MAX)
+        return STATUS_INVALID_PARAMETER;
+
+    RtlZeroMemory(Resp, sizeof(*Resp));
+    Resp->Retcode = 0xFFFFFFFFu;
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+
+    if (!State->AopBooted) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    (VOID)T8152PumpMailboxesOnce(State);
+
+    slot = &State->AfkSlots[Req->Ep - 0x20u];
+    if (!slot->Started || slot->SharedVa == NULL || !slot->Ep.have_tx) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    tx = &slot->Ep.tx;
+    totalPayload = NTASI_AOP_EPIC_HEADER_SIZE + Req->BodyLen;
+    rptrOff = ntasi_aop_afk_ring_rptr_offset(tx);
+    wptrOff = ntasi_aop_afk_ring_wptr_offset(tx);
+    dataOff = ntasi_aop_afk_ring_data_offset(tx);
+    rptr = *(volatile ULONG *)(slot->SharedVa + rptrOff);
+    wptr = *(volatile ULONG *)(slot->SharedVa + wptrOff);
+
+    if (ntasi_aop_afk_tx_plan(tx, rptr, wptr, totalPayload, &plan) != NTASI_AOP_OK) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    slot->Ep.seq++;
+    {
+        const UCHAR subVer = 4u;
+        if (ntasi_t8152_epic_build_notify(subVer, slot->Ep.seq,
+                                          Req->Subtype, 1u, Req->BodyLen,
+                                          epicHdr, sizeof(epicHdr)) != NTASI_AOP_OK ||
+            ntasi_aop_afk_qe_pack(Req->Chan, NTASI_AOP_EPIC_TYPE_NOTIFY,
+                                  totalPayload, qeHdr, sizeof(qeHdr)) != NTASI_AOP_OK) {
+            WdfWaitLockRelease(State->CtrlLock);
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        epicHdr[0x18u] = 0u;
+        epicHdr[0x19u] = 0u;
+        epicHdr[0x20u] = 1u;
+        epicHdr[0x21u] = 0u;
+    }
+    epicHdr[0x24u] = (uint8_t)(Req->RetLen & 0xFFu);
+    epicHdr[0x25u] = (uint8_t)((Req->RetLen >> 8) & 0xFFu);
+    epicHdr[0x26u] = (uint8_t)((Req->RetLen >> 16) & 0xFFu);
+    epicHdr[0x27u] = (uint8_t)((Req->RetLen >> 24) & 0xFFu);
+
+    if (plan.rewound)
+        RtlCopyMemory(slot->SharedVa + dataOff + wptr, qeHdr, sizeof(qeHdr));
+    RtlCopyMemory(slot->SharedVa + dataOff + plan.entry_offset, qeHdr, sizeof(qeHdr));
+    RtlCopyMemory(slot->SharedVa + dataOff + plan.payload_offset, epicHdr, sizeof(epicHdr));
+    if (Req->BodyLen > 0u) {
+        RtlCopyMemory(slot->SharedVa + dataOff + plan.payload_offset +
+                          NTASI_AOP_EPIC_HEADER_SIZE,
+                      Req->Body, Req->BodyLen);
+    }
+
+    State->BrokerReplyReceived = FALSE;
+    KeMemoryBarrier();
+    *(volatile ULONG *)(slot->SharedVa + wptrOff) = plan.next_wptr;
+    if (Req->Ep == State->AudioEp)
+        State->AfkTxWptr = plan.next_wptr;
+    KeMemoryBarrier();
+
+    status = T8152MboxSend(State->Mapped[NTASI_T8152_RES_AOP_MBOX], Req->Ep,
+                           ntasi_aop_afk_msg_send(plan.next_wptr));
+    if (!NT_SUCCESS(status)) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return status;
+    }
+
+    lastAct = T8152Now100ns();
+    callDeadline = lastAct + 350ULL * 10000ULL;
+    while (T8152Now100ns() < callDeadline) {
+        if (T8152PumpMailboxesOnce(State))
+            lastAct = T8152Now100ns();
+        if (State->BrokerReplyReceived && State->BrokerReplyEp == Req->Ep &&
+            State->BrokerReplyChan == Req->Chan) {
+            Resp->Retcode = State->BrokerReplyRc;
+            Resp->ExtraLen = State->BrokerReplyExtraLen;
+            if (Resp->ExtraLen > sizeof(Resp->Extra))
+                Resp->ExtraLen = (ULONG)sizeof(Resp->Extra);
+            if (Resp->ExtraLen > 0u)
+                RtlCopyMemory(Resp->Extra, State->BrokerReplyExtra, Resp->ExtraLen);
+            WdfWaitLockRelease(State->CtrlLock);
+            return STATUS_SUCCESS;
+        }
+        T8152PollPause(lastAct);
+    }
+
+    WdfWaitLockRelease(State->CtrlLock);
+    return STATUS_IO_TIMEOUT;
+}
+
+NTSTATUS AppleAopT8152SensorPollReports(PNTASI_AOP_T8152_STATE State,
+                                        PNTASI_AOP_SENSOR_POLL_OUT Out)
+{
+    ULONG i;
+
+    if (State == NULL || Out == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    if (State->AopBooted)
+        (VOID)T8152PumpMailboxesOnce(State);
+
+    for (i = 0u; i < NTASI_AOP_BROKER_MAX_REPORTS && State->SensorReportCount > 0u; i++) {
+        Out->Reports[i] = State->SensorReports[State->SensorReportHead];
+        State->SensorReportHead =
+            (State->SensorReportHead + 1u) % NTASI_AOP_BROKER_MAX_REPORTS;
+        State->SensorReportCount--;
+    }
+    Out->ReportCount = i;
+
+    /* Snapshot the devmotion6 double-buffered fastpath ring if firmware wrote a sample. */
+    if (State->ArenaVa != NULL) {
+        PUCHAR dmBase = State->ArenaVa + NTASI_T8152_ARENA_SENSORS_OFF;
+        ULONG slot = *(volatile ULONG *)dmBase;
+        if (slot >= 64u && slot <= 512u && (slot & 63u) == 0u) {
+            ULONGLONG ts;
+            ULONG len;
+            KeMemoryBarrier();
+            ts = *(volatile ULONGLONG *)(dmBase + slot);
+            len = *(volatile ULONG *)(dmBase + slot + 8u);
+            if (ts != 0ULL && len >= 28u && len <= NTASI_AOP_BROKER_DM_MAX_BYTES &&
+                slot + 12u + len <= NTASI_T8152_PAGE_SIZE) {
+                UCHAR tmp[NTASI_AOP_BROKER_DM_MAX_BYTES];
+                RtlCopyMemory(tmp, dmBase + slot + 12u, len);
+                KeMemoryBarrier();
+                if (*(volatile ULONG *)dmBase == slot) {
+                    Out->DmValid = 1u;
+                    Out->DmTimestamp = ts;
+                    Out->DmLen = len;
+                    RtlCopyMemory(Out->DmData, tmp, len);
+                }
+            }
+        }
+    }
+    WdfWaitLockRelease(State->CtrlLock);
+    return STATUS_SUCCESS;
 }

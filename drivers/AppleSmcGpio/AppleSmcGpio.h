@@ -49,6 +49,25 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 DiagPreprocessServed;
 
     /*
+     * Reset-line release at start (Parameters\ReleaseResetPinsAtStart, a
+     * pin mask) and the connect-path counters behind the plain DWORD
+     * diagnostics in the driver key (AppleSmcGpioPinDiag*).
+     */
+    UINT32 ReleaseAtStartMask;
+    NTSTATUS ReleaseAtStartStatus;
+    UINT32 ConnectCalls;
+    UINT32 DisconnectCalls;
+    NTSTATUS LastConnectRefusal;
+    /* APPLE_SMCGPIO_DIAG_SET_MTP_RESET: the lines it drives (from the SMCG
+     * _DSD "ntasp,smc-gpio-pin-afe-reset", read at prepare; 0 = none), the
+     * status of that read, pin drives and the last level (0 asserted,
+     * 1 released; 0xFFFFFFFF until first use). */
+    UINT32 MtpResetMask;
+    NTSTATUS MtpResetMaskStatus;
+    UINT32 MtpResetDrives;
+    UINT32 MtpResetLastLevel;
+
+    /*
      * The record itself, plus the copy last written, so the IOCTL path only
      * rewrites the registry when something material actually changed.  See
      * AppleSmcGpioTelemetry.h for the layout and for why session_boot_status

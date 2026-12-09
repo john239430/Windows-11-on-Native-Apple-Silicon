@@ -26,6 +26,7 @@
 enum asi_dcp_board_id {
     ASI_DCP_BOARD_J813 = 0,
     ASI_DCP_BOARD_J516C = 1,
+    ASI_DCP_BOARD_J815 = 2,
 };
 
 enum asi_dcp_proto_kind {
@@ -119,6 +120,13 @@ enum asi_direct_role {
  * iBoot uses (boot-56 probe). One root slot spans 32 MiB. */
 #define ASI_J813_ARENA_BASE UINT64_C(0x10008000000)
 #define ASI_J813_ARENA_LENGTH UINT64_C(0x10000000)
+/* J815 (15" panel, 2880x1864): iBoot's DCP stream maps up to 0x10008224000
+ * (crash log at 0x100081fc000 + 0x20000, then 0x1000821c000 + 0x8000), so
+ * root slot 4 is busy and J813's arena cannot be adopted. Reserve slots
+ * 8..15 instead, as on J516c; every iBoot mapping of the DCP, PIODMA and
+ * scanout streams ends below slot 5 on J815. */
+#define ASI_J815_ARENA_BASE UINT64_C(0x10010000000)
+#define ASI_J815_ARENA_LENGTH UINT64_C(0x10000000)
 #define ASI_DIRECT_ROOT_SLOT_SPAN UINT64_C(0x2000000)
 #define ASI_DIRECT_ROOT_ENTRIES 2048u
 
@@ -195,11 +203,14 @@ struct asi_dcp_board_config {
 };
 
 extern const struct asi_dcp_board_config asi_dcp_board_j813;
+extern const struct asi_dcp_board_config asi_dcp_board_j815;
 extern const struct asi_dcp_board_config asi_dcp_board_j516c;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     const struct asi_direct_range *memory, size_t memory_count);
+const struct asi_dcp_board_config *asi_dcp_board_refine_from_fb_length(
+    const struct asi_dcp_board_config *board, uint64_t fb_length);
 
 /* Exactly the seven windows (any order, no duplicates) and no interrupt.
  * On success out[] is normalized by role. */

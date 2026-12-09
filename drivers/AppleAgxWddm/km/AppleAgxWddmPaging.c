@@ -2013,6 +2013,67 @@ static NTSTATUS AgxwUpdatePageTable(
             STATUS_INVALID_PARAMETER);
     }
 
+    /* J815 boot 17: VidMm delivered AGXW_VAPROT_SINGLE_PAGE on ordinary
+     * read-write buffer maps (Protection.Write, DriverProtection 0 at the
+     * UMD), so every process lost its first buffers and all its submits were
+     * refused (detail 24/22). A real fill is one read-only page repeated and
+     * is longer than its allocation; an update whose source PTEs say
+     * otherwise is encoded as the ordinary map VidMm described, but only if
+     * it passes the ordinary allocation-range check SINGLE_PAGE skips. A real
+     * fill that fails the fill rules therefore still fails that check and is
+     * dropped, and no page is ever repeated writable (W1). */
+    if (single_page && !initial_table_leaf && !g17_partial_leaf) {
+        status = AgxwPrepareSinglePageLeafEntries(
+            Adapter, Update, use64k, repeat,
+            effective_driver_protection, staged, output_count,
+            &single_page_apply, &leaf_transaction);
+        if (!NT_SUCCESS(status)) {
+            LONG sp_detail = InterlockedCompareExchange(
+                &Adapter->PagingFailureDetail, 0, 0);
+            NTSTATUS range_status;
+            LONG fallbacks;
+
+            if (sp_detail != AGXW_UPDATE_DETAIL_SP_USE64K &&
+                sp_detail != AGXW_UPDATE_DETAIL_SP_MIXED &&
+                sp_detail != AGXW_UPDATE_DETAIL_SP_NOT_REPEATING &&
+                sp_detail != AGXW_UPDATE_DETAIL_SP_NOT_CONTIGUOUS &&
+                sp_detail != AGXW_UPDATE_DETAIL_SP_WRITABLE)
+                return status;
+            if ((effective_driver_protection &
+                 (AGXW_VAPROT_WRITE_ONLY | AGXW_VAPROT_TIMESTAMP)) != 0u)
+                return status; /* asked writable as a fill: W1 drop */
+            if (leaf_transaction != NULL) {
+                AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
+                leaf_transaction = NULL;
+            }
+            range_status = AgxwValidateAllocationRange(
+                Update, &plan, has_plan, logical_page_size);
+            if (!NT_SUCCESS(range_status))
+                return status; /* a real fill: keep the precise SP detail */
+            (VOID)InterlockedExchange(
+                &Adapter->PagingFailureDetail, AGXW_UPDATE_DETAIL_NONE);
+            single_page = FALSE;
+            effective_driver_protection &= ~(uint64_t)AGXW_VAPROT_SINGLE_PAGE;
+            RtlZeroMemory(&single_page_apply, sizeof(single_page_apply));
+            fallbacks = InterlockedIncrement(
+                &Adapter->PagingSinglePageFallbacks);
+            if (fallbacks == 1) {
+                Adapter->PagingSinglePageFallbackFirstDetail = sp_detail;
+                Adapter->PagingSinglePageFallbackFirstCount =
+                    (LONG)Update->NumPageTableEntries;
+                Adapter->PagingSinglePageFallbackFirstVa =
+                    (LONG64)(uint64_t)Update->FirstPteVirtualAddress;
+            }
+            if (fallbacks <= 64 || (fallbacks & (fallbacks - 1)) == 0) {
+                (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
+                                    AGXW_PAGING_EVIDENCE_SINGLE_PAGE);
+                if (fallbacks <= 4)
+                    (VOID)InterlockedExchange(
+                        &Adapter->PagingEvidenceFlush, 1);
+            }
+        }
+    }
+
     /* Prepare the complete leaf transaction before publishing even the page-
      * table twin that will receive it.  This makes late semantic/resource
      * failures incapable of leaving a shadow table or an allocation prefix
@@ -2025,12 +2086,7 @@ static NTSTATUS AgxwUpdatePageTable(
             RtlZeroMemory(staged, (SIZE_T)output_count * sizeof(staged[0]));
             status = STATUS_SUCCESS;
         } else if (single_page) {
-            status = AgxwPrepareSinglePageLeafEntries(
-                Adapter, Update, use64k, repeat,
-                effective_driver_protection, staged, output_count,
-                &single_page_apply, &leaf_transaction);
-            if (!NT_SUCCESS(status))
-                return status; /* the detail is already the precise one */
+            status = STATUS_SUCCESS; /* prepared above */
         } else if (use64k) {
             status = AgxwPrepareLeafEntries64K(
                 Adapter, Update, has_plan, allow_allocationless_dma,

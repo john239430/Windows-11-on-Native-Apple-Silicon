@@ -332,6 +332,43 @@ static void test_remaining_byte_order_arbitration(void)
           "no plausible byte order is a hard failure");
     check(!ntasi_smc_battery_report_is_publishable(&r),
           "an unresolvable charge level is not publishable");
+
+    /* Firmware-stated native B0RM (macOS 27+, BCF0 width 1): when both byte
+     * orders fit under B0FC (e.g. 4865 mAh = 0x1301 LE vs 275 mAh = 0x0113 BE),
+     * native LE must win cleanly with no swap or ambiguity warning. */
+    build_baseline(&s);
+    check(put16le(&s, "B0FC", 5500), "B0FC 5500 mAh");
+    check(put16le(&s, "B0RM", 4865), "B0RM 4865 mAh (01 13, both fit <= 6050)");
+    s.b0rm_native.present = true;
+    s.b0rm_native.value = true;
+    ntasi_smc_battery_derive(&s, &r);
+    check(!r.remaining_used_big_endian && r.remaining_mah == 4865u,
+          "b0rm_native=true selects native LE when both byte orders fit");
+    check((r.warnings & (NTASI_SMC_BATTERY_WARN_REMAINING_AMBIGUOUS |
+                         NTASI_SMC_BATTERY_WARN_REMAINING_SWAPPED)) == 0,
+          "b0rm_native=true clears ambiguity and swap warnings");
+
+    /* Firmware-stated native B0RM whose native reading is impossible (> ceiling):
+     * falls back to plausibility arbitration (big-endian). */
+    build_baseline(&s);
+    check(put16_swapped(&s, "B0RM", 3000), "B0RM 3000 mAh BE (LE = 0xB80B = 47115)");
+    s.b0rm_native.present = true;
+    s.b0rm_native.value = true;
+    ntasi_smc_battery_derive(&s, &r);
+    check(r.remaining_used_big_endian && r.remaining_mah == 3000u,
+          "impossible native reading falls back to plausible big-endian");
+
+    /* Firmware-stated big-endian B0RM (BCF0 width 4): wins cleanly when both
+     * byte orders fit under B0FC, with no ambiguity warning. */
+    build_baseline(&s);
+    check(put16_swapped(&s, "B0RM", 0x0102), "B0RM with two small bytes");
+    s.b0rm_native.present = true;
+    s.b0rm_native.value = false;
+    ntasi_smc_battery_derive(&s, &r);
+    check(r.remaining_used_big_endian && r.remaining_mah == 0x0102u,
+          "b0rm_native=false selects big-endian cleanly");
+    check((r.warnings & NTASI_SMC_BATTERY_WARN_REMAINING_AMBIGUOUS) == 0,
+          "b0rm_native=false clears ambiguity warning");
 }
 
 static void test_missing_inputs_fail_closed(void)

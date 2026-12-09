@@ -627,15 +627,17 @@ static ULONG CountCommandsSince(ULONG Id, ULONG From) {
     return n;
 }
 /* E9: the confirmed ids plus the RXC/key/privacy ids (0x31 / 0x70031 privacy
- * probe, 0x33 RX classifier management, 0x30000 master key); the same set as
+ * probe, 0x33 RX classifier management, 0x30000 master key) and the Linux link
+ * status (20), roam-scan-off (0x20016) and statistics (0xb0001) ids; the same set as
  * run.py KNOWN_COMMANDS. Covers every command since the last Boot. */
 static BOOLEAN OnlyKnownCommands(void) {
     BOOLEAN known = TRUE;
     for (ULONG i = 0; i < FwCommandCount(); ++i) {
         ULONG id = FwCommand(i)->Id;
-        known = known && (id == 0 || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 43 ||
-                          id == 49 || id == 51 || id == 52 || id == 65551 || id == 65537 || id == 131072 ||
-                          id == 131073 || id == 196608 || id == 458801);
+        known = known && (id == 0 || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 20 ||
+                          id == 43 || id == 49 || id == 51 || id == 52 || id == 65551 || id == 65537 ||
+                          id == 131072 || id == 131073 || id == 131094 || id == 196608 || id == 458801 ||
+                          id == 720897);
     }
     return known;
 }
@@ -1226,10 +1228,14 @@ static void ScenarioRxGate(void) {
         {"IPv4 is dropped and counted as a gate drop", 'i', FALSE, 0, FALSE, P_GATE_RX_DROP},
         {"VLAN-tagged EAPOL is not EAPOL: dropped and counted", 'v', FALSE, 0, FALSE, P_GATE_RX_DROP},
         {"LLC/SNAP EAPOL is not EAPOL: dropped and counted", 's', FALSE, 0, FALSE, P_GATE_RX_DROP},
-        {"EAPOL with footer bit 24 is dropped and counted as EAPOL", 'e', TRUE, 0, FALSE, P_EAPOL_RX_FOOTER},
-        {"IPv4 with footer bit 24 is dropped and counted as other", 'i', TRUE, 0, FALSE, P_OTHER_RX_FOOTER},
+        {"EAPOL with footer bit 24 and a prefix offset outside the buffer is dropped and counted as EAPOL",
+         'e', TRUE, 0, FALSE, P_EAPOL_RX_FOOTER},
+        {"IPv4 with footer bit 24 and a prefix offset outside the buffer is dropped and counted as other",
+         'i', TRUE, 0, FALSE, P_OTHER_RX_FOOTER},
+        {"EAPOL with footer bit 24 and a valid prefix offset is delivered from that offset", 'e', TRUE, 4, TRUE,
+         P_EAPOL_RX},
     };
-    static const char *ids[] = {"D2", "D2", "D1", "D5", "D5", "D9", "D9"};
+    static const char *ids[] = {"D2", "D2", "D1", "D5", "D5", "D9", "D9", "D9"};
     for (ULONG k = 0; k < RTL_NUMBER_OF(cases); ++k) {
         const GateRxCase &t = cases[k];
         UCHAR f[256];
@@ -1733,6 +1739,96 @@ struct ProbeCase {
     ULONG Sent70031, Command;
     NTSTATUS Status;
 };
+/* Throughput behaviour from the Linux reference, with the shipping registry
+ * defaults (the fake registry holds no values): roam scans off at port open,
+ * the firmware's measured link rate reported, a scan while data moves answered
+ * from the cache, and a malformed RX completion skipped instead of stalling. */
+static void Put32(UCHAR *P, ULONG V) { P[0] = (UCHAR)V; P[1] = (UCHAR)(V >> 8); P[2] = (UCHAR)(V >> 16); P[3] = (UCHAR)(V >> 24); }
+static void ScenarioThroughput(void) {
+    Scenario("throughput: roam scans off, measured link rate, busy scans from cache, RX bad completion skipped");
+    if (!Associate("J1,J2,J3,J4")) { Teardown(); return; }
+    ProbePort();
+    /* Command 20 reply: 8 fixed bytes, then TLV 268 (115 bytes): RSSI -52,
+     * center channel 42, 5 GHz, width code 6 = 80 MHz with primary 36. */
+    static UCHAR status[8 + 4 + 115];
+    memset(status, 0, sizeof(status));
+    status[8] = 268 & 0xff; status[9] = 268 >> 8; status[10] = 115;
+    status[12 + 1] = (UCHAR)-52; status[12 + 16] = 42; status[12 + 17] = 1; status[12 + 18] = 6;
+    FwSetReplyPayload(20, status, sizeof(status));
+    /* Statistics reply: TLV 0xf901 (0xb4 bytes), TX kbit/s at +0x24, RX at +0xb0. */
+    static UCHAR stats[4 + 0xb4];
+    memset(stats, 0, sizeof(stats));
+    stats[0] = 0x01; stats[1] = 0xf9; stats[2] = 0xb4;
+    Put32(stats + 4 + 0x24, 1200950); Put32(stats + 4 + 0xb0, 1080900);
+    FwSetReplyPayload(0xb0001, stats, sizeof(stats));
+    ULONG cmdFrom = FwCommandCount(), indFrom = OsIndicationCount();
+    KeySpec pw = Pairwise();
+    KeyOutcome o = SendKeys(&pw, 1, Port);
+    ReplayCheck("J1", o.Completed && NT_SUCCESS(o.Status) && GateState() == 2 &&
+                          CountCommandsSince(0x20016, cmdFrom) == 1 && !FwFaulted(),
+                "opening the port turns the firmware's own roam/background scans off, once (0x20016)");
+    OsPump(2500);
+    ULONG64 tx = 0, rx = 0;
+    OsLinkSpeeds(&tx, &rx);
+    ReplayCheck("J2", CountCommandsSince(20, cmdFrom) >= 1 && CountCommandsSince(0xb0001, cmdFrom) >= 1 &&
+                          tx == 1200950000ULL && rx == 1080900000ULL && !FwFaulted(),
+                "the firmware's measured TX/RX rates reach NetAdapterCx as the link speed");
+    LONG last = -1;
+    for (LONG i = OsFindIndication(WDI_INDICATION_LINK_STATE_CHANGE, indFrom); i >= 0;
+         i = OsFindIndication(WDI_INDICATION_LINK_STATE_CHANGE, (ULONG)i + 1))
+        last = i;
+    BOOLEAN linkOk = FALSE;
+    if (last >= 0) {
+        const OS_INDICATION *ind = OsIndication((ULONG)last);
+        WDI_INDICATION_LINK_STATE_CHANGE_PARAMETERS parsed;
+        TLV_CONTEXT ctx = {0, WDI_VERSION_LATEST};
+        if (ParseWdiIndicationLinkStateChangeFromIhv(ind->Length - sizeof(WDI_MESSAGE_HEADER),
+                                                     ind->Bytes + sizeof(WDI_MESSAGE_HEADER), &ctx, &parsed) ==
+            NDIS_STATUS_SUCCESS) {
+            linkOk = parsed.LinkStateChangeParameters.TxLinkSpeed == 1200950 &&
+                     parsed.LinkStateChangeParameters.RxLinkSpeed == 1080900 && parsed.LinkInfo.ElementCount == 1 &&
+                     parsed.LinkInfo.pElements[0].Bandwidth == 80 && parsed.LinkInfo.pElements[0].ChannelNumber == 36 &&
+                     parsed.LinkInfo.pElements[0].RSSI == -52;
+            CleanupParsedWdiIndicationLinkStateChangeFromIhv(&parsed);
+        }
+    }
+    ReplayCheck("J2", linkOk, "WiFiCx gets a link-state indication with the measured rates, width, primary channel and RSSI");
+    ULONG scansBefore = FwCountCommand(65551), from = OsIndicationCount(), size = 0;
+    BOOLEAN sent = TRUE;
+    for (UCHAR k = 0; k < 30; ++k) sent = sent && DataTx((UCHAR)(0x41 + k), TRUE);
+    ReplayCheck("J3", sent, "precondition: 30 data frames go out on TR25 (a busy link)");
+    OsPump(600); /* the timer closes the 500 ms traffic window */
+    Send(WDI_TASK_SCAN, ScanM1(&size, ++Tid), &size);
+    BOOLEAN done = OsPumpUntilIndication(WDI_INDICATION_SCAN_COMPLETE, from, 1000);
+    LONG c = OsFindIndication(WDI_INDICATION_SCAN_COMPLETE, from);
+    ReplayCheck("J3", done && c >= 0 && Header(OsIndication((ULONG)c)).Status == NDIS_STATUS_SUCCESS &&
+                          FwCountCommand(65551) == scansBefore &&
+                          OsFindIndication(WDI_INDICATION_BSS_ENTRY_LIST, from) >= 0,
+                "a scan while data moves completes from the cache, the radio stays on channel");
+    OsPump(3000);
+    from = OsIndicationCount(); size = 0;
+    Send(WDI_TASK_SCAN, ScanM1(&size, ++Tid), &size);
+    done = OsPumpUntilIndication(WDI_INDICATION_SCAN_COMPLETE, from, 4000);
+    ReplayCheck("J3", done && FwCountCommand(65551) > scansBefore && !FwFaulted(),
+                "once the link has been idle the scan runs in the firmware again");
+    UCHAR f[256];
+    ULONG n = Ipv4(f, TRUE, 0x52), rxFrom = OsRxCount();
+    FwQueueRxBad(1);
+    FwQueueRx(2, f, n, 0, FALSE);
+    OsPump(10);
+    ReplayCheck("J4", RxDelivered(f, n, rxFrom) >= 0 && !FwFaulted(),
+                "a malformed RX completion is skipped and its buffer reposted; the next frame is delivered");
+    OsPump(10000);
+    const OS_RECORD *perf = OsLastRecord("AppleCentauriWifiPerfV1");
+    ULONG words[24] = {};
+    if (perf && perf->Length == sizeof(words)) memcpy(words, perf->Bytes, sizeof(words));
+    ReplayCheck("J2,I1", perf && words[0] == 0x32505743u && words[4] >= 1 && words[13] == 0 &&
+                             words[18] == 1200950 && words[19] == 1080900 && (words[20] & 0xffff) == 80 &&
+                             words[22] >= 1,
+                "AppleCentauriWifiPerfV1 records the skipped completion, roam-scan-off status, rates and cached scans");
+    Teardown();
+}
+
 static void ScenarioPrivacyProbe(void) {
     static const ProbeCase cases[] = {
         {"privacy probe: 0x31 answered", "slot 37 = 0x31, slot 38 = 0; 0x70031 is never sent",
@@ -1806,11 +1902,12 @@ static void ScenarioCapabilities(void) {
     BOOLEAN pairsOk = caps.Unicast > 0, open = FALSE;
     for (ULONG i = 0; i < caps.Unicast + caps.Multicast && i < 16; ++i) {
         BOOLEAN psk = caps.Pairs[i][0] == DOT11_AUTH_ALGO_RSNA_PSK && caps.Pairs[i][1] == DOT11_CIPHER_ALGO_CCMP;
+        BOOLEAN ent = caps.Pairs[i][0] == DOT11_AUTH_ALGO_RSNA && caps.Pairs[i][1] == DOT11_CIPHER_ALGO_CCMP;
         BOOLEAN none = caps.Pairs[i][0] == DOT11_AUTH_ALGO_80211_OPEN && caps.Pairs[i][1] == DOT11_CIPHER_ALGO_NONE;
-        pairsOk = pairsOk && (psk || none);
+        pairsOk = pairsOk && (psk || ent || none);
         open = open || none;
     }
-    ReplayCheck("H2", pairsOk, "only RSNA-PSK/CCMP (and open/none) pairs are advertised");
+    ReplayCheck("H2", pairsOk, "only RSNA-PSK/CCMP, RSNA/CCMP (WifiEnterprise) and open/none pairs are advertised");
     ReplayCheck("H1", caps.ExemptionListSize >= 1, "a privacy-exemption list for EAPOL can be set (size advertised)");
     /* Known gap, a decision for the user: open/none is advertised (unchanged
      * from the committed driver that starts and scans on hardware) but open
@@ -2038,6 +2135,7 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioGroupKeyFirst();
     ScenarioKeyUnanswered();
     ScenarioPrivacyProbe();
+    ScenarioThroughput();
     ScenarioIoctls();
     ScenarioCapabilities();
     ScenarioBadInput();

@@ -338,6 +338,25 @@ static void resolve_remaining(const struct ntasi_smc_battery_sample *sample,
     be_ok = (uint32_t)sample->remaining_mah.big_endian <= ceiling;
     le_ok = (uint32_t)sample->remaining_mah.little_endian <= ceiling;
 
+    /*
+     * The firmware's own statement wins whenever its reading is possible.
+     * Plausibility alone cannot decide a charge whose two readings both fit
+     * under B0FC: J815 (macOS 27 SMC, native B0RM) at 4865 mAh reads 01 13,
+     * big-endian 275 mAh = 5%, and Windows' critical-battery action powered
+     * the machine off at 88% (boot 22).
+     */
+    if (sample->b0rm_native.present) {
+        if (sample->b0rm_native.value && le_ok) {
+            report->remaining_mah = sample->remaining_mah.little_endian;
+            report->remaining_used_big_endian = false;
+            return;
+        }
+        if (!sample->b0rm_native.value && be_ok) {
+            report->remaining_mah = sample->remaining_mah.big_endian;
+            return;
+        }
+    }
+
     if (be_ok && le_ok) {
         report->remaining_mah = sample->remaining_mah.big_endian;
         if (sample->remaining_mah.big_endian !=

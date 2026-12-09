@@ -85,3 +85,13 @@ int AppleKeyboardFnTranslateReport(
     size_t WireLength,
     APPLE_KBD_FN_OUTPUT *Output
     );
+
+/* Tracks the 6-key rollover array in a Report ID 0x01 keyboard report and
+ * returns 1 only when at least one non-modifier key (excluding 0x00 and 0x01
+ * rollover error) transitions from up to down.  Pure modifier changes, key
+ * releases, and repeated held keys return 0. */
+int AppleKeyboardDetectNewKeyPress(
+    uint8_t LastKeys[6],
+    const uint8_t *KeyboardReport,
+    size_t ReportLength
+    );

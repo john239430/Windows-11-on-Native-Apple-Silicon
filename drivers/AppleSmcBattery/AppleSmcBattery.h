@@ -73,6 +73,11 @@ typedef struct _APPLE_SMC_BATTERY_CONTEXT {
     BOOLEAN NotifyArmed;
     BATTERY_NOTIFY Notify;
 
+    /* B0RM byte order from BCF0's width (see AppleSmcBatteryPollOnce). */
+    BOOLEAN B0rmOrderKnown;
+    BOOLEAN B0rmNative;
+    ULONG B0rmOrderAttempts;
+
     /* Polling thread. */
     PKTHREAD PollThread;
     KEVENT PollStop;
@@ -142,6 +147,7 @@ EVT_WDF_DEVICE_D0_EXIT AppleSmcBatteryEvtD0Exit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP
     AppleSmcBatteryEvtSelfManagedIoCleanup;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleSmcBatteryEvtIoDeviceControl;
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcBatteryEvtWdmPreprocessDeviceControl;
 
 BCLASS_QUERY_TAG_CALLBACK AppleSmcBatteryQueryTag;
 BCLASS_QUERY_INFORMATION_CALLBACK AppleSmcBatteryQueryInformation;

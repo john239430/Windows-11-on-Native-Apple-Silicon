@@ -64,6 +64,14 @@
 #define J804_AUDIO_FLAG_JACK_READY       (1u << 1)
 #define J804_AUDIO_FLAG_SPKR_READY       (1u << 2)
 #define J804_AUDIO_FLAG_BOP_VALID        (1u << 3)
+#define J804_AUDIO_FLAG_SENSOR_CAL_VALID (1u << 4)
+
+#define J804_AOP_CAL_MAX_BYTES           128u
+
+struct j804_aop_cal_slot {
+    uint32_t len;
+    uint8_t  data[J804_AOP_CAL_MAX_BYTES];
+};
 
 struct j804_audio_handoff {
     uint32_t magic;
@@ -82,6 +90,11 @@ struct j804_audio_handoff {
     uint32_t speaker_config_len;
     uint32_t reserved0;
     uint8_t  speaker_config[64];
+    /* Appended AOP IMU factory calibration blobs (bits 0..2 accel, 3..5 gyro). */
+    uint32_t sensor_cal_mask;
+    uint32_t reserved1;
+    struct j804_aop_cal_slot accel_cal[3];
+    struct j804_aop_cal_slot gyro_cal[3];
 };
 
 /* Validate the handoff block. Fails closed on bad magic/version/arena/floor. */
@@ -115,6 +128,9 @@ int ntasi_t8152_handoff_validate(const struct j804_audio_handoff *h,
 
 #define NTASI_T8152_ARENA_CIN_OFF        0x00B00000u /* 2 MiB, SID0 */
 #define NTASI_T8152_ARENA_CIN_SIZE       0x00200000u
+
+#define NTASI_T8152_ARENA_SENSORS_OFF    0x00D00000u /* 1 MiB, SID0 (AOP sensor rings) */
+#define NTASI_T8152_ARENA_SENSORS_SIZE   0x00100000u
 
 struct ntasi_t8152_bump_alloc {
     uint32_t base_offset;

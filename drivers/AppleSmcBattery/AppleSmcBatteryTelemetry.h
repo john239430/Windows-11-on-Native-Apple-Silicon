@@ -109,7 +109,7 @@
  * without anyone having to correlate timestamps.  Must track
  * AppleSmcBattery.inx; tests/test_ntasi_driver_telemetry.py asserts it does.
  */
-#define APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION UINT32_C(0x00050000)
+#define APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION UINT32_C(0x00050200)
 
 /*
  * Written into success_marker at the moment the report first passes

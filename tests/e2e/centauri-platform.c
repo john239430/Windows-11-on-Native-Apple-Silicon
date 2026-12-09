@@ -230,7 +230,7 @@ static void image(unsigned char fw[256]) {
 }
 int main(int argc,char **argv) {
     struct model *m=calloc(1,sizeof(*m));struct cen_core *c=calloc(1,sizeof(*c));
-    struct cen_config cfg={0x8142,0x24,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000};
+    struct cen_config cfg={0x8142,0x24,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000,0};
     struct cen_host host={m,alloc_mem,free_mem,read_reg,write_reg,barrier,delay,quiet,prepare,cycle,authenticate};
     struct cen_dma a,b,large,reused;unsigned char fw[256];unsigned i,before;int result;
     CHECK(argc==2 && m && c);m->fault=argv[1];m->next_pa=UINT64_C(0x10000000000);

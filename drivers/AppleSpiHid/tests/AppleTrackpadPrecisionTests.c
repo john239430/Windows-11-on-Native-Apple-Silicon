@@ -420,6 +420,451 @@ TestValidation(void)
            AppleTrackpadPrecisionInvalidReport);
 }
 
+typedef struct _MTP_TEST_FINGER {
+    uint8_t PathId;
+    uint8_t TouchState;
+    uint8_t ContactClass;
+    int16_t X;
+    int16_t Y;
+    int16_t ToolMajor;
+    int16_t ToolMinor;
+    int16_t TouchMajor;
+    int16_t TouchMinor;
+} MTP_TEST_FINGER;
+
+static size_t
+MakeRichMtpReport(uint8_t *Report, const MTP_TEST_FINGER *Fingers,
+                  size_t Count, uint8_t Buttons)
+{
+    size_t length = 1U + 38U + Count * 30U;
+    size_t index;
+
+    memset(Report, 0, length);
+    Report[0] = 0x75U;
+    Report[1U + 22U] = (uint8_t)Count;
+    Report[1U + 23U] = Buttons;
+    for (index = 0U; index < Count; index++) {
+        size_t finger = 1U + 38U + index * 30U;
+        uint16_t unknown1 = (uint16_t)((uint16_t)Fingers[index].PathId |
+                            ((uint16_t)Fingers[index].TouchState << 8));
+        uint16_t unknown2 = (uint16_t)Fingers[index].ContactClass;
+
+        Write16(Report, finger + 0U, (int16_t)unknown1);
+        Write16(Report, finger + 2U, (int16_t)unknown2);
+        Write16(Report, finger + 4U, Fingers[index].X);
+        Write16(Report, finger + 6U, Fingers[index].Y);
+        Write16(Report, finger + 12U, Fingers[index].ToolMajor);
+        Write16(Report, finger + 14U, Fingers[index].ToolMinor);
+        Write16(Report, finger + 18U, Fingers[index].TouchMajor);
+        Write16(Report, finger + 20U, Fingers[index].TouchMinor);
+    }
+    return length;
+}
+
+static void
+TestMtpPalmClassDebounceAndReuse(void)
+{
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    uint8_t apple[1U + 38U + 5U * 30U];
+    uint8_t report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    MTP_TEST_FINGER f;
+    size_t length;
+
+    AppleTrackpadPrecisionReset(&state);
+    AppleTrackpadPrecisionConfigureTap(&state, 1, 2200, 250, 0);
+
+    /* Single-frame hand-class flicker on a finger stays confident (0x03). */
+    f = (MTP_TEST_FINGER){ 5, 3, 7, 0, 3000, 850, 700, 500, 450 };
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 100, 1000, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x03U);
+
+    f.TouchState = 4;
+    f.ContactClass = 2;
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 180, 1008, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x03U);
+
+    /* Class 10 (J815 corner finger) is not a hand class even across frames. */
+    f.ContactClass = 10;
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 260, 1016, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 340, 1024, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x03U);
+
+    /* Lift path 5 cleanly (short stationary confident touch triggers tap). */
+    f.TouchState = 7;
+    f.TouchMajor = 0;
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 420, 1032, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x00U && report[49] == 1U &&
+           AppleTrackpadPrecisionTakeTapRelease(&state) == 1);
+
+    /* Two consecutive hand-class frames cancel via Confidence 1 -> 0 (0x02),
+     * stay latched even if class drops back to 2, and never synthesize tap. */
+    f = (MTP_TEST_FINGER){ 5, 3, 7, 100, 3000, 950, 800, 600, 500 };
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 1000, 2000, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x03U);
+
+    f.TouchState = 4;
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 1080, 2008, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x02U);
+    assert(state.PalmClassRejections == 1U);
+
+    f.ContactClass = 2;
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 1160, 2016, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x02U);
+
+    /* OUT_OF_RANGE lifts palm without triggering a tap, and clears path 5. */
+    f.TouchState = 7;
+    f.TouchMajor = 0;
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 1240, 2024, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x00U && report[49] == 0U &&
+           AppleTrackpadPrecisionTakeTapRelease(&state) == 0);
+
+    /* Next-frame reuse of path ID 5 starts clean as a confident finger. */
+    f = (MTP_TEST_FINGER){ 5, 3, 2, 100, 3000, 700, 600, 450, 400 };
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 1320, 2032, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x03U);
+}
+
+static void
+TestMtpPalmAreaHoverAndSignedNegative(void)
+{
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    uint8_t apple[1U + 38U + 2U * 30U];
+    uint8_t report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    MTP_TEST_FINGER f;
+    size_t length;
+
+    AppleTrackpadPrecisionReset(&state);
+
+    /* Hovering thumb (state=1 START) with tool_major=2428 must stay off
+     * surface and must NOT latch palm for its subsequent touching frames. */
+    f = (MTP_TEST_FINGER){ 6, 1, 1, 0, 2000, 2428, 1200, 750, 600 };
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 100, 1000, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 0U);
+
+    f.TouchState = 3;
+    f.ToolMajor = 1800;
+    f.TouchMajor = 700;
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 180, 1008, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x03U);
+
+    /* Negative signed tool_major (-20) must never wrap to unsigned > 2200. */
+    f.TouchState = 4;
+    f.ToolMajor = -20;
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 260, 1016, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x03U);
+
+    /* Negative touch_major is off-surface and lifts cleanly. */
+    f.TouchMajor = -5;
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 340, 1024, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x00U);
+
+    /* Unclassed broad resting palm (tool_major > 2200) on surface latches
+     * immediately on frame 1 with Confidence=0, TipSwitch=1 (0x02). */
+    f = (MTP_TEST_FINGER){ 8, 3, 2, 0, 2000, 2400, 1500, 700, 600 };
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 420, 1032, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x02U);
+    assert(state.PalmAreaRejections == 1U);
+
+    /* Large touch_major (> 1000) on surface also latches immediately. */
+    f = (MTP_TEST_FINGER){ 9, 3, 2, 500, 2000, 1500, 1200, 1200, 900 };
+    length = MakeRichMtpReport(apple, &f, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 500, 1040, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[10] == 0x02U);
+    assert(state.PalmAreaRejections == 2U);
+}
+
+static void
+TestMtpPalmTypingDwtAndWraparound(void)
+{
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    uint8_t apple[1U + 38U + 3U * 30U];
+    uint8_t report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    MTP_TEST_FINGER fingers[2];
+    size_t length;
+
+    AppleTrackpadPrecisionReset(&state);
+    AppleTrackpadPrecisionConfigureTap(&state, 1, 2200, 250, 0);
+
+    /* Center finger + left-edge resting contact arrive before typing. */
+    fingers[0] = (MTP_TEST_FINGER){ 1, 3, 2, 0, 3000, 700, 600, 450, 400 };
+    fingers[1] = (MTP_TEST_FINGER){ 2, 3, 2, -5600, 3000, 700, 600, 450, 400 };
+    length = MakeRichMtpReport(apple, fingers, 2, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 100, 1000, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x03U && report[10] == 0x03U);
+
+    /* Typing starts at t=1100 ms: center finger stays confident (0x03),
+     * edge resting contact cancels to palm (0x02). */
+    AppleTrackpadPrecisionNotifyKeyActivity(&state, 1100);
+    fingers[0].TouchState = 4;
+    fingers[1].TouchState = 4;
+    length = MakeRichMtpReport(apple, fingers, 2, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 1100, 1150, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x03U && report[10] == 0x02U);
+
+    /* Lift both, then land a brand-new contact during DWT window (t=1250 ms):
+     * immediately rejected (0x02) and stays rejected past t=1500 ms. */
+    length = MakeRichMtpReport(apple, NULL, 0, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 1200, 1200, report) ==
+           AppleTrackpadPrecisionSuccess);
+    fingers[0] = (MTP_TEST_FINGER){ 3, 3, 2, 0, 3000, 700, 600, 450, 400 };
+    length = MakeRichMtpReport(apple, fingers, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 1700, 1250, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x02U);
+    fingers[0].TouchState = 4;
+    length = MakeRichMtpReport(apple, fingers, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 4200, 1500, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x02U);
+
+    /* Lift path 3 without tap; 6.6 s later 16-bit ScanTime wraps around to
+     * near 1100, but 64-bit NowMs=7700 ms must NOT falsely trigger DWT! */
+    length = MakeRichMtpReport(apple, NULL, 0, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 4300, 1510, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[49] == 0U && AppleTrackpadPrecisionTakeTapRelease(&state) == 0);
+
+    fingers[0] = (MTP_TEST_FINGER){ 4, 3, 2, 0, 3000, 700, 600, 450, 400 };
+    length = MakeRichMtpReport(apple, fingers, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 1150, 7700, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x03U);
+}
+
+static void
+TestMtpPalmClickSuppressionAndSlotPriority(void)
+{
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    uint8_t apple[1U + 38U + 6U * 30U];
+    uint8_t report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    MTP_TEST_FINGER fingers[6];
+    size_t length;
+    size_t i;
+    int confidentFound = 0;
+
+    AppleTrackpadPrecisionReset(&state);
+
+    /* Heavy resting palm clicking alone -> physical Button 1 suppressed. */
+    fingers[0] = (MTP_TEST_FINGER){ 10, 4, 2, -4000, 2000, 2600, 1600, 1200, 900 };
+    length = MakeRichMtpReport(apple, fingers, 1, 1);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 100, 1000, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x02U && report[49] == 0U &&
+           state.PalmClicksSuppressed == 1U);
+
+    /* Deliberate finger lands alongside resting palm -> click passes! */
+    fingers[1] = (MTP_TEST_FINGER){ 11, 3, 2, 500, 3000, 700, 600, 450, 400 };
+    length = MakeRichMtpReport(apple, fingers, 2, 1);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 180, 1008, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[1] == 0x02U && report[10] == 0x03U && report[49] == 1U);
+
+    /* Finger lifts while physical click stays held -> drag does not drop
+     * early, and releases cleanly once hardware button returns to 0. */
+    length = MakeRichMtpReport(apple, fingers, 1, 1);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 260, 1016, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[49] == 1U);
+    length = MakeRichMtpReport(apple, fingers, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 340, 1024, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[49] == 0U);
+
+    /* ResetPalmState (D0 exit / sleep) clears slots, palms, and DWT state. */
+    AppleTrackpadPrecisionNotifyKeyActivity(&state, 2000);
+    AppleTrackpadPrecisionResetPalmState(&state);
+    assert(state.HasKeyActivity == 0U);
+
+    /* 4 simultaneous brand-new palms + 2 confident fingers: confident fingers
+     * MUST never be starved out of the 5 PTP slots. */
+    for (i = 0U; i < 4U; i++) {
+        fingers[i] = (MTP_TEST_FINGER){
+            (uint8_t)(20U + i), 3, 2, (int16_t)(-5000 + (int16_t)(i * 1000)),
+            1000, 2600, 1600, 1300, 1000
+        };
+    }
+    fingers[4] = (MTP_TEST_FINGER){ 30, 3, 2, 0, 4000, 700, 600, 450, 400 };
+    fingers[5] = (MTP_TEST_FINGER){ 31, 3, 2, 1200, 4000, 700, 600, 450, 400 };
+    length = MakeRichMtpReport(apple, fingers, 6, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 500, 5000, report) ==
+           AppleTrackpadPrecisionSuccess);
+    for (i = 0U; i < APPLE_TRACKPAD_PRECISION_MAX_CONTACTS; i++) {
+        if (report[1U + i * APPLE_TRACKPAD_PRECISION_CONTACT_LENGTH] == 0x03U)
+            confidentFound++;
+    }
+    assert(confidentFound == 2);
+}
+
+static void
+TestHapticDescriptorAndFeatures(void)
+{
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    APPLE_HID_INPUT_LAYOUT layout;
+    uint8_t descriptor[APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH];
+    uint8_t report[257];
+    uint8_t apple[1U + 38U + 2U * 30U];
+    uint8_t ptp[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    MTP_TEST_FINGER fingers[2];
+    size_t length = 0U;
+
+    /* Default Reset keeps haptics disabled (Pad Type 0, legacy descriptor). */
+    AppleTrackpadPrecisionReset(&state);
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_PRECISION_CAPS_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 3U && report[1] == 5U && report[2] == 0U);
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_HAPTIC_INTENSITY_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionUnsupportedReport);
+
+    /* Enable Windows 11 Haptic Touchpad mode (Pad Type 1 + 0x06/0x41/0x42/0x43). */
+    AppleTrackpadPrecisionConfigureHaptics(&state, 1, 50U, 2U);
+    assert(AppleTrackpadPrecisionBuildDescriptor(
+               &state, descriptor, sizeof(descriptor), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length > AppleTrackpadPrecisionDescriptorLength &&
+           length <= APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH);
+    assert(AppleHidBuildInputLayout(descriptor, length, &layout) ==
+           AppleHidReportSuccess);
+    assert(layout.UsesReportIds == 1);
+    assert(layout.ReportSeen[APPLE_TRACKPAD_PRECISION_REPORT_ID] == 1U);
+    assert(layout.ReportBits[APPLE_TRACKPAD_PRECISION_REPORT_ID] == 392U);
+    assert(layout.ReportSeen[APPLE_TRACKPAD_PRECISION_THRESHOLD_REPORT_ID] == 0U);
+
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_PRECISION_CAPS_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 3U && report[1] == 5U && report[2] == 1U);
+
+    /* Button Press Threshold (0x06): valid 1..3, reject 0 and 4. */
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_PRECISION_THRESHOLD_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 2U && report[0] == 6U && report[1] == 2U);
+    report[0] = APPLE_TRACKPAD_PRECISION_THRESHOLD_REPORT_ID;
+    report[1] = 3U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(state.HapticClickLevel == 3U &&
+           AppleTrackpadPrecisionTakeHapticsDirty(&state) == 1 &&
+           AppleTrackpadPrecisionTakeHapticsDirty(&state) == 0);
+    report[1] = 0U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionInvalidReport);
+    report[1] = 4U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionInvalidReport);
+
+    /* Haptic Intensity (0x41): valid 0..100, reject 101. */
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_HAPTIC_INTENSITY_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 2U && report[0] == 0x41U && report[1] == 50U);
+    report[0] = APPLE_TRACKPAD_HAPTIC_INTENSITY_REPORT_ID;
+    report[1] = 80U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(state.HapticIntensity == 80U &&
+           AppleTrackpadPrecisionTakeHapticsDirty(&state) == 1);
+    report[1] = 101U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionInvalidReport);
+
+    /* Waveform + Duration list (0x42): 16 bytes (1 ID + 5*u16 + 5*u8). */
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_HAPTIC_WAVEFORMS_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 16U && report[0] == 0x42U &&
+           Read16(report + 1U) == 0x1003U &&
+           Read16(report + 7U) == 0x1006U &&
+           Read16(report + 9U) == 0x1007U &&
+           report[11] == 20U && report[15] == 20U);
+
+    /* Confident pressure snapshot excludes resting palms & clamps negatives. */
+    fingers[0] = (MTP_TEST_FINGER){ 1, 4, 2, 0, 3000, 700, 600, 450, 400 };
+    fingers[1] = (MTP_TEST_FINGER){ 2, 4, 2, -4500, 2000, 2600, 1500, 1200, 900 };
+    length = MakeRichMtpReport(apple, fingers, 2, 0);
+    Write16(apple, 1U + 38U + 26U, 145);
+    Write16(apple, 1U + 38U + 30U + 26U, 400);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 100, 1000, ptp) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(state.LastConfidentCount == 1U &&
+           state.LastConfidentPressure[0] == 145U);
+    Write16(apple, 1U + 38U + 26U, -30);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 180, 1008, ptp) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(state.LastConfidentCount == 1U &&
+           state.LastConfidentPressure[0] == 0U);
+}
+
 int
 main(void)
 {
@@ -432,6 +877,11 @@ main(void)
     TestDimensions();
     TestDescriptorInputLayouts();
     TestValidation();
+    TestMtpPalmClassDebounceAndReuse();
+    TestMtpPalmAreaHoverAndSignedNegative();
+    TestMtpPalmTypingDwtAndWraparound();
+    TestMtpPalmClickSuppressionAndSlotPriority();
+    TestHapticDescriptorAndFeatures();
     assert(AppleTrackpadPrecisionDescriptorLength > 300U);
     puts("AppleTrackpadPrecision tests passed");
     return 0;

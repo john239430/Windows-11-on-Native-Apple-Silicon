@@ -175,6 +175,14 @@ struct ntasi_smc_battery_sample {
     struct ntasi_smc_u16 design_mah;     /* B0DC, :554; smc.md:77 */
     struct ntasi_smc_u16 full_mah;       /* B0FC, :558; smc.md:78 */
     struct ntasi_smc_u16_pair remaining_mah; /* B0RM, :562-563; smc.md:79 */
+    /*
+     * B0RM's byte order as the firmware states it: present once BCF0's
+     * width is known (GET_KEY_INFO).  A 1-byte BCF0 is the macOS 27 SMC
+     * firmware, whose B0RM is in native (little-endian) order rather than
+     * the gas gauge's big-endian pass-through (macsmc-power.c b0rm_native,
+     * fw_ge_27).  Absent: decide by plausibility against B0FC only.
+     */
+    struct ntasi_smc_flag b0rm_native;
 
     /* instantaneous */
     struct ntasi_smc_u16 voltage_mv;     /* B0AV, :503; smc.md:75 */

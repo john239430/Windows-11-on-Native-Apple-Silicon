@@ -55,6 +55,7 @@ sources=(
     "$driver/AppleUsb4.c"
     "$driver/AppleUsb4RouterCore.c"
     "$driver/AppleUsb4TunnelCore.c"
+    "$driver/AppleUsb4PcieCore.c"
 )
 objects=()
 for source in $sources; do

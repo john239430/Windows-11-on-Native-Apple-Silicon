@@ -75,6 +75,17 @@ static const char *StateName(uint32_t s)
     }
 }
 
+static const char *IommuModeName(uint8_t m)
+{
+    switch (m) {
+    case APPLE_USB4_IOMMU_IDENTITY: return "IDENTITY";
+    case APPLE_USB4_IOMMU_STRICT:   return "STRICT";
+    case APPLE_USB4_IOMMU_BYPASS:   return "BYPASS";
+    case APPLE_USB4_IOMMU_DISABLED: return "DISABLED";
+    default: return "?";
+    }
+}
+
 static void PrintStatus(HANDLE h)
 {
     APPLE_USB4_STATUS_RESPONSE resp;
@@ -89,6 +100,12 @@ static void PrintStatus(HANDLE h)
     print_fmt("AppleUsb4 v%u chip=0x%x board=0x%x guest_mask=0x%x handoff=%u(%u secs) polls=%u\n",
               resp.Version, resp.ChipId, resp.BoardId, resp.GuestPortMask,
               resp.HandoffValid, resp.HandoffSections, resp.PollTicks);
+    print_fmt("  Policy: source=%s tbt_iommu=%s pcie_rebar=%s dram=0x%llx+%lluMiB\n",
+              resp.PolicyFromHandoff ? "UEFI-AUCT" : "default",
+              IommuModeName(resp.PolicyIommuMode),
+              resp.PolicyRebarEnable ? "ON" : "OFF",
+              (unsigned long long)resp.PolicyDramBase,
+              (unsigned long long)(resp.PolicyDramSize / (1024ULL * 1024ULL)));
 
     for (uint32_t i = 0; i < APPLE_USB4_MAX_PORTS; i++) {
         const APPLE_USB4_PORT_STATUS *p = &resp.Ports[i];
@@ -116,6 +133,26 @@ static void PrintStatus(HANDLE h)
         print_fmt("    Tunn : usb3=%u pipe_usb4=%u pcie=%u pcie_link=%u ecam=(%08x/%08x) tx=%u rx=%u irqs=%u\n",
                   p->Usb3TunnelActive, p->PipeRoutedUsb4, p->PcieTunnelActive, p->PcieLinkUp,
                   p->PcieRootId, p->PcieDownstreamId, p->TxPackets, p->RxPackets, p->IrqCount);
+        print_fmt("    IOMMU: req=%s active=%s on=%u levels=%u bypass_fb=%u mapped=%lluMiB faults=%u\n",
+                  IommuModeName(p->IommuRequestedMode),
+                  p->IommuActive ? IommuModeName(p->IommuActiveMode) : "IDLE",
+                  (unsigned)p->IommuActive,
+                  p->IommuActive ? (p->IommuFourLevel ? 4u : 3u) : 0u,
+                  (unsigned)p->IommuBypassFallback, (unsigned long long)p->IommuMappedMiB,
+                  p->IommuFaultCount);
+        print_fmt("    eGPU : present=%u bdf=%02x:%02x.%u id=%04x:%04x class=0x%06x rebar_pol=%u cap=%u active=%u bar%u=%uMiB(max=%uMiB) base=0x%llx win64=0x%llx+%lluMiB\n",
+                  (unsigned)p->EgpuPresent,
+                  (unsigned)((p->EgpuBdf >> 8) & 0xFFu),
+                  (unsigned)((p->EgpuBdf >> 3) & 0x1Fu),
+                  (unsigned)(p->EgpuBdf & 0x7u),
+                  (unsigned)p->EgpuVendorId, (unsigned)p->EgpuDeviceId,
+                  p->EgpuClassCode, (unsigned)p->RebarPolicyEnabled,
+                  (unsigned)p->EgpuRebarSupported, (unsigned)p->EgpuRebarActive,
+                  (unsigned)p->EgpuRebarBarIndex, p->EgpuRebarBarSizeMiB,
+                  p->EgpuRebarMaxSupportedMiB,
+                  (unsigned long long)p->EgpuVramBarBase,
+                  (unsigned long long)p->PortMmio64Base,
+                  (unsigned long long)(p->PortMmio64Size / (1024ULL * 1024ULL)));
     }
 }
 

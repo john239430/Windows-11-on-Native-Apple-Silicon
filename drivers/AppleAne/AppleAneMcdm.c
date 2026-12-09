@@ -420,9 +420,31 @@ AneDdiStartDevice(
         return st;
     }
 
-    /* Bring up real Apple H17 ANE silicon (ADT -> PMGR/PWGATE -> 3x DART -> RTKit) */
+    /* Bring up real Apple ANE silicon (ADT/handoff -> PMGR -> DART -> RTKit) */
     a->StartHwStatus = AneHwInit(a->Hw, ANE_STAGE_READY);
     AneDiagWriteDword(&a->ServiceRegPath, L"StartHwStatus", (ULONG)a->StartHwStatus);
+    AneDiagWriteDword(&a->ServiceRegPath, L"HasInterrupt", a->HasInterrupt ? 1u : 0u);
+    {
+        ANE_CAPS_OUT caps;
+        uint32_t written = 0u;
+        RtlZeroMemory(&caps, sizeof(caps));
+        if (NT_SUCCESS(AneHwDispatch(a->Hw, IOCTL_ANE_GET_CAPS, NULL, 0u,
+                                     &caps, sizeof(caps), &written))) {
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwSocId", caps.SocId);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwStage", caps.Stage);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwFailStep", caps.FailStep);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwLastError", caps.LastError);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwPmgrSys", caps.PmgrSys);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwPmgrCpu", caps.PmgrCpu);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwPmgrSub", caps.PmgrSub);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwWrapperStatus", caps.WrapperStatus);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwCeStateLo", (ULONG)(caps.CeState & 0xffffffffULL));
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwScratch0", caps.Scratch[0]);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwScratch7", caps.Scratch[7]);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwDartVer0", caps.DartVer[0]);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwDartErr0", caps.DartErr[0]);
+        }
+    }
 
     a->Started = TRUE;
     AneDiagNote(a, 29u, STATUS_SUCCESS);
@@ -567,6 +589,98 @@ AneDdiControlInterrupt2(_In_ CONST HANDLE hAdapter,
 }
 
 /* --------------------------------------------------------- QueryAdapterInfo */
+
+
+/* ---- SoC die temperature for Task Manager's NPU page ---------------------
+ * The ANE has no sensor of its own that we know of; report the SoC die
+ * hotspot (SMC TVD0, else the hottest Tf*6 key) as AppleAgxWddm does when
+ * its GPU keys are unpowered. Read through AppleSmcGpio's diagnostic IOCTL,
+ * at most once a second, PASSIVE_LEVEL only; any failure reports 0 (N/A). */
+static const GUID kAneSmcGuid = {
+    0x7f3ea6f2u, 0x96a4u, 0x4c0fu,
+    { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
+};
+typedef struct { ULONG Version, Function; UCHAR Key[4]; ULONG Size, FanIndex, TargetRpmBits; } ANE_SMC_IN;
+typedef struct { ULONG SessionUp, Crashed; ULONGLONG ShmemAddress; ULONG NotificationCount, LastResultCode;
+                 ULONGLONG ConnectedMask; ULONG Size; UCHAR Data[32]; ULONG KeySize; UCHAR KeyTypeCode[4];
+                 ULONG KeyFlags; } ANE_SMC_OUT;
+static volatile LONG gAneTempBusy;
+static volatile LONG gAneTempDeciC;
+static volatile LONG64 gAneTempStamp;
+
+static BOOLEAN AneFloatToDeciC(ULONG Bits, LONG *Out)
+{
+    LONG e = (LONG)((Bits >> 23) & 0xFFu) - 127;
+    ULONGLONG sig, deci;
+    if ((Bits >> 31) || e < 2 || e > 8)
+        return FALSE;
+    sig = (1ULL << 23) | (Bits & 0x7FFFFFu);
+    deci = (((sig * 10ULL) << (ULONG)e) + (1ULL << 22)) >> 23;
+    if (deci < 50ULL || deci > 1350ULL)
+        return FALSE;
+    *Out = (LONG)deci;
+    return TRUE;
+}
+
+static BOOLEAN AneSmcReadTemp(PDEVICE_OBJECT Dev, PFILE_OBJECT File, const char *Key, LONG *Out)
+{
+    ANE_SMC_IN in; ANE_SMC_OUT out; IO_STATUS_BLOCK iosb; KEVENT evt; PIRP irp; NTSTATUS st;
+    LARGE_INTEGER timeout;
+    RtlZeroMemory(&in, sizeof in); RtlZeroMemory(&out, sizeof out);
+    in.Version = 3u; in.Function = 2u; in.Size = 4u;
+    RtlCopyMemory(in.Key, Key, 4);
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    irp = IoBuildDeviceIoControlRequest(0x480008u, Dev, &in, sizeof in, &out, sizeof out, FALSE, &evt, &iosb);
+    if (irp == NULL)
+        return FALSE;
+    IoGetNextIrpStackLocation(irp)->FileObject = File;
+    st = IoCallDriver(Dev, irp);
+    if (st == STATUS_PENDING) {
+        timeout.QuadPart = -10LL * 1000 * 500; /* 500 ms; the IRP is ours, so wait it out after */
+        if (KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT) {
+            IoCancelIrp(irp);
+            (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
+        }
+        st = iosb.Status;
+    }
+    if (!NT_SUCCESS(st) || out.Size < 4u)
+        return FALSE;
+    return AneFloatToDeciC((ULONG)out.Data[0] | ((ULONG)out.Data[1] << 8) |
+                           ((ULONG)out.Data[2] << 16) | ((ULONG)out.Data[3] << 24), Out);
+}
+
+static ULONG AneDieTempDeciC(void)
+{
+    static const char *const keys[] = { "TVD0", "Tf06", "Tf16", "Tf26", "Tf36", "Tf46" };
+    LONG64 now = (LONG64)KeQueryInterruptTime();
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        now - InterlockedCompareExchange64(&gAneTempStamp, 0, 0) < 10000000LL ||
+        InterlockedCompareExchange(&gAneTempBusy, 1, 0) != 0)
+        return (ULONG)InterlockedCompareExchange(&gAneTempDeciC, 0, 0);
+    {
+        PZZWSTR links = NULL; LONG best = 0; ULONG i;
+        if (NT_SUCCESS(IoGetDeviceInterfaces(&kAneSmcGuid, NULL, 0u, &links)) && links && links[0]) {
+            UNICODE_STRING path; PFILE_OBJECT file = NULL; PDEVICE_OBJECT dev = NULL;
+            RtlInitUnicodeString(&path, links);
+            if (NT_SUCCESS(IoGetDeviceObjectPointer(&path, FILE_READ_DATA, &file, &dev))) {
+                for (i = 0; i < RTL_NUMBER_OF(keys); i++) {
+                    LONG dc = 0;
+                    if (AneSmcReadTemp(dev, file, keys[i], &dc) && dc > best)
+                        best = dc;
+                    if (i == 0 && best > 0)
+                        break;
+                }
+                ObDereferenceObject(file);
+            }
+        }
+        if (links)
+            ExFreePool(links);
+        InterlockedExchange(&gAneTempDeciC, best);
+        InterlockedExchange64(&gAneTempStamp, now);
+        InterlockedExchange(&gAneTempBusy, 0);
+        return (ULONG)best;
+    }
+}
 
 static NTSTATUS
 AneDdiQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
@@ -805,6 +919,7 @@ AneDdiQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         }
         DXGK_ADAPTER_PERFDATA *apd = (DXGK_ADAPTER_PERFDATA *)pQueryAdapterInfo->pOutputData;
         RtlZeroMemory(apd, pQueryAdapterInfo->OutputDataSize);
+        apd->Temperature = AneDieTempDeciC();
         apd->PowerStateOverride = 1u;
         status = STATUS_SUCCESS;
         break;

@@ -517,9 +517,11 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
     if (!asi_disp_fb_is_j414s_native(Info->Width, Info->Height,
                                        Info->Pitch)
 #if APPLE_DISPLAY_DIRECT_SESSION
-        /* J813 / J516c gate 6: board native framebuffer. */
+        /* J813 / J815 / J516c gate 6: board native framebuffer. */
         && !(AppleDisplayDirectOwnerActive() &&
              (asi_disp_fb_is_j813_native(Info->Width, Info->Height,
+                                         Info->Pitch) ||
+              asi_disp_fb_is_j815_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
               asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
                                           Info->Pitch)))
@@ -2475,6 +2477,11 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             OwnerBoard->board_id == ASI_DCP_BOARD_J516C) {
             PanelWidthMm = OwnerBoard->panel_width_mm;
             PanelHeightMm = OwnerBoard->panel_height_mm;
+        } else if (asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
+                                              Device->PostDisplayInfo.Height,
+                                              Device->PostDisplayInfo.Pitch)) {
+            PanelWidthMm = ASI_DISP_J815_WIDTH_MM;
+            PanelHeightMm = ASI_DISP_J815_HEIGHT_MM;
         }
         /* Preserve APPLE_DISPLAY_DEVICE / AGXW_ADAPTER crash-snapshot layout by
          * keeping the J516c 256-byte HDR/P3 EDID alongside the 128-byte base. */
@@ -2515,10 +2522,16 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         }
         if (
 #if APPLE_DISPLAY_DIRECT_SESSION
-            /* J813 / J516c gate 6: the raster of its own geometry. */
+            /* J813 / J815 / J516c gate 6: the raster of its own geometry. */
             ((OwnerBoard != NULL &&
               OwnerBoard->board_id == ASI_DCP_BOARD_J516C)
                  ? asi_disp_timing_j516c_fixed(RefreshHz, &Device->NativeTiming)
+                 : (AppleDisplayDirectOwnerActive() &&
+                    asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
+                                               Device->PostDisplayInfo.Height,
+                                               Device->PostDisplayInfo.Pitch))
+                       ? asi_disp_timing_j815_fixed(RefreshHz,
+                                                    &Device->NativeTiming)
                  : AppleDisplayDirectOwnerActive()
                        ? asi_disp_timing_j813_fixed(RefreshHz,
                                                     &Device->NativeTiming)

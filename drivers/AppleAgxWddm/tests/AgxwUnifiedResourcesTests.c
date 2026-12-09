@@ -201,6 +201,31 @@ static void test_unified_resources_16_and_17(void)
               ctx.calls == 7u,
           "6-arg agxw_unified_resources accepts valid 17-resource list");
 
+    /* 26B123 (macOS 27.2 firmware): both DATA windows at that build's exact
+     * sizes are admitted; one of each layout is refused. */
+    memcpy(res, k_valid_17, sizeof(res));
+    res[7].length = AGXW_G17_DATA_SIZE_GFX_26B123;
+    res[8].length = AGXW_G17_DATA_SIZE_GFX1_26B123;
+    memset(&ctx, 0, sizeof(ctx));
+    check(agxw_unified_resources_with_pool(
+              res, 16u, 0u, test_ram_overlap, &ctx,
+              &inv, &local_pool, &has_local_pool) == 0 &&
+              inv.gpu[7].length == AGXW_G17_DATA_SIZE_GFX_26B123 &&
+              inv.gpu[8].length == AGXW_G17_DATA_SIZE_GFX1_26B123,
+          "26B123 DATA pair admitted");
+    memcpy(res, k_valid_17, sizeof(res));
+    res[7].length = AGXW_G17_DATA_SIZE_GFX_26B123;
+    check(agxw_unified_resources_with_pool(
+              res, 16u, 0u, test_ram_overlap, &ctx,
+              &inv, &local_pool, &has_local_pool) == -3,
+          "26B123 GFX DATA with a 25G76 GFX1 DATA refused");
+    memcpy(res, k_valid_17, sizeof(res));
+    res[8].length = AGXW_G17_DATA_SIZE_GFX1_26B123;
+    check(agxw_unified_resources_with_pool(
+              res, 16u, 0u, test_ram_overlap, &ctx,
+              &inv, &local_pool, &has_local_pool) == -3,
+          "25G76 GFX DATA with a 26B123 GFX1 DATA refused");
+
     /* Valid smaller aligned pool sizes (32 MiB, 256 MiB, 512 MiB). */
     memcpy(res, k_valid_17, sizeof(res));
     res[16].length = UINT64_C(0x02000000); /* 32 MiB */

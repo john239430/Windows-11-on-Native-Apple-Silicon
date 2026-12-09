@@ -13,6 +13,7 @@ typedef struct _CEN_WDI_CONNECT {
     ULONG BssCount;
     struct { UCHAR Bssid[6]; UCHAR Channel, Band; } Bss[CEN_WDI_CONNECT_BSS_LIMIT];
     BOOLEAN RsnaPsk, Ccmp, HiddenNetwork, Roam, MfpEnabled;
+    BOOLEAN Rsna; /* WDI_AUTH_ALGO_RSNA (WPA2-Enterprise, 802.1X) offered */
 } CEN_WDI_CONNECT;
 typedef struct _CEN_WDI_ASSOCIATION {
     UCHAR Bssid[6];
@@ -24,6 +25,9 @@ typedef struct _CEN_WDI_ASSOCIATION {
     /* Association request frame body (no 802.11 MAC header); optional. */
     const UCHAR *Request;
     ULONG RequestLength;
+    /* WDI_AUTH_ALGORITHM of the association (0 = RSNA_PSK, the only one
+     * before) and the active WDI_PHY_TYPE (0 = HT on 2.4 GHz, VHT on 5 GHz). */
+    ULONG AuthAlgorithm, Phy;
 } CEN_WDI_ASSOCIATION;
 /* One key of a WDI_SET_ADD_CIPHER_KEYS message. For ciphers this driver can
  * install (CCMP, 16 bytes) the key data is copied into Key[] so it can reach

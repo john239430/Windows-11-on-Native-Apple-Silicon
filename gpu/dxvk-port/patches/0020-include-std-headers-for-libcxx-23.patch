@@ -1,0 +1,65 @@
+From: Nick <nekreshen@yandex.ru>
+Subject: [PATCH] util, dxvk: include the standard headers std::launder and
+ std::transform come from
+
+libc++ from LLVM 23 no longer includes <new> through <memory> or
+<algorithm> through <regex>, so the four users of std::launder and
+config.cpp (std::transform) stop compiling with llvm-mingw 20261202.
+Include the headers that declare them.
+
+---
+diff --git a/src/dxvk/dxvk_access.cpp b/src/dxvk/dxvk_access.cpp
+index d900c02..5af7a39 100644
+--- a/src/dxvk/dxvk_access.cpp
++++ b/src/dxvk/dxvk_access.cpp
+@@ -1,4 +1,5 @@
+ #include "dxvk_access.h"
++#include <new>
+ 
+ namespace dxvk {
+ 
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index 45b1522..86c1d16 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -2,6 +2,7 @@
+ 
+ #include <map>
+ #include <memory>
++#include <new>
+ 
+ #include "dxvk_access.h"
+ #include "dxvk_adapter.h"
+diff --git a/src/util/config/config.cpp b/src/util/config/config.cpp
+index b0220a9..693636a 100644
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <array>
+ #include <fstream>
+ #include <sstream>
+diff --git a/src/util/util_small_vector.h b/src/util/util_small_vector.h
+index 3a0bd45..8c2138e 100644
+--- a/src/util/util_small_vector.h
++++ b/src/util/util_small_vector.h
+@@ -4,6 +4,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
++#include <new>
+ #include <initializer_list>
+ #include <type_traits>
+ #include <utility>
+diff --git a/subprojects/dxbc-spirv/util/util_small_vector.h b/subprojects/dxbc-spirv/util/util_small_vector.h
+index 78881c4..1d53a84 100644
+--- a/subprojects/dxbc-spirv/util/util_small_vector.h
++++ b/subprojects/dxbc-spirv/util/util_small_vector.h
+@@ -4,6 +4,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
++#include <new>
+ #include <initializer_list>
+ #include <type_traits>
+ #include <utility>

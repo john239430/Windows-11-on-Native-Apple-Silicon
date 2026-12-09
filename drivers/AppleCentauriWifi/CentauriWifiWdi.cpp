@@ -53,6 +53,7 @@ extern "C" NTSTATUS WifiWdiParseConnect(const UCHAR *Message, ULONG Length, ULON
     Out->MfpEnabled = c.ConnectionSettings.MFPEnabled ? TRUE : FALSE;
     for (UINT32 i = 0; i < c.AuthenticationAlgorithms.ElementCount; ++i)
         if (c.AuthenticationAlgorithms.pElements[i] == WDI_AUTH_ALGO_RSNA_PSK) Out->RsnaPsk = TRUE;
+        else if (c.AuthenticationAlgorithms.pElements[i] == WDI_AUTH_ALGO_RSNA) Out->Rsna = TRUE;
     for (UINT32 i = 0; i < c.UnicastCipherAlgorithms.ElementCount; ++i)
         if (c.UnicastCipherAlgorithms.pElements[i] == WDI_CIPHER_ALGO_CCMP) Out->Ccmp = TRUE;
     for (UINT32 i = 0; i < parsed.PreferredBSSEntryList.ElementCount && Out->BssCount < CEN_WDI_CONNECT_BSS_LIMIT; ++i) {
@@ -314,7 +315,9 @@ extern "C" NTSTATUS WifiWdiEncodeAssociation(const CEN_WDI_ASSOCIATION *A, USHOR
     p.AssociationStatus = A->Success ? WDI_ASSOC_STATUS_SUCCESS : (WDI_ASSOC_STATUS)A->Status;
     p.StatusCode = A->StatusCode;
     p.ReAssociation = FALSE;
-    p.AuthAlgorithm = WDI_AUTH_ALGO_RSNA_PSK;
+    /* RSNA (802.1X) makes WlanSvc run EAP over EAPOL before the 4-way
+     * handshake; RSNA_PSK runs the 4-way handshake alone. */
+    p.AuthAlgorithm = A->AuthAlgorithm == WDI_AUTH_ALGO_RSNA ? WDI_AUTH_ALGO_RSNA : WDI_AUTH_ALGO_RSNA_PSK;
     p.UnicastCipherAlgorithm = WDI_CIPHER_ALGO_CCMP;
     p.MulticastDataCipherAlgorithm = WDI_CIPHER_ALGO_CCMP;
     p.MulticastMgmtCipherAlgorithm = A->Pmf ? WDI_CIPHER_ALGO_BIP : WDI_CIPHER_ALGO_NONE;
@@ -339,8 +342,12 @@ extern "C" NTSTATUS WifiWdiEncodeAssociation(const CEN_WDI_ASSOCIATION *A, USHOR
         entry.AssociationRequestFrame.pElements = const_cast<UCHAR *>(A->Request);
         entry.AssociationRequestFrame.MemoryInternallyAllocated = FALSE;
     }
+    WDI_PHY_TYPE active[1] = {A->Band ? phy5[0] : phy24[0]};
+    if (A->Phy == WDI_PHY_TYPE_HT || A->Phy == WDI_PHY_TYPE_VHT || A->Phy == WDI_PHY_TYPE_HE ||
+        A->Phy == WDI_PHY_TYPE_EHT)
+        active[0] = (WDI_PHY_TYPE)A->Phy;
     entry.ActivePhyTypeList.ElementCount = 1;
-    entry.ActivePhyTypeList.pElements = const_cast<WDI_PHY_TYPE *>(A->Band ? phy5 : phy24);
+    entry.ActivePhyTypeList.pElements = active;
     entry.ActivePhyTypeList.MemoryInternallyAllocated = FALSE;
     list.AssociationResults.ElementCount = 1;
     list.AssociationResults.pElements = &entry;

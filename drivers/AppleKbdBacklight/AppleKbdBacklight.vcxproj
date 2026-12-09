@@ -23,16 +23,19 @@
   <PropertyGroup><OutDir>$(IntDir)</OutDir><TargetName>AppleKbdBacklight</TargetName></PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><AdditionalIncludeDirectories>..\ApplePmgr;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    <Link><AdditionalDependencies>vhfkm.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
     <DriverSign><FileDigestAlgorithm>sha256</FileDigestAlgorithm></DriverSign>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'"><ClCompile><PreprocessorDefinitions>APPLE_KBL_ENABLE_DIAGNOSTICS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile></ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'"><ClCompile><PreprocessorDefinitions>APPLE_KBL_ENABLE_DIAGNOSTICS=0;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile></ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="AppleKbdBacklightCore.c" />
+    <ClCompile Include="AppleKbdBacklightLampArray.c" />
     <ClCompile Include="..\ApplePmgr\ApplePmgrCore.c" />
     <ClCompile Include="AppleKbdBacklight.c" />
     <ClInclude Include="AppleKbdBacklightCore.h" />
     <ClInclude Include="AppleKbdBacklightIoctl.h" />
+    <ClInclude Include="AppleKbdBacklightLampArray.h" />
     <ClInclude Include="AppleKbdBacklight.h" />
     <Inf Include="AppleKbdBacklight.inx"><Architecture>$(InfArch)</Architecture><SpecifyArchitecture>true</SpecifyArchitecture><CopyOutput>$(IntDir)\AppleKbdBacklight.inf</CopyOutput></Inf>
     <FilesToPackage Include="$(TargetPath)" />

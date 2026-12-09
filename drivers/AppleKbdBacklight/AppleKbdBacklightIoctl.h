@@ -20,7 +20,13 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT,
     CTL_CODE(APPLE_KBL_DEVICE_TYPE, 0x801, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 typedef struct _APPLE_KBL_BRIGHTNESS {
-    /* 0 (off) .. MaxBrightness (full).  Set requests above max are refused. */
+    /*
+     * 0 (off) .. MaxBrightness (full).  Set requests above max are refused.
+     * This is the driver-owned level (DefaultBrightness at boot).  It is
+     * shown while Windows Dynamic Lighting leaves the LampArray autonomous;
+     * while Dynamic Lighting controls the lamps, a set is remembered and
+     * shown once control is handed back.  Get returns this level.
+     */
     UINT32 Brightness;
     /* Always the platform maximum (255 on J414s); ignored on input. */
     UINT32 MaxBrightness;

@@ -82,8 +82,11 @@ passes), Authorized (keys installed and port opened), Disconnecting.
   waits; it is not dropped and goes out when the ring opens.
 - D8. An EAPOL transmit fails at the ring and nobody notices. Counted
   separately from data transmit failures, with the completion status.
-- D9. Received frames carrying footer bit 24 are dropped today without a
-  reason code. Counted, split EAPOL / other, so a silent loss is visible.
+- D9. Received frames carrying footer bit 24 (extended prefix) are lost.
+  They are now delivered from the 16-bit offset at +2 as Linux
+  data_rx_frame does (WifiRxExtendedPrefix, default 1); one whose offset
+  falls outside the buffer, or every one with the value 0, is dropped and
+  counted, split EAPOL / other, so a silent loss is visible.
 - D10. Frames queued before this association leak into it. Both queues are
   cleared when a connect starts and when the gate closes.
 - D11. Frames delivered to a cancelled or stopped NetAdapter queue.
@@ -146,7 +149,9 @@ passes), Authorized (keys installed and port opened), Disconnecting.
 - H1. New key-table and exemption-list sizes make the adapter fail to start.
   Hardware: start and scan are checked before any connect is attempted.
 - H2. Advertising something not built (management frame protection, fast
-  transition, SAE) so Windows picks a path the driver cannot finish. Known
+  transition, SAE) so Windows picks a path the driver cannot finish.
+  RSNA (802.1X)/CCMP is advertised with WifiEnterprise (default 1): it uses
+  the same keyless join and Windows-run handshake as RSNA-PSK. Known
   gap: open/none is advertised but open joins are not built (refused with
   STATUS_NOT_SUPPORTED), so Windows lists open networks and fails to join
   them; the run shows only that the refusal is clean.
@@ -157,3 +162,17 @@ passes), Authorized (keys installed and port opened), Disconnecting.
   DWORD arrays with a documented meaning per slot.
 - I2. A counter with two meanings. Each counter is incremented in one place.
 - I3. Record written while holding the bus lock.
+
+## J. Throughput
+
+- J1. The firmware's own roam/background scans take the radio off channel
+  for seconds while connected (Linux measured 72% ping loss). Command
+  0x20016 is sent at every port open (WifiRoamScanOff, default 1).
+- J2. Windows is told a fixed guess for the link speed. The firmware's link
+  status (20) and station counters (0xb0001) are queried every
+  WifiLinkStatsMs and the measured rates go to NetAdapterCx and WiFiCx.
+- J3. A Windows scan while data moves leaves the channel for ~2 s and stalls
+  TCP. Manual/background scans within WifiBusyScanDeferMs of traffic are
+  answered from the cache; an idle link scans normally.
+- J4. One malformed RX completion stops CR207 for good. It is skipped and a
+  known buffer reposted, as Linux does (WifiRxBadSkip, default 1).

@@ -49,6 +49,19 @@
 #define IOCTL_NTASI_AOP_GET_T8152_STATUS                                                 \
     CTL_CODE(NTASI_AOP_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS)
 
+/*
+ * T8152 / J804 (M6) AOP Sensor Broker interface for AppleAopSensors.sys:
+ *   - 0x804 GET_INFO:     announced AFK services, ADT IMU cal, devmotion6 ring DVA
+ *   - 0x805 EPIC_CALL:    synchronous EPIC v2/v4 call on any active AFK endpoint
+ *   - 0x806 POLL_REPORTS: drain cached sensor reports + devmotion6 fastpath snapshot
+ */
+#define IOCTL_NTASI_AOP_SENSOR_GET_INFO                                                  \
+    CTL_CODE(NTASI_AOP_DEVICE_TYPE, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_NTASI_AOP_SENSOR_EPIC_CALL                                                 \
+    CTL_CODE(NTASI_AOP_DEVICE_TYPE, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_NTASI_AOP_SENSOR_POLL_REPORTS                                              \
+    CTL_CODE(NTASI_AOP_DEVICE_TYPE, 0x806, METHOD_BUFFERED, FILE_READ_ACCESS)
+
 #define NTASI_AOP_TELEMETRY_VERSION 3u
 
 /*
@@ -361,5 +374,79 @@ typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
     ULONG     BaseNsRxOwner;
     ULONG     PmgrBaseNsWord;
 } NTASI_AOP_T8152_STATUS_REPORT, *PNTASI_AOP_T8152_STATUS_REPORT;
+
+/* ---- T8152 AOP Sensor Broker payloads (0x804..0x806) -------------------- */
+
+#define NTASI_AOP_SENSOR_BROKER_VERSION  1u
+#define NTASI_AOP_BROKER_DEVICE_NAME     L"\\Device\\AppleAopBroker"
+#define NTASI_AOP_BROKER_MAX_SERVICES    32u
+#define NTASI_AOP_BROKER_MAX_REPORTS     16u
+#define NTASI_AOP_BROKER_REPORT_MAX_BYTES 160u
+#define NTASI_AOP_BROKER_CAL_MAX_BYTES   128u
+#define NTASI_AOP_BROKER_EPIC_BODY_MAX   320u
+#define NTASI_AOP_BROKER_EPIC_EXTRA_MAX  128u
+#define NTASI_AOP_BROKER_DM_MAX_BYTES    112u
+
+typedef struct _NTASI_AOP_SENSOR_SVC_ENTRY {
+    UCHAR Ep;
+    UCHAR Reserved[3];
+    ULONG Chan;
+    CHAR  Name[32];
+} NTASI_AOP_SENSOR_SVC_ENTRY, *PNTASI_AOP_SENSOR_SVC_ENTRY;
+
+typedef struct _NTASI_AOP_SENSOR_CAL_ENTRY {
+    ULONG Len;
+    UCHAR Data[NTASI_AOP_BROKER_CAL_MAX_BYTES];
+} NTASI_AOP_SENSOR_CAL_ENTRY, *PNTASI_AOP_SENSOR_CAL_ENTRY;
+
+typedef struct _NTASI_AOP_SENSOR_BROKER_INFO {
+    ULONG     Version;
+    ULONG     Size;
+    UCHAR     Ready;
+    UCHAR     EpicSubVersion;
+    UCHAR     Reserved0[2];
+    ULONG     ServiceCount;
+    NTASI_AOP_SENSOR_SVC_ENTRY Services[NTASI_AOP_BROKER_MAX_SERVICES];
+    ULONG     SensorCalMask; /* bits 0..2 accel, bits 3..5 gyro */
+    ULONG     DmRingSize;    /* 0x4000 (16 KiB) */
+    ULONGLONG DmRingDva;     /* SID0 DVA for devmotion6 fastpath ring */
+    NTASI_AOP_SENSOR_CAL_ENTRY AccelCal[3];
+    NTASI_AOP_SENSOR_CAL_ENTRY GyroCal[3];
+} NTASI_AOP_SENSOR_BROKER_INFO, *PNTASI_AOP_SENSOR_BROKER_INFO;
+
+typedef struct _NTASI_AOP_SENSOR_EPIC_REQ {
+    UCHAR  Ep;
+    UCHAR  Reserved0;
+    USHORT Subtype;
+    ULONG  Chan;
+    ULONG  RetLen;
+    ULONG  BodyLen;
+    UCHAR  Body[NTASI_AOP_BROKER_EPIC_BODY_MAX];
+} NTASI_AOP_SENSOR_EPIC_REQ, *PNTASI_AOP_SENSOR_EPIC_REQ;
+
+typedef struct _NTASI_AOP_SENSOR_EPIC_RESP {
+    ULONG Retcode;
+    ULONG ExtraLen;
+    UCHAR Extra[NTASI_AOP_BROKER_EPIC_EXTRA_MAX];
+} NTASI_AOP_SENSOR_EPIC_RESP, *PNTASI_AOP_SENSOR_EPIC_RESP;
+
+typedef struct _NTASI_AOP_SENSOR_REPORT_ENTRY {
+    UCHAR  Ep;
+    UCHAR  Reserved0;
+    USHORT Subtype;
+    ULONG  Chan;
+    ULONG  Len;
+    UCHAR  Data[NTASI_AOP_BROKER_REPORT_MAX_BYTES];
+} NTASI_AOP_SENSOR_REPORT_ENTRY, *PNTASI_AOP_SENSOR_REPORT_ENTRY;
+
+typedef struct _NTASI_AOP_SENSOR_POLL_OUT {
+    ULONG     ReportCount;
+    ULONG     DmValid;
+    ULONGLONG DmTimestamp;
+    ULONG     DmLen;
+    ULONG     Reserved0;
+    UCHAR     DmData[NTASI_AOP_BROKER_DM_MAX_BYTES];
+    NTASI_AOP_SENSOR_REPORT_ENTRY Reports[NTASI_AOP_BROKER_MAX_REPORTS];
+} NTASI_AOP_SENSOR_POLL_OUT, *PNTASI_AOP_SENSOR_POLL_OUT;
 
 #endif /* NTASI_APPLE_AOP_IOCTL_H */

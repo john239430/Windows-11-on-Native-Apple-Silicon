@@ -55,6 +55,9 @@ static LONG DisconnectReply;
 static ULONG DisconnectEvent;
 static struct { ULONG Command; LONG Status; } ReplyPolicy[16];
 static ULONG ReplyPolicyCount;
+/* Reply payloads (after the 24-byte header) for read-only query commands. */
+static struct { ULONG Command, Size; UCHAR Bytes[512]; } ReplyPayload[4];
+static ULONG ReplyPayloadCount;
 static BOOLEAN TxHold[2], TxSilent[2];
 static UCHAR TxStatus[2];
 static BOOLEAN ScanActive;
@@ -68,7 +71,7 @@ typedef struct _FW_ITEM {
     UCHAR Kind;          /* 1 reply, 2 event, 3 beacon, 4 rx, 5 tx completion */
     USHORT Ring, Sequence, Status, Cookie;
     ULONG Id, Padding, Length;
-    BOOLEAN Bit24;
+    BOOLEAN Bit24, Bad; /* Bad: RX completion with a nonzero status word (+8) */
     UCHAR Bytes[2048];
 } FW_ITEM;
 static FW_ITEM Items[96];
@@ -201,6 +204,11 @@ static VOID CaptureCommands(USHORT Head) {
                 RtlZeroMemory(it, FIELD_OFFSET(FW_ITEM, Bytes));
                 it->Due = Clock; it->Order = ++ItemOrder; it->Kind = 1; it->Ring = 2;
                 it->Id = id; it->Sequence = c->Sequence; it->Status = (USHORT)status;
+                for (i = 0; i < ReplyPayloadCount; ++i)
+                    if (ReplyPayload[i].Command == id) {
+                        it->Length = ReplyPayload[i].Size;
+                        RtlCopyMemory(it->Bytes, ReplyPayload[i].Bytes, it->Length);
+                    }
             }
             if (status == 0 && id == 65551) {
                 for (i = 0; i < ApCount; ++i) {
@@ -302,12 +310,17 @@ static BOOLEAN DeliverRx(const FW_ITEM *It) {
     }
     RtlZeroMemory(Window + offset, total);
     RtlCopyMemory(Window + offset + It->Padding, It->Bytes, It->Length);
+    /* Footer bit 24 with room for it: an extended prefix whose 16-bit value at
+     * +2 is the frame offset (Linux data_rx_frame). Bit 24 with no padding
+     * leaves the frame's own bytes there. */
+    if (It->Bit24 && It->Padding >= 4) CenPut16(Window + offset + 2, (USHORT)It->Padding);
     c = Window + FW_CR_RX + head * 32;
     RtlZeroMemory(c, 32);
     CenPut32(c, 12u << 16);
     CenPut16(c + 4, cookie);
     CenPut16(c + 6, (USHORT)total);
     CenPut32(c + 12, (It->Padding << 12) | (It->Bit24 ? 1u << 24 : 0));
+    if (It->Bad) CenPut32(c + 8, 1);
     Indices[1][12] = (USHORT)((slot + 1u) % FW_RX_SLOTS);
     Indices[0][207] = (USHORT)((head + 1u) % FW_RX_SLOTS);
     return TRUE;
@@ -365,7 +378,7 @@ VOID FwStep(void) {
         {
             FW_ITEM *it = &Items[best];
             switch (it->Kind) {
-            case 1: done = WriteControl(2, it->Id, it->Sequence, it->Status, NULL, 0); break;
+            case 1: done = WriteControl(2, it->Id, it->Sequence, it->Status, it->Length ? it->Bytes : NULL, it->Length); break;
             case 2:
                 done = WriteControl(3, it->Id, 0, it->Status, NULL, 0);
                 if (done && it->Id == 0x80000005) ScanActive = FALSE;
@@ -434,12 +447,13 @@ VOID FwReset(void) {
     Scripts[0].Reply = 0; Scripts[0].EventCount = 1;
     Scripts[0].Events[0].AtMs = 5; Scripts[0].Events[0].Id = 0x80000001;
     DisconnectReply = 0; DisconnectEvent = 0x80000003;
-    ReplyPolicyCount = 0;
+    ReplyPolicyCount = 0; ReplyPayloadCount = 0;
     TxHold[0] = TxHold[1] = TxSilent[0] = TxSilent[1] = FALSE;
     TxStatus[0] = TxStatus[1] = 0;
     ScanActive = FALSE; ScanStart = 0;
     FwTickHook = NULL;
 }
+static UCHAR ContextMemory[0x1000];
 struct _WIFI_DEVICE *FwDevice(void) { return &Device; }
 VOID FwBind(PVOID DeviceHandle, PVOID Lock, PVOID Timer) {
     static const UCHAR address[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
@@ -464,6 +478,13 @@ VOID FwBind(PVOID DeviceHandle, PVOID Lock, PVOID Timer) {
     Device.Bus.Window.Length = sizeof(Window);
     Device.Bus.Window.Token = (PVOID)1;
     Device.Bus.Context.Token = (PVOID)2;
+    /* Production checks Context.Va before taking the NetAdapterCx fast paths
+     * (WifiAdvanceTx/Rx post and drain the data rings directly). The model
+     * keeps the ring indices in Indices[] (CenIndex/CenRawIndex/CenPublish
+     * above), so the context only has to exist for those paths to run as they
+     * do on hardware. */
+    Device.Bus.Context.Va = ContextMemory;
+    Device.Bus.Context.Length = sizeof(ContextMemory);
     Device.Bus.Platform.Header.Size = sizeof(CEN_PLATFORM_INTERFACE);
     Device.Bus.Platform.Header.Version = CEN_PLATFORM_VERSION;
     Device.Bus.Platform.Header.InterfaceDereference = FwDeref;
@@ -473,6 +494,9 @@ VOID FwBind(PVOID DeviceHandle, PVOID Lock, PVOID Timer) {
     Device.Bus.Platform.RequestRecovery = FwRecovery;
     Device.Bus.Published = TRUE;
     Device.Bus.Running = TRUE; /* CenStart completed (not modelled) */
+    /* WifiPrepare loads the registry tunables before the capabilities; the
+     * fake registry has none, so this is the shipping defaults. */
+    WifiTuneLoad(&Device);
 }
 /* Production radio start against the firmware model. WifiEnter itself is not
  * run: CenStart's register handshake is outside this model. */
@@ -498,6 +522,18 @@ VOID FwSetReply(ULONG Command, LONG Status) {
         ReplyPolicy[ReplyPolicyCount].Command = Command;
         ReplyPolicy[ReplyPolicyCount++].Status = Status;
     }
+}
+VOID FwSetReplyPayload(ULONG Command, const UCHAR *Payload, ULONG Size) {
+    if (ReplyPayloadCount < RTL_NUMBER_OF(ReplyPayload) && Size <= sizeof(ReplyPayload[0].Bytes)) {
+        ReplyPayload[ReplyPayloadCount].Command = Command;
+        ReplyPayload[ReplyPayloadCount].Size = Size;
+        RtlCopyMemory(ReplyPayload[ReplyPayloadCount++].Bytes, Payload, Size);
+    }
+}
+VOID FwQueueRxBad(ULONG DelayMs) {
+    UCHAR frame[14] = {0};
+    FwQueueRx(DelayMs, frame, sizeof(frame), 0, FALSE);
+    if (ItemCount) Items[ItemCount - 1].Bad = TRUE;
 }
 VOID FwSetDisconnect(LONG ReplyStatus, ULONG EventId) { DisconnectReply = ReplyStatus; DisconnectEvent = EventId; }
 VOID FwSetTxHold(USHORT Ring, BOOLEAN Hold) { TxHold[RingIndex(Ring)] = Hold; }

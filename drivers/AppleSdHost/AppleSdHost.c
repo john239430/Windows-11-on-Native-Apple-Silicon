@@ -220,6 +220,19 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
         return;
     }
 
+    if (Slot->DartForcePio) {
+        Slot->DartBypassStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
+        return;
+    }
+
+    if (Slot->DartCarrierManaged) {
+        /* EL2 carrier owns dart-apcie2 with a guest-RAM-confined Gen3 DART
+         * identity map; never touch legacy 0x595000000 DART MMIO. */
+        Slot->DartBypassStatus = NTASI_SD_DART_OK;
+        Slot->DartBypassEnabled = TRUE;
+        return;
+    }
+
     /* The read-only probe has to have succeeded and reported a stream this
      * driver is allowed to take over.  An inherited live translation is not
      * ours to overwrite. */
@@ -290,6 +303,11 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     USHORT previousCommand = 0;
 
     if (!Slot->DartBypassEnabled || Slot->CrashdumpMode || Miniport == NULL) {
+        return;
+    }
+    if (Slot->DartCarrierManaged) {
+        Slot->DartBypassEnabled = FALSE;
+        Slot->DmaEnabled = FALSE;
         return;
     }
     if (!NT_SUCCESS(AppleSdHostSetBusMaster(Miniport, FALSE, &previousCommand))) {
@@ -424,15 +442,54 @@ static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
                                    plan.write_protect_locked);
 }
 
+static BOOLEAN AppleSdHostQueryCarrierSdxcIdentityDart(VOID)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    /* Query Aura EL2 J8MEDCAP ("J8MEDCAP" -> "J8MEDOK\0", bit 3 = SDXC). */
+    register ULONGLONG x0 __asm__("x0") = 0x4A384D4544434150ULL;
+    register ULONGLONG x1 __asm__("x1") = 0ULL;
+    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
+    return (x0 == 0x4A384D45444F4BULL && ((x1 & (1ULL << 3)) != 0ULL))
+               ? TRUE
+               : FALSE;
+#else
+    return FALSE;
+#endif
+}
+
+static NTSTATUS AppleSdHostReadDword(PCWSTR KeyPath, PCWSTR ValueName,
+                                     PULONG Value);
+
 static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
 {
     APPLE_SDHOST_DART_PROBE_CONTEXT context;
     struct ntasi_sd_dart_io io;
     PHYSICAL_ADDRESS physical;
+    ULONG dartMode = 0u;
 
     RtlZeroMemory(&Slot->DartSnapshot, sizeof(Slot->DartSnapshot));
     Slot->DartProbeStatus = NTASI_SD_DART_ERR_IO;
+    Slot->DartCarrierManaged = FALSE;
+    Slot->DartForcePio = FALSE;
     if (Slot->CrashdumpMode) {
+        return;
+    }
+
+    if (NT_SUCCESS(AppleSdHostReadDword(APPLE_SDHOST_PARAMETERS_KEY,
+                                        L"NtasiSdHostDartMode", &dartMode))) {
+        if (dartMode == 1u) {
+            Slot->DartCarrierManaged = TRUE;
+            Slot->DartProbeStatus = NTASI_SD_DART_OK;
+            return;
+        }
+        if (dartMode == 2u) {
+            Slot->DartForcePio = TRUE;
+            Slot->DartProbeStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
+            return;
+        }
+    } else if (AppleSdHostQueryCarrierSdxcIdentityDart()) {
+        Slot->DartCarrierManaged = TRUE;
+        Slot->DartProbeStatus = NTASI_SD_DART_OK;
         return;
     }
 

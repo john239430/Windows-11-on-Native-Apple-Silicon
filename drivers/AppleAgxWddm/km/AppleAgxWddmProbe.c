@@ -933,6 +933,15 @@ static VOID AgxwWritePagingEvidenceKey(
         AgxwVaDiagWriteQword(Key, L"AgxwSinglePageFirstPfnLow",
                              L"AgxwSinglePageFirstPfnHigh",
                              (ULONG64)Adapter->PagingSinglePageFirstPfn);
+        AGXW_EVIDENCE_DWORD(L"AgxwSinglePageFallbacks",
+                            PagingSinglePageFallbacks);
+        AgxwVaDiagWriteDword(Key, L"AgxwSinglePageFallbackFirstDetail",
+                             (ULONG)Adapter->PagingSinglePageFallbackFirstDetail);
+        AgxwVaDiagWriteDword(Key, L"AgxwSinglePageFallbackFirstCount",
+                             (ULONG)Adapter->PagingSinglePageFallbackFirstCount);
+        AgxwVaDiagWriteQword(Key, L"AgxwSinglePageFallbackFirstVaLow",
+                             L"AgxwSinglePageFallbackFirstVaHigh",
+                             (ULONG64)Adapter->PagingSinglePageFallbackFirstVa);
     }
     if ((What & AGXW_PAGING_EVIDENCE_SHADOW) != 0u) {
         LONG leases = 0;

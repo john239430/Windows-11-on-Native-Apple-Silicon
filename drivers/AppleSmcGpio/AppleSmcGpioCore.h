@@ -49,13 +49,16 @@
 /* gpio-macsmc.c:30. */
 #define NTASI_SMCGPIO_CMD_OUTPUT (UINT32_C(1) << 24)
 
-/* t602x-j414-j416.dtsi:125-126 (the only published consumers). */
+/* t602x-j414-j416.dtsi:125-126 (J414s) and t8142-j813-j815.dtsi:285
+ * (T8142 afe-reset; T8142 has no published stm-reset consumer). */
 #define NTASI_SMCGPIO_PIN_AFE_RESET 25u
 #define NTASI_SMCGPIO_PIN_STM_RESET 26u
+#define NTASI_SMCGPIO_PIN_T8142_AFE_RESET 28u
 
 #define NTASI_SMCGPIO_ALLOWED_MASK \
     ((UINT64_C(1) << NTASI_SMCGPIO_PIN_AFE_RESET) | \
-     (UINT64_C(1) << NTASI_SMCGPIO_PIN_STM_RESET))
+     (UINT64_C(1) << NTASI_SMCGPIO_PIN_STM_RESET) | \
+     (UINT64_C(1) << NTASI_SMCGPIO_PIN_T8142_AFE_RESET))
 
 enum ntasi_smcgpio_result {
     NTASI_SMCGPIO_OK = 0,
@@ -75,6 +78,16 @@ bool ntasi_smcgpio_pin_allowed(uint32_t pin);
  * outside the 64-entry namespace.
  */
 int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key);
+
+/*
+ * The multitouch reset mask for SET_MTP_RESET, from the board's own data:
+ * the SMCG device's _DSD property "ntasp,smc-gpio-pin-afe-reset" (Mu
+ * publishes it per board: 25 on J414s, 28 on J815).  OK only for an
+ * allow-listed pin below 32 (the mask is a u32); anything else is
+ * ERR_REFUSED and leaves *mask 0, so a wrong or absent property never names
+ * a pin.
+ */
+int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask);
 
 /* CMD_OUTPUT | value (macsmc_gpio_set, gpio-macsmc.c:187-198). */
 uint32_t ntasi_smcgpio_output_command(bool level);

@@ -53,7 +53,21 @@ Provider = %ProviderName%
 ;          support (ASC 0x30C600000/0x74000, SRAM 0x30DE00000/0x120000,
 ;          mailbox page 0x30C710000/0x4000 +0x80) with AP-power ACK ordering,
 ;          while preserving legacy 2-window J414s/J813/J516c behavior.
-DriverVer = 12/05/2026,0.7.2.0
+; 0.7.3.0: Parameters\ReleaseResetPinsAtStart (pin mask, default absent =
+;          nothing) drives the named allow-listed reset lines deasserted once
+;          the SMC session is up; plain DWORD AppleSmcGpioPinDiag* values in
+;          the driver key count GpioClx connects/disconnects and record the
+;          last connect refusal.
+; 0.7.4.0: the IRP_MJ_DEVICE_CONTROL preprocess skips its stack location
+;   before handing a request back to KMDF, so GpioClx sees the real IOCTL
+;   (AppleMtpHid's AFE-reset writes were refused with 0xC0000182 before).
+; 0.7.5.0: diagnostic function SET_MTP_RESET drives the reset lines of the
+;   ReleaseResetPinsAtStart mask (and only those) for AppleMtpHid, whose
+;   GpioIo connection GpioClx refuses on J815.
+; 0.7.6.0: SET_MTP_RESET drives the pin the board publishes in the SMCG _DSD
+;   ("ntasp,smc-gpio-pin-afe-reset", allow-listed pins only) instead of the
+;   ReleaseResetPinsAtStart mask, so it works on a default install.
+DriverVer = 12/08/2026,0.7.6.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

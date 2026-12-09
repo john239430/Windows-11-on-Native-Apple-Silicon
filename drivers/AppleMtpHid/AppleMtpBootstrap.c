@@ -415,3 +415,68 @@ AppleMtpPrepareFirmwarePayload(
     *OutputLength = view.DataLength;
     return AppleMtpBootstrapSuccess;
 }
+
+void
+AppleMtpBootstrapSendGateInit(
+    APPLE_MTP_BOOTSTRAP_SEND_GATE *Gate
+    )
+{
+    if (Gate == NULL)
+        return;
+    Gate->InFlight = 0;
+    Gate->RetryNeeded = 0;
+}
+
+int
+AppleMtpBootstrapSendGateTryBegin(
+    APPLE_MTP_BOOTSTRAP_SEND_GATE *Gate,
+    const APPLE_MTP_BOOTSTRAP_CONTEXT *Bootstrap,
+    APPLE_MTP_BOOTSTRAP_COMMAND Command,
+    int AnyPending
+    )
+{
+    if (Gate == NULL || Bootstrap == NULL ||
+        Command == AppleMtpBootstrapCommandNone)
+        return 0;
+    if (Gate->InFlight) {
+        Gate->RetryNeeded = 1;
+        return 0;
+    }
+    if (AnyPending)
+        return 0;
+    if (Command != AppleMtpBootstrapNextCommand(Bootstrap))
+        return 0;
+    Gate->InFlight = 1;
+    return 1;
+}
+
+int
+AppleMtpBootstrapSendGateCanCommit(
+    const APPLE_MTP_BOOTSTRAP_CONTEXT *Bootstrap,
+    APPLE_MTP_BOOTSTRAP_COMMAND Command,
+    int AnyPending
+    )
+{
+    if (Bootstrap == NULL || Command == AppleMtpBootstrapCommandNone ||
+        AnyPending)
+        return 0;
+    return Command == AppleMtpBootstrapNextCommand(Bootstrap);
+}
+
+void
+AppleMtpBootstrapSendGateFinish(
+    APPLE_MTP_BOOTSTRAP_SEND_GATE *Gate,
+    int CommandSent,
+    int *ShouldRequeue
+    )
+{
+    int requeue = 0;
+
+    if (Gate != NULL) {
+        requeue = (!CommandSent && Gate->RetryNeeded) ? 1 : 0;
+        Gate->InFlight = 0;
+        Gate->RetryNeeded = 0;
+    }
+    if (ShouldRequeue != NULL)
+        *ShouldRequeue = requeue;
+}

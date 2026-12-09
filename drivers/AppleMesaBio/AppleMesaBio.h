@@ -40,6 +40,14 @@
 #include "AppleMesaBioProtocol.h"
 #include "AppleMesaBioBackend.h"
 
+#ifndef MESA_BIO_ENABLE_J804
+#define MESA_BIO_ENABLE_J804 1
+#endif
+
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+#include "AppleMesaBioJ804.h"
+#endif
+
 #if defined(MESA_BIO_ENABLE_SEP) && MESA_BIO_ENABLE_SEP
 #include "AppleMesaBioPlat.h"
 #include "AppleMesaBioSep.h"
@@ -92,6 +100,9 @@ typedef struct _APPLE_MESA_BIO_CONTEXT {
 
     mesa_bio_backend_t *Backend;
     mesa_bio_stub_t     Stub;
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    MESA_J804_BACKEND   J804;
+#endif
 #if defined(MESA_BIO_ENABLE_SEP) && MESA_BIO_ENABLE_SEP
     MESA_PLAT           Plat;
     mesa_bio_sep_t      Sep;

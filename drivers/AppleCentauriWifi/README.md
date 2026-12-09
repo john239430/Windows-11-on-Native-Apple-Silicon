@@ -29,3 +29,58 @@ The scan backend has nonblocking begin/step/cancel operations and retains
 bounded raw beacon/probe frames for the real WDK scan TLV encoder. The
 `scan` control remains synchronous and rejects scans while connected. See
 [the scan contract and replay](../../docs/j813-wifi-async-scan.md).
+
+## Throughput, security modes and tunables (0.2.2.0)
+
+Behaviour taken from the Linux reference (`centauri_wifi.c`) and now on by
+default: after every join the driver sends `0x20016` (firmware roam and
+background scans off; without it the radio leaves the channel for seconds,
+Linux measured 72% ping loss); RX completions with footer bit 24 are delivered
+from the prefix offset at +2 instead of dropped; a malformed RX completion is
+skipped and its buffer reposted instead of stalling CR207. New: a Windows
+manual/background scan while the link carries at least 50 frames/s is answered
+from the last scan (indicated as cached) instead of taking the radio off
+channel; the firmware's link status (20) and station rates (`0xb0001`) are
+read every 2 s and reported as the NetAdapterCx link speed and in a WDI
+link-state indication; WPA2-Enterprise (RSNA 802.1X / CCMP) is advertised and
+joined with the same keyless join (Windows runs EAP and the 4-way handshake);
+HE/EHT and 160 MHz are advertised to WiFiCx, falling back to the HT/VHT tables
+if WiFiCx refuses them.
+
+Every change has a REG_DWORD under the device's `Device Parameters` key (the
+key holding `WifiAddress`), read at device start; the values in effect are
+written back as `AppleCentauriWifiTuneV1` = {CWU1, the 13 values below in
+order, mask of values taken from the registry}.
+
+| Value | Default | Meaning |
+|---|---|---|
+| `WifiRoamScanOff` | 1 | send `0x20016` after each join |
+| `WifiBusyScanDeferMs` | 2000 | answer scans from the cache this long after a busy 500 ms window; 0 = always scan |
+| `WifiRxExtendedPrefix` | 1 | deliver footer-bit-24 RX frames (0 = drop, the 0.2.1.1 behaviour) |
+| `WifiRxBadSkip` | 1 | skip a malformed RX completion (0 = stop draining, the 0.2.1.1 behaviour) |
+| `WifiDataPollUs` | 250 | data timer period while traffic is active (50-2000) |
+| `WifiDataIdleUs` | 1000 | data timer period when idle (100-20000) |
+| `WifiDataHoldMs` | 20 | how long the active period outlasts the last activity (1-1000) |
+| `WifiDoorbellMinUs` | 0 | >0: at most one data doorbell per interval (Alpha plist `min_interval_usec` = 1000) |
+| `WifiTxInflightMax` | 0 | >0: cap on TR25 frames posted and not completed (Linux uses 64) |
+| `WifiLinkStatsMs` | 2000 | link status/rate query period; 0 = the static 866.7/144.4 Mbit/s estimate |
+| `WifiEnterprise` | 1 | advertise and join RSNA (802.1X)/CCMP |
+| `WifiEnterpriseFwAkm` | 3 | firmware AKM byte (connect +0x47) for 802.1X; not in any reference (PSK is 4, PSK-SHA256 6, SAE 8), try 4 or 5 if association is refused |
+| `WifiPhyExtended` | 1 | advertise HE/EHT and 160 MHz to WiFiCx |
+
+`AppleCentauriWifiPerfV1` (24 DWORDs, every 10 s while connected): CWP2; RX
+delivered, dropped, bad, bad skipped, footer-24 delivered, footer-24 dropped;
+TX submitted, completed, failed, in-flight-cap stops; doorbells rung,
+deferred; `0x20016` status (~0 = not sent); link status and rate query
+statuses, queries, failures (bit 31 = queries turned off); TX kbit/s, RX
+kbit/s, width MHz | primary channel << 16 | band << 24, RSSI; scans answered
+from the cache; WDI auth algorithm (7 = RSNA-PSK, 6 = RSNA).
+
+Not available through this driver: WPA3-SAE (WiFiCx supports only host SAE,
+where the driver relays Commit/Confirm authentication frames; the firmware
+protocol for host-built authentication frames is not known, and the Linux and
+macOS paths hand the password to the firmware, which Windows never gives a
+driver), and therefore 6 GHz; PMF-required networks (IGTK install opcode not
+known); GCMP/Suite-B; MLO; hidden networks (directed probes need the TLV scan
+form, which J813 firmware is not known to accept); fast roaming (Windows
+roams by disconnect and connect).

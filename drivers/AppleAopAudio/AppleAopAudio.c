@@ -514,6 +514,83 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         break;
     }
 
+    case IOCTL_NTASI_AOP_SENSOR_GET_INFO: {
+        PNTASI_AOP_SENSOR_BROKER_INFO info = NULL;
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        if (OutputLength < sizeof(*info)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*info),
+                                                (PVOID *)&info, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        status = AppleAopT8152SensorGetInfo(adapter->T8152, info);
+        if (NT_SUCCESS(status))
+            written = sizeof(*info);
+        break;
+    }
+
+    case IOCTL_NTASI_AOP_SENSOR_EPIC_CALL: {
+        PNTASI_AOP_SENSOR_EPIC_REQ req = NULL;
+        PNTASI_AOP_SENSOR_EPIC_RESP resp = NULL;
+        NTASI_AOP_SENSOR_EPIC_REQ reqCopy;
+        NTASI_AOP_SENSOR_EPIC_RESP respCopy;
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        if (InputLength < sizeof(*req) || OutputLength < sizeof(*resp)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req),
+                                               (PVOID *)&req, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*resp),
+                                                (PVOID *)&resp, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        reqCopy = *req;
+        RtlZeroMemory(&respCopy, sizeof(respCopy));
+        status = AppleAopT8152SensorEpicCall(adapter->T8152, &reqCopy, &respCopy);
+        if (NT_SUCCESS(status)) {
+            *resp = respCopy;
+            written = sizeof(*resp);
+        }
+        break;
+    }
+
+    case IOCTL_NTASI_AOP_SENSOR_POLL_REPORTS: {
+        PNTASI_AOP_SENSOR_POLL_OUT out = NULL;
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        if (OutputLength < sizeof(*out)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out),
+                                                (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        status = AppleAopT8152SensorPollReports(adapter->T8152, out);
+        if (NT_SUCCESS(status))
+            written = sizeof(*out);
+        break;
+    }
+
     default:
         break;
     }

@@ -81,7 +81,7 @@ SensorAdapterAttach(
         return hr;
     }
 
-    Pipeline->SensorContext = ctx;
+    Pipeline->SensorContext = (PWINIBIO_SENSOR_CONTEXT)ctx;
     return S_OK;
 }
 
@@ -600,7 +600,7 @@ SensorAdapterQueryExtendedInfo(
     if (Pipeline == NULL || SensorInfo == NULL)
         return E_POINTER;
     if (SensorInfoSize < sizeof(*SensorInfo))
-        return WINBIO_E_INVALID_BUFFER_SIZE;
+        return WINBIO_E_INVALID_BUFFER;
 
     /* Ask the driver rather than answering from a constant: the WAKE capability
      * depends on which backend is loaded, and the whole point of asking the
@@ -639,10 +639,12 @@ SensorAdapterQueryCalibrationFormats(
     UNREFERENCED_PARAMETER(FormatArray);
     UNREFERENCED_PARAMETER(FormatArraySize);
 
-    if (FormatCount == NULL)
-        return E_POINTER;
-    *FormatCount = 0;
-    return S_OK;
+    if (FormatCount != NULL)
+        *FormatCount = 0;
+    /* Returning S_OK with *FormatCount == 0 causes WbioSrvc to abort unit
+     * creation with WINBIO_E_INVALID_CALIBRATION_FORMAT_ARRAY; WBF requires
+     * E_NOTIMPL when the sensor handles calibration internally. */
+    return E_NOTIMPL;
 }
 
 static HRESULT WINAPI
@@ -653,7 +655,7 @@ SensorAdapterSetCalibrationFormat(
 {
     UNREFERENCED_PARAMETER(Pipeline);
     UNREFERENCED_PARAMETER(Format);
-    return WINBIO_E_UNSUPPORTED_DATA_FORMAT;
+    return E_NOTIMPL;
 }
 
 static HRESULT WINAPI
@@ -666,7 +668,7 @@ SensorAdapterAcceptCalibrationData(
     UNREFERENCED_PARAMETER(Pipeline);
     UNREFERENCED_PARAMETER(CalibrationBuffer);
     UNREFERENCED_PARAMETER(CalibrationBufferSize);
-    return WINBIO_E_UNSUPPORTED_DATA_FORMAT;
+    return E_NOTIMPL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -734,7 +736,7 @@ SensorAdapterQueryPrivateSensorType(
 
     if (TypeInfoDataSize != NULL)
         *TypeInfoDataSize = 0;
-    return WINBIO_E_UNSUPPORTED_PROPERTY;
+    return E_NOTIMPL;
 }
 
 static HRESULT WINAPI
@@ -750,7 +752,7 @@ SensorAdapterConnectSecure(
     if (ConnectionData != NULL)
         *ConnectionData = NULL;
     /* We do not claim WINBIO_CAPABILITY_SCP_V1; see the file header. */
-    return WINBIO_E_UNSUPPORTED_PROPERTY;
+    return E_NOTIMPL;
 }
 
 static HRESULT WINAPI
@@ -794,7 +796,7 @@ static const GUID MESA_SENSOR_ADAPTER_ID = {
  * caller gets an answer instead of a missing-method failure.
  */
 static WINBIO_SENSOR_INTERFACE g_SensorInterface = {
-    .Version               = { WINBIO_SENSOR_INTERFACE_VERSION_6 },
+    .Version               = WINBIO_SENSOR_INTERFACE_VERSION_6,
     .Type                  = WINBIO_ADAPTER_TYPE_SENSOR,
     .Size                  = sizeof(WINBIO_SENSOR_INTERFACE),
     .AdapterId             = { 0 },   /* filled in by WbioQuerySensorInterface */

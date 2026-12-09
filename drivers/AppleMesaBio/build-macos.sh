@@ -3,20 +3,17 @@
 #
 # Cross-compile the Apple Touch ID biometric stack on macOS:
 #
-#   AppleMesaBio.sys            KMDF WBDI driver
-#   AppleMesaBioAdapter.dll     WinBio Sensor/Engine/Storage plug-ins
+#   AppleMesaBio.sys            KMDF WBDI driver (J804/T8152 hardware + stub fallback)
+#   AppleMesaBioAdapter.dll     WinBio Sensor/Engine/Storage plug-ins (ARM64 PE DLL)
 #
-# Modeled on drivers/AppleKbdBacklight/build-macos.sh (the KMDF template). Two
-# differences worth knowing:
-#
-#   - MESA_BIO_ENABLE_SEP selects the backend. 0 (default) builds the stub
-#     sensor and touches no hardware; 1 additionally compiles the touchid/ core
-#     (mailbox, GenericTransfer, SBIO, xART) and the KMDF platform backing for
-#     it. Build both — the stub build is what gets installed for bring-up, and
-#     the SEP build is what proves the touchid tree still compiles in a kernel.
-#
-#   - the adapter DLL is user mode, so it builds against the SDK's um/ headers
-#     and links no kernel libraries.
+# Variants built:
+#   - j804 (default, also copied to $out/AppleMesaBio.sys):
+#       Self-contained J804 (T8152 / Apple M6) SEP + Mesa V3 hardware backend
+#       with automatic stub fallback on ROOT\AppleMesaBio.
+#   - stub:
+#       No-hardware bring-up driver (MESA_BIO_ENABLE_J804=0, MESA_BIO_ENABLE_SEP=0).
+#   - sep (optional, only if the sibling touchid/ tree is present):
+#       Legacy external touchid/ SEP backend (MESA_BIO_ENABLE_SEP=1).
 set -euo pipefail
 
 driver=${0:A:h}
@@ -27,8 +24,10 @@ asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}
 wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
 sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
 compiler=${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}
+clang_bin=${CLANG:-${compiler:h}/clang}
 linker=${LINKER:-/opt/homebrew/bin/lld-link}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
+mingw_sysroot=${MINGW_SYSROOT:-$asahi_root/deps/llvm-mingw-20261104/opt/aarch64-w64-mingw32}
 out=${OUT_DIR:-$project_dir/build/apple-mesa-bio}
 shim=$out/wdk-clang-include
 wdk_include=$wdk/Include/10.0.26100.0
@@ -68,8 +67,9 @@ km_flags=(
 )
 
 build_driver() {
-    variant=$1        # stub | sep
-    sep_enabled=$2
+    variant=$1        # j804 | stub | sep
+    j804_enabled=$2
+    sep_enabled=$3
     variant_out=$out/$variant
     mkdir -p "$variant_out"
 
@@ -80,6 +80,13 @@ build_driver() {
         "$driver/AppleMesaBioStub.c"
         "$driver/AppleMesaBio.c"
     )
+    if (( j804_enabled )); then
+        sources+=(
+            "$driver/AppleMesaBioJ804Proto.c"
+            "$driver/AppleMesaBioJ804Xart.c"
+            "$driver/AppleMesaBioJ804.c"
+        )
+    fi
     if (( sep_enabled )); then
         includes+=(/I "$touchid/include" /I "$touchid/sep" /I "$touchid/sbio"
                    /I "$touchid/xart" /I "$touchid/mesa")
@@ -96,7 +103,9 @@ build_driver() {
     objects=()
     for source in $sources; do
         object=$variant_out/${source:t:r}.obj
-        "$compiler" $km_flags "/DMESA_BIO_ENABLE_SEP=$sep_enabled" \
+        "$compiler" $km_flags \
+            "/DMESA_BIO_ENABLE_J804=$j804_enabled" \
+            "/DMESA_BIO_ENABLE_SEP=$sep_enabled" \
             "-DTOUCHID_FREESTANDING=$sep_enabled" \
             $includes "/Fo$object" -- "$source"
         objects+=("$object")
@@ -117,9 +126,6 @@ build_driver() {
     [[ $headers == *IMAGE_FILE_MACHINE_ARM64* ]] || {
         print -u2 "AppleMesaBio.sys ($variant) is not ARM64"; exit 3
     }
-    # A KMDF client MUST import the loader; if it stops doing so the INX's
-    # KmdfService registration is silently wrong. Inverse of the check
-    # AppleSdhc/build-macos.sh makes for its WDM filter.
     [[ $headers == *"Name: WDFLDR.SYS"* ]] || {
         print -u2 "AppleMesaBio.sys ($variant) does not import WDFLDR.SYS"; exit 3
     }
@@ -129,39 +135,31 @@ build_driver() {
 build_adapter() {
     adapter=$driver/adapters
     adapter_out=$out/adapter
+    winbio_inc=$out/winbio-sdk-include
+    dll_path=$adapter_out/AppleMesaBioAdapter.dll
 
-    #
-    # The adapters are user mode, so they need windows.h, which needs the MSVC
-    # user-mode CRT (vcruntime.h, excpt.h). The vendored workspace here carries
-    # the WDK and the Windows SDK but no MSVC CRT — every other driver in this
-    # repo is kernel mode, so nothing has needed one. Skip rather than fail:
-    # a missing toolchain component is not a broken source tree.
-    #
-    # What is NOT skipped is the thing the adapter build would have proven — the
-    # WBDI ABI transcription — because tests/WbdiAbiCheck.c checks that against
-    # the SDK headers directly, with no CRT. Run tests/run-host-tests.sh.
-    #
-    if [[ ! -e $sdk_include/um/vcruntime.h ]]; then
-        print "  adapter: SKIPPED (no MSVC user-mode CRT in this workspace;"
-        print "           provision vcruntime.h/excpt.h, e.g. via xwin, to build it)"
-        return 0
+    if [[ ! -d $mingw_sysroot || ! -x $clang_bin ]]; then
+        print -u2 "missing llvm-mingw sysroot ($mingw_sysroot) or clang ($clang_bin)"
+        exit 2
     fi
 
-    mkdir -p "$adapter_out"
+    mkdir -p "$adapter_out" "$winbio_inc"
+    cp "$sdk_include/shared/winbio_types.h" \
+       "$sdk_include/shared/winbio_ioctl.h" \
+       "$sdk_include/shared/winbio_err.h" \
+       "$sdk_include/um/winbio_adapter.h" \
+       "$winbio_inc/"
 
-    typeset -a um_includes um_flags sources objects
-    um_includes=(
-        /I "$sdk_include/um" /I "$sdk_include/shared" /I "$sdk_include/ucrt"
-        /I "$adapter" /I "$driver"
-    )
+    typeset -a um_flags sources objects
     um_flags=(
-        --target=aarch64-pc-windows-msvc /nologo /c /W4 /WX /GS-
-        /clang:-Wno-unknown-pragmas /clang:-Wno-ignored-attributes
-        /clang:-Wno-nonportable-include-path /clang:-Wno-pragma-pack
-        /clang:-Wno-deprecated-declarations /clang:-Wno-microsoft-anon-tag
-        /clang:-Wno-extra-tokens /clang:-Wno-missing-braces
-        /D_ARM64_ /DARM64 /D_WIN64 /DWIN32_LEAN_AND_MEAN
-        /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
+        --target=aarch64-w64-mingw32
+        "--sysroot=$mingw_sysroot"
+        -std=c11 -O2 -Wall -Wextra -Werror
+        -Wno-unknown-pragmas -Wno-pragma-pack -Wno-missing-braces
+        -Wno-unused-parameter -Wno-microsoft-anon-tag -Wno-ignored-attributes
+        -D_ARM64_ -DARM64 -D_WIN64 -DWIN32_LEAN_AND_MEAN
+        -DNTDDI_VERSION=0x0A000010 -D_WIN32_WINNT=0x0A00
+        -I "$adapter" -I "$driver" -isystem "$winbio_inc"
     )
     sources=(
         "$adapter/AdapterCommon.c"
@@ -172,21 +170,63 @@ build_adapter() {
     )
     objects=()
     for source in $sources; do
-        object=$adapter_out/${source:t:r}.obj
-        "$compiler" $um_flags $um_includes "/Fo$object" -- "$source"
+        object=$adapter_out/${source:t:r}.o
+        "$clang_bin" $um_flags -c "$source" -o "$object"
         objects+=("$object")
     done
-    print "  adapter: objects at $adapter_out (link needs the arm64 um import libs)"
+
+    mingw_clang_res=(${mingw_sysroot:h}/lib/clang/*(/N))
+    if (( ${#mingw_clang_res} == 0 )); then
+        print -u2 "missing compiler-rt resource dir under ${mingw_sysroot:h}/lib/clang"
+        exit 2
+    fi
+
+    "$clang_bin" --target=aarch64-w64-mingw32 "--sysroot=$mingw_sysroot" \
+        -resource-dir="${mingw_clang_res[1]}" \
+        -rtlib=compiler-rt -unwindlib=none \
+        -fuse-ld=lld -shared \
+        -Wl,--kill-at -Wl,--no-insert-timestamp -Wl,-Xlink=-integritycheck \
+        $objects "$adapter/AppleMesaBioAdapter.def" \
+        -lkernel32 -o "$dll_path"
+
+    dll_info=$("$readobj" --file-headers --coff-exports "$dll_path")
+    [[ $dll_info == *IMAGE_FILE_MACHINE_ARM64* ]] || {
+        print -u2 "AppleMesaBioAdapter.dll is not ARM64"; exit 3
+    }
+    [[ $dll_info == *IMAGE_DLL_CHARACTERISTICS_FORCE_INTEGRITY* ]] || {
+        print -u2 "AppleMesaBioAdapter.dll missing FORCE_INTEGRITY (/INTEGRITYCHECK)"; exit 3
+    }
+    for exp in WbioQuerySensorInterface WbioQueryEngineInterface WbioQueryStorageInterface; do
+        [[ $dll_info == *"Name: $exp"* ]] || {
+            print -u2 "AppleMesaBioAdapter.dll missing export: $exp"; exit 3
+        }
+    done
+    cp "$dll_path" "$out/AppleMesaBioAdapter.dll"
+    print "  adapter: $dll_path (exports verified)"
 }
 
 print "AppleMesaBio ARM64 build"
-build_driver stub 0
-build_driver sep 1
+build_driver j804 1 0
+build_driver stub 0 0
+typeset -a hash_files
+hash_files=(
+    "$out/j804/AppleMesaBio.sys"
+    "$out/stub/AppleMesaBio.sys"
+)
+if [[ -d $touchid/sep ]]; then
+    build_driver sep 0 1
+    hash_files+=("$out/sep/AppleMesaBio.sys")
+fi
 build_adapter
 
+cp "$out/j804/AppleMesaBio.sys" "$out/AppleMesaBio.sys"
 sed 's/\$ARCH\$/arm64/g' "$driver/AppleMesaBio.inx" > "$out/AppleMesaBio.inf"
+hash_files+=(
+    "$out/AppleMesaBio.sys"
+    "$out/AppleMesaBioAdapter.dll"
+    "$out/AppleMesaBio.inf"
+)
 
-shasum -a 256 "$out/stub/AppleMesaBio.sys" "$out/sep/AppleMesaBio.sys" \
-    "$out/AppleMesaBio.inf" > "$out/SHA256SUMS.txt"
+shasum -a 256 $hash_files > "$out/SHA256SUMS.txt"
 print "built at $out"
 cat "$out/SHA256SUMS.txt"

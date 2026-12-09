@@ -90,7 +90,44 @@ typedef struct _AVE_ENGINE_PROFILE {
     uint32_t FallbackDataSize;
     uint32_t CandPairCount;
     uint32_t CandPairs[AVE_MAX_CAND_PAIRS][2];
+    BOOLEAN UsePmgr2Psd;
+    uint32_t PsdOffset;
 } AVE_ENGINE_PROFILE;
+
+/* T8152 (J804 / M6): single encoder, single Gen3 DART, PMGR2 PSD #51 */
+static const AVE_ENGINE_PROFILE g_AveProfT8152 = {
+    .SocId = 0x8152u,
+    .EngineIndex = 0u,
+    .AdtNodeName = "ave",
+    .PmgrBase = 0x303A10000ULL,
+    .PmgrSize = 0x4000u,
+    .FabricParentCount = 0u,
+    .FabricParents = { 0u, 0u, 0u, 0u },
+    .PmgrDomains = { 0u, 0u, 0u, 0u, 0u, 0u },
+    .Dart0Base = 0x283020000ULL,
+    .Dart1Base = 0ULL,
+    .DartSize = 0xC000u,
+    .MboxBase = 0x283050000ULL,
+    .MboxSize = 0x4000u,
+    .MboxIdleOff = 0x118u,
+    .CoprocBase = 0x281000000ULL,
+    .CoprocSize = 0x7F4000u,
+    .Regs = &g_AveCoprocV40,
+    .VcbarMask = ~0ULL,
+    .RestoreDataFirst = TRUE,
+    .LfsRefScale = 2u,
+    .FallbackTextPhys = 0ULL,
+    .FallbackTextSize = 0u,
+    .FallbackDataPhys = 0ULL,
+    .FallbackDataSize = 0u,
+    .CandPairCount = 6u,
+    .CandPairs = {
+        { 27u, 27u }, { 28u, 28u }, { 29u, 29u },
+        { 30u, 30u }, { 31u, 31u }, { 29u, 27u },
+    },
+    .UsePmgr2Psd = TRUE,
+    .PsdOffset = 0x3300u,
+};
 
 /* T8142 (J813 / M5): single encoder, ave_coproc_v40, 9003.78.0 / 26A428 */
 static const AVE_ENGINE_PROFILE g_AveProfT8142 = {
@@ -112,7 +149,7 @@ static const AVE_ENGINE_PROFILE g_AveProfT8142 = {
     .CoprocSize = 0x800000u,
     .Regs = &g_AveCoprocV40,
     .VcbarMask = ~0ULL,
-    .RestoreDataFirst = FALSE,
+    .RestoreDataFirst = TRUE,
     .LfsRefScale = 2u,
     .FallbackTextPhys = 0x10000C8C000ULL,
     .FallbackTextSize = 0x14C000u,
@@ -220,12 +257,16 @@ static const AVE_ENGINE_PROFILE g_AveProfT6031[2] = {
 #define AVE_DART_TCR_BASE              0x1000u
 #define AVE_DART_TCR_TRANSLATE         (1u << 0)
 #define AVE_DART_TCR_FOUR_LEVEL        (1u << 3)
+#define AVE_DART_TCR_REMAP_EN          (1u << 7)
 #define AVE_DART_TTBR_BASE             0x1400u
 #define AVE_DART_TTBR_VALID            (1u << 0)
 #define AVE_DART_V2_EXCEPTION0         0x4000u
 #define AVE_DART_V2_ERR_SID_STATUS(s)  (0x4100u + 4u * (s))
 #define AVE_DART_V2_ERR_ADDR_LO(s)     (0x4500u + 8u * (s))
 #define AVE_DART_V2_ERR_ADDR_HI(s)     (0x4504u + 8u * (s))
+#define AVE_DART_GEN3_ERR_SID_STATUS(s) (0x8000u + 0x40u * (s))
+#define AVE_DART_GEN3_ERR_ADDR_LO(s)    (0x8008u + 0x40u * (s))
+#define AVE_DART_GEN3_ERR_ADDR_HI(s)    (0x800cu + 0x40u * (s))
 
 #define AVE_PAGE_SHIFT                 14u
 #define AVE_PAGE_SIZE                  16384u
@@ -436,6 +477,8 @@ struct _AVE_DEVICE_STATE {
 
     /* Mapped MMIO apertures */
     PUCHAR Pmgr;
+    PUCHAR Pmgr0;
+    PUCHAR PmgrSub;
     PUCHAR Dart0;
     PUCHAR Dart1;
     PUCHAR Mbox;
@@ -476,6 +519,7 @@ struct _AVE_DEVICE_STATE {
     AVE_DMA_BUF Heap;
 
     /* Firmware runtime state */
+    BOOLEAN Powered;
     BOOLEAN Ready;
     BOOLEAN Verified;
     uint32_t FwState;
@@ -684,9 +728,91 @@ AveF64(_In_ uint64_t Num, _In_ uint64_t Den)
 
 /* --------------------------------------------------------- Live EL2 ADT Parser */
 
+#define AVE_J804_MEDIA_CAPS_CALL 0x4A384D4544434150ULL /* "J8MEDCAP" */
+#define AVE_J804_MEDIA_CAPS_ACK  0x4A384D45444F4BULL   /* "J8MEDOK\0" */
+#define AVE_J804_MEDIA_CAP_AVE   (1ULL << 6)
+#define AVE_J804_HANDOFF_PA      0xF7003C000ULL
+#define AVE_J804_HANDOFF_SIZE    0x4000u
+#define AVE_J804_HANDOFF_MAGIC   0x4556384Au /* "J8VE" */
+#define AVE_J804_TLBI_CALL       0x415645544C420001ULL /* "AVETLB\0\1" */
+#define AVE_J804_TLBI_ACK        0x415645544C424F4BULL /* "AVETLBOK" */
+
+#pragma pack(push, 1)
+typedef struct _AVE_J804_HANDOFF {
+    uint32_t Magic;
+    uint32_t Version;
+    uint32_t ChipId;
+    uint32_t Flags;
+    uint64_t TextPhys;
+    uint64_t TextIova;
+    uint32_t TextSize;
+    uint32_t TextCrc32;
+    uint64_t DataPhys;
+    uint64_t DataIova;
+    uint32_t DataSize;
+    uint32_t Reserved0;
+    uint64_t PsdPa;
+    uint64_t DartPa;
+    uint64_t MboxPa;
+    uint64_t CoprocPa;
+    uint32_t CoprocSize;
+    uint32_t Reserved1;
+    uint64_t CodecPa;
+    uint64_t TlbiHvcCall;
+} AVE_J804_HANDOFF;
+#pragma pack(pop)
+
+static BOOLEAN
+AveQueryJ804MediaCap(VOID)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONGLONG x0 __asm__("x0") = AVE_J804_MEDIA_CAPS_CALL;
+    register ULONGLONG x1 __asm__("x1") = 0ULL;
+    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
+    return (x0 == AVE_J804_MEDIA_CAPS_ACK && (x1 & AVE_J804_MEDIA_CAP_AVE) != 0ULL)
+               ? TRUE : FALSE;
+#else
+    return FALSE;
+#endif
+}
+
+static void
+AveInvokeGen3TlbiHvc(_In_ uint32_t Sid)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONGLONG x0 __asm__("x0") = AVE_J804_TLBI_CALL;
+    register ULONGLONG x1 __asm__("x1") = (ULONGLONG)Sid;
+    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
+    (void)x0;
+    (void)x1;
+#else
+    UNREFERENCED_PARAMETER(Sid);
+#endif
+}
+
+static BOOLEAN
+AveReadJ804Handoff(_Out_ AVE_J804_HANDOFF *Out)
+{
+    RtlZeroMemory(Out, sizeof(*Out));
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)AVE_J804_HANDOFF_PA;
+    PVOID va = MmMapIoSpaceEx(pa, AVE_J804_HANDOFF_SIZE, PAGE_READONLY);
+    if (!va)
+        return FALSE;
+    RtlCopyMemory(Out, va, sizeof(*Out));
+    MmUnmapIoSpace(va, AVE_J804_HANDOFF_SIZE);
+    return (Out->Magic == AVE_J804_HANDOFF_MAGIC && Out->Version >= 1u &&
+            Out->TextPhys != 0ULL && Out->TextSize != 0u &&
+            Out->DataPhys != 0ULL && Out->DataSize != 0u)
+               ? TRUE : FALSE;
+}
+
 static uint32_t
 AveDetectSocFromAdt(VOID)
 {
+    if (AveQueryJ804MediaCap())
+        return 0x8152u;
+
     PHYSICAL_ADDRESS pa;
     pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
     const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, APPLE_ADT_PROBE_BYTES, MmCached);
@@ -746,8 +872,64 @@ AvePmgrSetMode(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint32_t Off, _In_ uint8_t Mo
 }
 
 static NTSTATUS
+AvePmgr2PsdSetState(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint32_t TargetState)
+{
+    uint32_t base = Dev->Prof->PsdOffset;
+    if (AveRead32(Dev->Pmgr, base + 0x80u) == TargetState)
+        return STATUS_SUCCESS;
+    AveWrite32(Dev->Pmgr, base + 0x90u, TargetState);
+    for (uint32_t ms = 0; ms < 1000u; ++ms) {
+        if ((AveRead32(Dev->Pmgr, base + 0xBCu) & 1u) != 0u &&
+            AveRead32(Dev->Pmgr, base + 0x80u) == TargetState)
+            return STATUS_SUCCESS;
+        if (ms < 5u)
+            KeStallExecutionProcessor(200);
+        else
+            AveDelayMs(1u);
+    }
+    return STATUS_DEVICE_POWER_FAILURE;
+}
+
+static NTSTATUS
+AvePmgrSetModeAt(_In_ PUCHAR Base, _In_ uint32_t Off, _In_ uint8_t Mode)
+{
+    uint32_t old = AveRead32(Base, Off);
+    uint32_t next = apple_pmgr_set_mode_value(old, Mode);
+    AveWrite32(Base, Off, next);
+    for (uint32_t t = 0; t < APPLE_PMGR_POLL_TIMEOUT; ++t) {
+        if (apple_pmgr_mode_reached(AveRead32(Base, Off), Mode))
+            return STATUS_SUCCESS;
+        KeStallExecutionProcessor(1);
+    }
+    return STATUS_DEVICE_POWER_FAILURE;
+}
+
+static NTSTATUS
 AvePmgrPowerOn(_Inout_ AVE_DEVICE_STATE *Dev)
 {
+    if (Dev->Prof->UsePmgr2Psd) {
+        NTSTATUS st = AvePmgr2PsdSetState(Dev, 2u);
+        if (!NT_SUCCESS(st))
+            return st;
+        /* T8152 VENC domains under PSD #51: VENC_SYS (0x300700760), VENC_HME (0x300700a20),
+         * and VENC_FE/ME/MD_INTRA/MD_INTER (0x300708000+0x00/20/40/60). */
+        if (Dev->Pmgr0) {
+            st = AvePmgrSetModeAt(Dev->Pmgr0, 0x0A20u, APPLE_PMGR_PS_ACTIVE);
+            if (!NT_SUCCESS(st))
+                return st;
+        }
+        if (Dev->PmgrSub) {
+            static const uint32_t kSubOffs[4] = { 0x00u, 0x20u, 0x40u, 0x60u };
+            for (uint32_t i = 0; i < 4u; ++i) {
+                st = AvePmgrSetModeAt(Dev->PmgrSub, kSubOffs[i], APPLE_PMGR_PS_ACTIVE);
+                if (!NT_SUCCESS(st))
+                    return st;
+            }
+        }
+        KeStallExecutionProcessor(100);
+        Dev->Powered = TRUE;
+        return STATUS_SUCCESS;
+    }
     for (uint32_t i = 0; i < Dev->Prof->FabricParentCount; ++i) {
         NTSTATUS st = AvePmgrSetMode(Dev, Dev->Prof->FabricParents[i], APPLE_PMGR_PS_ACTIVE);
         if (!NT_SUCCESS(st))
@@ -759,12 +941,32 @@ AvePmgrPowerOn(_Inout_ AVE_DEVICE_STATE *Dev)
             return st;
     }
     KeStallExecutionProcessor(100);
+    Dev->Powered = TRUE;
     return STATUS_SUCCESS;
 }
 
 static void
 AvePmgrPowerOff(_Inout_ AVE_DEVICE_STATE *Dev)
 {
+    if (Dev->Prof->UsePmgr2Psd) {
+        if (Dev->PmgrSub) {
+            static const uint32_t kSubOffs[4] = { 0x60u, 0x40u, 0x20u, 0x00u };
+            for (uint32_t i = 0; i < 4u; ++i)
+                (void)AvePmgrSetModeAt(Dev->PmgrSub, kSubOffs[i], APPLE_PMGR_PS_PWRGATE);
+        }
+        if (Dev->Pmgr0)
+            (void)AvePmgrSetModeAt(Dev->Pmgr0, 0x0A20u, APPLE_PMGR_PS_PWRGATE);
+        /* Cycle PSD #51 off for a clean ASC cold reset, rolling back to 2u on timeout
+         * so an off request is never left latched. */
+        if (!NT_SUCCESS(AvePmgr2PsdSetState(Dev, 6u))) {
+            (void)AvePmgr2PsdSetState(Dev, 2u);
+        } else {
+            Dev->Powered = FALSE;
+        }
+        KeStallExecutionProcessor(2000);
+        return;
+    }
+    Dev->Powered = FALSE;
     /* Never power-gate shared fabric parents; only power-cycle dedicated VENC domains. */
     for (int i = 5; i >= 0; --i) {
         (void)AvePmgrSetMode(Dev, Dev->Prof->PmgrDomains[i], APPLE_PMGR_PS_PWRGATE);
@@ -874,6 +1076,11 @@ AveDartFlushAllLocked(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
+    if (Dev->DartVersion >= 0x0300u) {
+        /* Gen3 DART (T8152): +0x80 is translation query, not TLBI; use EL2 TLBI HVC for all 16 SIDs. */
+        AveInvokeGen3TlbiHvc(0xFFFFu);
+        return;
+    }
     if (Dev->Dart0)
         AveDartFlushOne(Dev->Dart0, Dev->DartVersion);
     if (Dev->Dart1)
@@ -899,19 +1106,61 @@ AveDartCaptureOne(_In_ PUCHAR Dart, _In_ uint32_t Version, _In_ uint32_t DartIdx
     if (Version >= 0x0202u) {
         uint32_t pending = AveRead32(Dart, AVE_DART_V2_EXCEPTION0);
         if (pending != 0u) {
-            for (uint32_t sid = 0; sid < 32u; ++sid) {
+            uint32_t maxSid = (Version >= 0x0300u) ? 16u : 32u;
+            for (uint32_t sid = 0; sid < maxSid; ++sid) {
                 if ((pending & (1u << sid)) == 0u)
                     continue;
-                uint32_t st = AveRead32(Dart, AVE_DART_V2_ERR_SID_STATUS(sid));
-                uint64_t lo = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_LO(sid));
-                uint64_t hi = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_HI(sid));
+                uint32_t st = 0u;
+                uint64_t lo = 0ULL;
+                uint64_t hi = 0ULL;
+                uint32_t stOff = 0u;
+                if (Version >= 0x0300u) {
+                    /* Probe Gen3 per-SID exception banks in order of known strides. */
+                    static const uint32_t kStrides[3] = { 0x40u, 0x100u, 0x400u };
+                    uint32_t v2Off = AVE_DART_V2_ERR_SID_STATUS(sid);
+                    uint32_t v2St = AveRead32(Dart, v2Off);
+                    if (v2St != 0u) {
+                        st = v2St;
+                        stOff = v2Off;
+                        lo = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_LO(sid));
+                        hi = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_HI(sid));
+                    } else {
+                        for (uint32_t k = 0; k < 3u; ++k) {
+                            uint32_t base = 0x8000u + kStrides[k] * sid;
+                            if (base + 0x10u > 0xC000u)
+                                continue;
+                            uint32_t g3St = AveRead32(Dart, base);
+                            if (g3St != 0u) {
+                                st = g3St;
+                                stOff = base;
+                                lo = AveRead32(Dart, base + 0x08u);
+                                hi = AveRead32(Dart, base + 0x0cu);
+                                break;
+                            }
+                        }
+                    }
+                    if (st == 0u)
+                        continue;
+                } else {
+                    stOff = AVE_DART_V2_ERR_SID_STATUS(sid);
+                    st = AveRead32(Dart, stOff);
+                    lo = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_LO(sid));
+                    hi = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_HI(sid));
+                }
                 *OutErr = (st & 0x00ffffffu) | (sid << 24) | (DartIdx << 30) | 0x80000000u;
                 *OutAddr = lo | (hi << 32);
-                AveWrite32(Dart, AVE_DART_V2_ERR_SID_STATUS(sid), st);
+                AveWrite32(Dart, stOff, st);
                 Dev->LastDartError = *OutErr;
                 Dev->LastDartFaultAddr = *OutAddr;
                 return;
             }
+            /* Fallback: report raw +0x4000 pending mask and clear it */
+            *OutErr = (pending & 0x00ffffffu) | (DartIdx << 30) | 0x80000000u;
+            *OutAddr = AveRead32(Dart, 0x4060u);
+            AveWrite32(Dart, AVE_DART_V2_EXCEPTION0, pending);
+            Dev->LastDartError = *OutErr;
+            Dev->LastDartFaultAddr = *OutAddr;
+            return;
         }
     }
 }
@@ -1087,7 +1336,7 @@ AveDartUnmapLocked(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint6
 static void
 AveDartProgramOne(_In_ PUCHAR Dart, _In_ uint32_t NumSids,
                   _In_ uint64_t RootPhys, _In_ BOOLEAN FourLevel,
-                  _In_ BOOLEAN DisableFirst)
+                  _In_ BOOLEAN DisableFirst, _In_ BOOLEAN AllSids)
 {
     static const uint32_t sids[2] = { AVE_DART_SID0, AVE_DART_SID12 };
     uint32_t ttbr = (uint32_t)((RootPhys >> AVE_PAGE_SHIFT) << 2) | AVE_DART_TTBR_VALID;
@@ -1107,18 +1356,34 @@ AveDartProgramOne(_In_ PUCHAR Dart, _In_ uint32_t NumSids,
         }
         KeMemoryBarrier();
     }
-    for (uint32_t k = 0; k < 2u; ++k) {
-        uint32_t sid = sids[k];
-        AveWrite32(Dart, AVE_DART_TTBR_BASE + sid * 4u, ttbr);
-        AveWrite32(Dart, AVE_DART_TCR_BASE + sid * 4u, tcr);
+    if (AllSids) {
+        /* Gen3 dart-ave (remap = 1 in ADT): SID 0 holds TTBR + TCR=TRANSLATE|FOUR_LEVEL,
+         * and SIDs 1..15 remap to SID 0 via TCR_REMAP_EN (BIT 7), TTBR = 0. */
+        uint32_t count = (NumSids <= 16u) ? NumSids : 16u;
+        uint32_t mask = (count == 32u) ? 0xffffffffu : ((1u << count) - 1u);
+        AveWrite32(Dart, AVE_DART_TTBR_BASE + 0u, ttbr);
+        AveWrite32(Dart, AVE_DART_TCR_BASE + 0u, tcr);
+        for (uint32_t sid = 1u; sid < count; ++sid) {
+            AveWrite32(Dart, AVE_DART_TTBR_BASE + sid * 4u, 0u);
+            AveWrite32(Dart, AVE_DART_TCR_BASE + sid * 4u, AVE_DART_TCR_REMAP_EN);
+        }
+        KeMemoryBarrier();
+        AveWrite32(Dart, AVE_DART_STREAM_ENABLE, mask);
+    } else {
+        for (uint32_t k = 0; k < 2u; ++k) {
+            uint32_t sid = sids[k];
+            AveWrite32(Dart, AVE_DART_TTBR_BASE + sid * 4u, ttbr);
+            AveWrite32(Dart, AVE_DART_TCR_BASE + sid * 4u, tcr);
+        }
+        KeMemoryBarrier();
+        AveWrite32(Dart, AVE_DART_STREAM_ENABLE, AVE_DART_SID_MASK);
     }
-    KeMemoryBarrier();
-    AveWrite32(Dart, AVE_DART_STREAM_ENABLE, AVE_DART_SID_MASK);
 }
 
 static NTSTATUS
 AveDartAuditOne(_In_ PUCHAR Dart, _In_ uint32_t NumSids,
-                _In_ uint64_t ExpectedRootPhys, _In_ BOOLEAN FourLevel)
+                _In_ uint64_t ExpectedRootPhys, _In_ BOOLEAN FourLevel,
+                _In_ BOOLEAN AllSids)
 {
     uint32_t expectTtbr = (uint32_t)((ExpectedRootPhys >> AVE_PAGE_SHIFT) << 2) | AVE_DART_TTBR_VALID;
     uint32_t expectTcr = AVE_DART_TCR_TRANSLATE | (FourLevel ? AVE_DART_TCR_FOUR_LEVEL : 0u);
@@ -1126,10 +1391,15 @@ AveDartAuditOne(_In_ PUCHAR Dart, _In_ uint32_t NumSids,
     for (uint32_t sid = 0; sid < NumSids; ++sid) {
         uint32_t tcr = AveRead32(Dart, AVE_DART_TCR_BASE + sid * 4u);
         uint32_t ttbr = AveRead32(Dart, AVE_DART_TTBR_BASE + sid * 4u);
-        BOOLEAN isOurs = (sid == AVE_DART_SID0 || sid == AVE_DART_SID12);
+        BOOLEAN isOurs = AllSids ? (sid < 16u) : (sid == AVE_DART_SID0 || sid == AVE_DART_SID12);
         if (isOurs) {
-            if (tcr != expectTcr || ttbr != expectTtbr)
-                return STATUS_ACCESS_DENIED;
+            if (AllSids && sid > 0u) {
+                if (tcr != AVE_DART_TCR_REMAP_EN || ttbr != 0u)
+                    return STATUS_ACCESS_DENIED;
+            } else {
+                if (tcr != expectTcr || ttbr != expectTtbr)
+                    return STATUS_ACCESS_DENIED;
+            }
         } else {
             /* Any bypass or foreign translation on another stream is strictly forbidden. */
             if (tcr != 0u)
@@ -1142,21 +1412,26 @@ AveDartAuditOne(_In_ PUCHAR Dart, _In_ uint32_t NumSids,
 static NTSTATUS
 AveDartAuditLocked(_In_ AVE_DEVICE_STATE *Dev)
 {
-    if (!Dev->Dart0 || !Dev->Dart1 || !Dev->DartRootPhys || Dev->DartNumSids == 0u)
+    BOOLEAN allSids = (Dev->DartVersion >= 0x0300u);
+    if (!Dev->Dart0 || (Dev->Prof->Dart1Base != 0ULL && !Dev->Dart1) ||
+        !Dev->DartRootPhys || Dev->DartNumSids == 0u)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    NTSTATUS st = AveDartAuditOne(Dev->Dart0, Dev->DartNumSids, Dev->DartRootPhys, Dev->DartFourLevel);
+    NTSTATUS st = AveDartAuditOne(Dev->Dart0, Dev->DartNumSids, Dev->DartRootPhys, Dev->DartFourLevel, allSids);
     if (!NT_SUCCESS(st))
         return st;
-    return AveDartAuditOne(Dev->Dart1, Dev->DartNumSids, Dev->DartRootPhys, Dev->DartFourLevel);
+    if (Dev->Dart1)
+        return AveDartAuditOne(Dev->Dart1, Dev->DartNumSids, Dev->DartRootPhys, Dev->DartFourLevel, allSids);
+    return STATUS_SUCCESS;
 }
 
 static void
 AveDartAttachTableLocked(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint64_t RootPhys, _In_ BOOLEAN DisableFirst)
 {
+    BOOLEAN allSids = (Dev->DartVersion >= 0x0300u);
     if (Dev->Dart0)
-        AveDartProgramOne(Dev->Dart0, Dev->DartNumSids, RootPhys, Dev->DartFourLevel, DisableFirst);
+        AveDartProgramOne(Dev->Dart0, Dev->DartNumSids, RootPhys, Dev->DartFourLevel, DisableFirst, allSids);
     if (Dev->Dart1)
-        AveDartProgramOne(Dev->Dart1, Dev->DartNumSids, RootPhys, Dev->DartFourLevel, DisableFirst);
+        AveDartProgramOne(Dev->Dart1, Dev->DartNumSids, RootPhys, Dev->DartFourLevel, DisableFirst, allSids);
     AveDartFlushAllLocked(Dev);
 }
 
@@ -1994,6 +2269,8 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
                     _In_ uint32_t BootDevId,
                     _In_ uint32_t DevType)
 {
+    if (!Dev->Powered)
+        return STATUS_DEVICE_POWER_FAILURE;
     Dev->BootStage = 1u;
     Dev->BootDeviceId = BootDevId;
     Dev->DeviceType = DevType;
@@ -2225,27 +2502,39 @@ AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
         (void)AveCmdHalt(Dev);
         AveDelayMs(25u);
     }
-    if (Dev->Coproc) {
+    if (Dev->Powered && Dev->Coproc) {
         AveWrite32(Dev->Coproc, Dev->Prof->Regs->Ctrl, 0u);
         KeMemoryBarrier();
     }
-    /* Park DART0/1 to empty fault-only root while draining, then power-cycle VENC PMGR */
+    /* Park DART0/1 (or disable all streams on Gen3/PSD #51) while draining, then power-cycle VENC */
     ExAcquireFastMutex(&Dev->DartLock);
-    if (Dev->DartEmptyRootPhys)
-        AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
+    if (Dev->Powered) {
+        if (Dev->Prof->UsePmgr2Psd && Dev->Dart0) {
+            AveWrite32(Dev->Dart0, AVE_DART_STREAM_DISABLE, 0xffffffffu);
+            KeMemoryBarrier();
+            for (uint32_t sid = 0; sid < Dev->DartNumSids; ++sid) {
+                AveWrite32(Dev->Dart0, AVE_DART_TCR_BASE + sid * 4u, 0u);
+                AveWrite32(Dev->Dart0, AVE_DART_TTBR_BASE + sid * 4u, 0u);
+            }
+            KeMemoryBarrier();
+            AveDartFlushAllLocked(Dev);
+        } else if (Dev->DartEmptyRootPhys) {
+            AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
+        }
+    }
     ExReleaseFastMutex(&Dev->DartLock);
     AveDelayMs(5u);
 
     AvePmgrPowerOff(Dev);
     /* Restore pristine __DATA while VENC is powered off so unload/reload always sees clean FW data */
     (void)AveRestorePristineData(Dev);
-    (void)AvePmgrPowerOn(Dev);
-
-    /* Re-attach normal DART tables after VENC power cycle */
-    ExAcquireFastMutex(&Dev->DartLock);
-    if (Dev->DartRootPhys)
-        AveDartAttachTableLocked(Dev, Dev->DartRootPhys, TRUE);
-    ExReleaseFastMutex(&Dev->DartLock);
+    if (NT_SUCCESS(AvePmgrPowerOn(Dev))) {
+        /* Re-attach normal DART tables after VENC power cycle */
+        ExAcquireFastMutex(&Dev->DartLock);
+        if (Dev->DartRootPhys)
+            AveDartAttachTableLocked(Dev, Dev->DartRootPhys, TRUE);
+        ExReleaseFastMutex(&Dev->DartLock);
+    }
 
     Dev->FwState = APPLE_AVE_FW_OFF;
     Dev->Ready = FALSE;
@@ -3560,12 +3849,12 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             out->DataCrc32 = eng->DataCrc32;
             for (uint32_t i = 0; i < 4u; ++i)
                 out->Hello[i] = eng->Hello[i];
-            if (eng->Coproc) {
+            if (eng->Powered && eng->Coproc) {
                 out->CoprocCtrl = AveRead32(eng->Coproc, eng->Prof->Regs->Ctrl);
                 out->CoprocStatus = AveRead32(eng->Coproc, eng->Prof->Regs->Status);
             }
             out->BootArgAfter = eng->BootArgAfter;
-            if (eng->Mbox)
+            if (eng->Powered && eng->Mbox)
                 out->MboxStatus = AveRead32(eng->Mbox, AVE_MBOX_STATUS);
             out->DartVersion = eng->DartVersion;
             out->DartVaWidth = eng->DartVaWidth;
@@ -3576,7 +3865,8 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             out->LastError = eng->LastError;
             uint32_t derr = 0;
             uint64_t daddr = 0;
-            AveDartCaptureFault(eng, &derr, &daddr);
+            if (eng->Powered)
+                AveDartCaptureFault(eng, &derr, &daddr);
             out->LastDartError = eng->LastDartError;
             out->LastDartFaultAddr = eng->LastDartFaultAddr;
             out->Vcbar = eng->Vcbar;
@@ -3586,6 +3876,27 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             out->ColdBoots = eng->ColdBoots;
             out->ActiveSessions = eng->ActiveSessions;
             AveCaptureFwLogTail(eng, out->FwLogTail);
+            if (eng->LastReplyStatus != 0u) {
+                static const char kHex[] = "0123456789abcdef";
+                char tag[48];
+                size_t k = 0;
+                const char *p = " [REP op=";
+                while (*p) tag[k++] = *p++;
+                tag[k++] = kHex[(eng->LastReplyOp >> 4) & 0xfu];
+                tag[k++] = kHex[eng->LastReplyOp & 0xfu];
+                p = " st=0x";
+                while (*p) tag[k++] = *p++;
+                for (int sh = 28; sh >= 0; sh -= 4)
+                    tag[k++] = kHex[(eng->LastReplyStatus >> sh) & 0xfu];
+                tag[k++] = ']';
+                tag[k] = '\0';
+                size_t cur = 0;
+                while (cur < sizeof(out->FwLogTail) - 1u && out->FwLogTail[cur] != '\0')
+                    cur++;
+                for (size_t i = 0; i < k && cur + 1u < sizeof(out->FwLogTail); ++i)
+                    out->FwLogTail[cur++] = tag[i];
+                out->FwLogTail[cur] = '\0';
+            }
             ExReleaseFastMutex(&eng->HwLock);
             status = STATUS_SUCCESS;
             info = sizeof(AVE_CAPS_OUT);
@@ -3728,6 +4039,8 @@ AveCleanupHardware(_Inout_ AVE_DEVICE_STATE *Dev)
         if (Dev->Mbox) { MmUnmapIoSpace(Dev->Mbox, p->MboxSize); Dev->Mbox = NULL; }
         if (Dev->Dart1) { MmUnmapIoSpace(Dev->Dart1, p->DartSize); Dev->Dart1 = NULL; }
         if (Dev->Dart0) { MmUnmapIoSpace(Dev->Dart0, p->DartSize); Dev->Dart0 = NULL; }
+        if (Dev->PmgrSub) { MmUnmapIoSpace(Dev->PmgrSub, 0x4000u); Dev->PmgrSub = NULL; }
+        if (Dev->Pmgr0) { MmUnmapIoSpace(Dev->Pmgr0, 0x4000u); Dev->Pmgr0 = NULL; }
         if (Dev->Pmgr) { MmUnmapIoSpace(Dev->Pmgr, p->PmgrSize); Dev->Pmgr = NULL; }
     }
 }
@@ -3775,33 +4088,50 @@ AveUnload(_In_ PDRIVER_OBJECT DriverObject)
 static NTSTATUS
 AveSnapshotPreloadedFw(_Inout_ AVE_DEVICE_STATE *Dev)
 {
-    AVE_ADT_SEG_INFO seg;
-    if (AveLookupAdtSegments(Dev->Prof->SocId, Dev->Prof->AdtNodeName, &seg)) {
-        Dev->TextPhys = seg.TextPhys;
-        Dev->TextSize = seg.TextSize;
-        Dev->DataPhys = seg.DataPhys;
-        Dev->DataSize = seg.DataSize;
-    } else if (Dev->Prof->FallbackTextPhys != 0ULL && Dev->Prof->FallbackTextSize != 0u) {
-        Dev->TextPhys = Dev->Prof->FallbackTextPhys;
-        Dev->TextSize = Dev->Prof->FallbackTextSize;
-        Dev->DataPhys = Dev->Prof->FallbackDataPhys;
-        Dev->DataSize = Dev->Prof->FallbackDataSize;
+    PHYSICAL_ADDRESS pa;
+    BOOLEAN crcFromHandoff = FALSE;
+
+    if (Dev->Prof->SocId == 0x8152u) {
+        AVE_J804_HANDOFF ho;
+        if (!AveReadJ804Handoff(&ho))
+            return STATUS_DEVICE_DOES_NOT_EXIST;
+        Dev->TextPhys = ho.TextPhys;
+        Dev->TextSize = ho.TextSize;
+        Dev->DataPhys = ho.DataPhys;
+        Dev->DataSize = ho.DataSize;
+        Dev->TextCrc32 = ho.TextCrc32;
+        crcFromHandoff = TRUE;
     } else {
-        return STATUS_DEVICE_DOES_NOT_EXIST;
+        AVE_ADT_SEG_INFO seg;
+        if (AveLookupAdtSegments(Dev->Prof->SocId, Dev->Prof->AdtNodeName, &seg)) {
+            Dev->TextPhys = seg.TextPhys;
+            Dev->TextSize = seg.TextSize;
+            Dev->DataPhys = seg.DataPhys;
+            Dev->DataSize = seg.DataSize;
+        } else if (Dev->Prof->FallbackTextPhys != 0ULL && Dev->Prof->FallbackTextSize != 0u) {
+            Dev->TextPhys = Dev->Prof->FallbackTextPhys;
+            Dev->TextSize = Dev->Prof->FallbackTextSize;
+            Dev->DataPhys = Dev->Prof->FallbackDataPhys;
+            Dev->DataSize = Dev->Prof->FallbackDataSize;
+        } else {
+            return STATUS_DEVICE_DOES_NOT_EXIST;
+        }
     }
 
-    /* Compute __TEXT CRC32 (and check known 26B123 vs 9003.78.0 builds) */
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)Dev->TextPhys;
-    PVOID tva = MmMapIoSpace(pa, Dev->TextSize, MmCached);
-    if (!tva)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    Dev->TextCrc32 = AveCrc32((const uint8_t *)tva, Dev->TextSize);
-    MmUnmapIoSpace(tva, Dev->TextSize);
+    if (!crcFromHandoff) {
+        /* Compute __TEXT CRC32 (and check known 26B123 vs 9003.78.0 builds) */
+        pa.QuadPart = (LONGLONG)Dev->TextPhys;
+        PVOID tva = MmMapIoSpace(pa, Dev->TextSize, MmCached);
+        if (!tva)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        Dev->TextCrc32 = AveCrc32((const uint8_t *)tva, Dev->TextSize);
+        MmUnmapIoSpace(tva, Dev->TextSize);
+    }
 
     if (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T6031_26B123 ||
         Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8122_26B123 ||
-        Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8132_26B123) {
+        Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8132_26B123 ||
+        Dev->Prof->SocId == 0x8152u) {
         Dev->LayoutId = APPLE_AVE_LAYOUT_26B123;
     } else if (Dev->Prof->SocId == 0x6031u &&
                (Dev->TextSize == 0x154000u || Dev->TextSize == 0x134000u)) {
@@ -3842,16 +4172,27 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
 
     pa.QuadPart = (LONGLONG)p->PmgrBase;
     Dev->Pmgr = (PUCHAR)MmMapIoSpace(pa, p->PmgrSize, MmNonCached);
+    if (p->UsePmgr2Psd) {
+        pa.QuadPart = (LONGLONG)0x300700000ULL;
+        Dev->Pmgr0 = (PUCHAR)MmMapIoSpace(pa, 0x4000u, MmNonCached);
+        pa.QuadPart = (LONGLONG)0x300708000ULL;
+        Dev->PmgrSub = (PUCHAR)MmMapIoSpace(pa, 0x4000u, MmNonCached);
+    }
     pa.QuadPart = (LONGLONG)p->Dart0Base;
     Dev->Dart0 = (PUCHAR)MmMapIoSpace(pa, p->DartSize, MmNonCached);
-    pa.QuadPart = (LONGLONG)p->Dart1Base;
-    Dev->Dart1 = (PUCHAR)MmMapIoSpace(pa, p->DartSize, MmNonCached);
+    if (p->Dart1Base != 0ULL) {
+        pa.QuadPart = (LONGLONG)p->Dart1Base;
+        Dev->Dart1 = (PUCHAR)MmMapIoSpace(pa, p->DartSize, MmNonCached);
+    } else {
+        Dev->Dart1 = NULL;
+    }
     pa.QuadPart = (LONGLONG)p->MboxBase;
     Dev->Mbox = (PUCHAR)MmMapIoSpace(pa, p->MboxSize, MmNonCached);
     pa.QuadPart = (LONGLONG)p->CoprocBase;
     Dev->Coproc = (PUCHAR)MmMapIoSpace(pa, p->CoprocSize, MmNonCached);
 
-    if (!Dev->Pmgr || !Dev->Dart0 || !Dev->Dart1 || !Dev->Mbox || !Dev->Coproc) {
+    if (!Dev->Pmgr || !Dev->Dart0 || (p->Dart1Base != 0ULL && !Dev->Dart1) ||
+        !Dev->Mbox || !Dev->Coproc) {
         Dev->LastError = (uint32_t)STATUS_INSUFFICIENT_RESOURCES;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -3885,8 +4226,9 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     uint32_t numProfiles = (g_AveMgr.SocId == 0x6031u) ? 2u : 1u;
 
     for (uint32_t i = 0; i < numProfiles; ++i) {
-        const AVE_ENGINE_PROFILE *prof = (g_AveMgr.SocId == 0x6031u)
-            ? &g_AveProfT6031[i] : &g_AveProfT8142;
+        const AVE_ENGINE_PROFILE *prof = (g_AveMgr.SocId == 0x8152u)
+            ? &g_AveProfT8152
+            : ((g_AveMgr.SocId == 0x6031u) ? &g_AveProfT6031[i] : &g_AveProfT8142);
 
         /* On T6031, skip ave1 cleanly if iBoot did not preload it. */
         if (i > 0u) {

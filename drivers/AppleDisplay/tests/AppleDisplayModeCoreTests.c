@@ -225,6 +225,17 @@ static void test_fb_validate(void)
     check(!asi_disp_fb_is_j414s_native(3024, 1964, 12160), "padded not native");
     check(!asi_disp_fb_is_j414s_native(3456, 2234, 13824),
           "j416 geometry not native");
+
+    check(asi_disp_fb_is_j815_native(2880, 1864, 11520), "j815 native match");
+    check(!asi_disp_fb_is_j815_native(2560, 1664, 10240), "j813 not j815");
+    check(!asi_disp_fb_is_j815_native(2880, 1864, 11584), "j815 padded stride");
+    {
+        struct asi_disp_timing t;
+        check(asi_disp_timing_j815_fixed(60, &t) == ASI_DISP_OK, "j815 60 Hz");
+        check(t.hactive == 2880u && t.vactive == 1864u, "j815 active size");
+        check(asi_disp_timing_j815_fixed(120, &t) == ASI_DISP_ERR_RANGE,
+              "j815 rejects 120 Hz");
+    }
 }
 
 int main(void)

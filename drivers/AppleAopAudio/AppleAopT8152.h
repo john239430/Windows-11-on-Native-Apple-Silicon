@@ -101,13 +101,14 @@ typedef struct _NTASI_T8152_AOP_SERVICE {
     BOOLEAN IsOutput;
 } NTASI_T8152_AOP_SERVICE, *PNTASI_T8152_AOP_SERVICE;
 
-#define NTASI_T8152_AFK_SLOT_COUNT 15u /* endpoints 0x20..0x2E */
+#define NTASI_T8152_AFK_SLOT_COUNT 17u /* endpoints 0x20..0x30 */
 
 typedef struct _NTASI_T8152_AFK_SLOT {
     struct ntasi_aop_afk_endpoint Ep;
     PUCHAR    SharedVa;
     ULONGLONG SharedDva;
     ULONG     SharedLen;
+    UCHAR     SubVersion;
     BOOLEAN   Started;
 } NTASI_T8152_AFK_SLOT, *PNTASI_T8152_AFK_SLOT;
 
@@ -158,6 +159,21 @@ typedef struct _NTASI_AOP_T8152_STATE {
     ULONG              LastReplyRetcode;
     BOOLEAN            LastReplyValid;
     struct ntasi_aop_epic_header LastReplyHdr;
+
+    /* AOP Sensor Broker state (protected by CtrlLock) */
+    WDFDEVICE                     BrokerDevice;
+    NTASI_AOP_SENSOR_SVC_ENTRY    BrokerServices[NTASI_AOP_BROKER_MAX_SERVICES];
+    ULONG                         BrokerServiceCount;
+    NTASI_AOP_SENSOR_REPORT_ENTRY SensorReports[NTASI_AOP_BROKER_MAX_REPORTS];
+    ULONG                         SensorReportHead;
+    ULONG                         SensorReportCount;
+    BOOLEAN                       BrokerReplyReceived;
+    UCHAR                         BrokerReplyEp;
+    USHORT                        BrokerReplySub;
+    ULONG                         BrokerReplyChan;
+    ULONG                         BrokerReplyRc;
+    ULONG                         BrokerReplyExtraLen;
+    UCHAR                         BrokerReplyExtra[NTASI_AOP_BROKER_EPIC_EXTRA_MAX];
 
     /* AOP audio services */
     NTASI_T8152_AOP_SERVICE SvcHpai;
@@ -245,6 +261,14 @@ VOID     AppleAopT8152RecordStreamDiag(PNTASI_AOP_T8152_STATE State,
 
 VOID     AppleAopT8152FillStatusReport(PNTASI_AOP_T8152_STATE State,
                                        PNTASI_AOP_T8152_STATUS_REPORT Report);
+
+NTSTATUS AppleAopT8152SensorGetInfo(PNTASI_AOP_T8152_STATE State,
+                                    PNTASI_AOP_SENSOR_BROKER_INFO OutInfo);
+NTSTATUS AppleAopT8152SensorEpicCall(PNTASI_AOP_T8152_STATE State,
+                                     const NTASI_AOP_SENSOR_EPIC_REQ *Req,
+                                     PNTASI_AOP_SENSOR_EPIC_RESP Resp);
+NTSTATUS AppleAopT8152SensorPollReports(PNTASI_AOP_T8152_STATE State,
+                                        PNTASI_AOP_SENSOR_POLL_OUT Out);
 
 /* ---- AppleAopT8152Acx.c ------------------------------------------------ */
 

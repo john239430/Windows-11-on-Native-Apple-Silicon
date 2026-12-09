@@ -56,6 +56,14 @@ int ntasi_t8152_handoff_validate(const struct j804_audio_handoff *h,
         return NTASI_AOP_ERR_MALFORMED;
     if (h->speaker_config_len > sizeof(h->speaker_config))
         return NTASI_AOP_ERR_MALFORMED;
+    if ((h->flags & J804_AUDIO_FLAG_SENSOR_CAL_VALID) != 0u) {
+        size_t i;
+        for (i = 0u; i < 3u; i++) {
+            if (h->accel_cal[i].len > J804_AOP_CAL_MAX_BYTES ||
+                h->gyro_cal[i].len > J804_AOP_CAL_MAX_BYTES)
+                return NTASI_AOP_ERR_MALFORMED;
+        }
+    }
     return NTASI_AOP_OK;
 }
 

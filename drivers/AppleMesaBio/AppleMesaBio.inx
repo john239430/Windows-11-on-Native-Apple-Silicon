@@ -30,7 +30,7 @@ PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
-AdapterCopyFiles = 11
+AdapterCopyFiles = 11,WinBioPlugIns
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
@@ -48,6 +48,7 @@ AppleMesaBioAdapter.dll = 1,,
 
 [AppleMesaBio_Install.NT]
 CopyFiles = DriverCopyFiles, AdapterCopyFiles
+AddReg = AppleMesaBio_Database_AddReg
 
 [DriverCopyFiles]
 AppleMesaBio.sys
@@ -62,11 +63,16 @@ AppleMesaBioAdapter.dll
 AddReg = AppleMesaBio_Device_AddReg
 
 [AppleMesaBio_Device_AddReg]
-HKR,, "SensorAdapterBinary",  , %AdapterFileName%
-HKR,, "EngineAdapterBinary",  , %AdapterFileName%
-HKR,, "StorageAdapterBinary", , %AdapterFileName%
-HKR,, "DatabaseId",           , %DatabaseId%
-HKR,, "SystemSensor",  0x00010001, 1
+HKR,, "Security", , "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+HKR,, "Exclusive", 0x00010001, 1
+HKR, WinBio\Configurations, "DefaultConfiguration", 0x00010001, 0
+HKR, WinBio\Configurations\0, "SensorMode", 0x00010001, 2
+HKR, WinBio\Configurations\0, "SystemSensor", 0x00010001, 1
+HKR, WinBio\Configurations\0, "AutoWake", 0x00010001, 0
+HKR, WinBio\Configurations\0, "SensorAdapterBinary",  , %AdapterFileName%
+HKR, WinBio\Configurations\0, "EngineAdapterBinary",  , %AdapterFileName%
+HKR, WinBio\Configurations\0, "StorageAdapterBinary", , %AdapterFileName%
+HKR, WinBio\Configurations\0, "DatabaseId",           , %DatabaseId%
 
 [AppleMesaBio_Install.NT.Services]
 AddService = AppleMesaBio, %SPSVCINST_ASSOCSERVICE%, AppleMesaBio_Service
@@ -77,9 +83,13 @@ ServiceType   = 1
 StartType     = 3
 ErrorControl  = 1
 ServiceBinary = %13%\AppleMesaBio.sys
+AddReg        = AppleMesaBio_Service_AddReg
 
-[AppleMesaBio_Install.NT.CoInstallers]
-AddReg = AppleMesaBio_Database_AddReg
+; Stage 1 safe default: strictly read-only xART (XartWrites = 0).
+; Set XartWrites = 1 only when guarded Stage 2 writes are explicitly desired.
+[AppleMesaBio_Service_AddReg]
+HKR, Parameters, "XartWrites",     0x00010001, 0
+HKR, Parameters, "XartGuardLevel", 0x00010001, 1
 
 ; The "database" is the enclave; nothing is stored on disk. AutoCreate/AutoName
 ; are 0 and InitialSize is 0 for exactly that reason — an advanced sensor owns
@@ -90,7 +100,7 @@ HKLM, %DatabaseKey%, "Attributes",       0x00010001, 0x00000001
 HKLM, %DatabaseKey%, "AutoCreate",       0x00010001, 0x00000000
 HKLM, %DatabaseKey%, "AutoName",         0x00010001, 0x00000000
 HKLM, %DatabaseKey%, "InitialSize",      0x00010001, 0x00000000
-HKLM, %DatabaseKey%, "Format",           , "{6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A02}"
+HKLM, %DatabaseKey%, "Format",           , "6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A02"
 HKLM, %DatabaseKey%, "ConnectionString", , ""
 HKLM, %DatabaseKey%, "FilePath",         , ""
 
@@ -100,7 +110,7 @@ ProviderName             = "Aurora Silicon"
 ManufacturerName         = "Aurora Silicon"
 DiskName                 = "Aurora Silicon Apple Touch ID driver"
 AdapterFileName          = "AppleMesaBioAdapter.dll"
-DatabaseId               = "{6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A05}"
+DatabaseId               = "6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A05"
 DatabaseKey              = "SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A05}"
 AppleMesaBio.DeviceDesc  = "Apple Touch ID biometric sensor"
 AppleMesaBio.ServiceDesc = "Apple Touch ID biometric sensor driver"

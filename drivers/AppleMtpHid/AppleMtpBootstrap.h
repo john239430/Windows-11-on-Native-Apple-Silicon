@@ -203,3 +203,56 @@ AppleMtpPrepareFirmwarePayload(
     size_t OutputCapacity,
     size_t *OutputLength
     );
+
+/*
+ * Coordinates concurrent endpoint work-item passes around the unlocked
+ * power-method-2 AFE reset / settle window in AppleMtpSendBootstrapCommand().
+ * Protected by the driver's TransportLock.
+ */
+typedef struct _APPLE_MTP_BOOTSTRAP_SEND_GATE {
+    int InFlight;
+    int RetryNeeded;
+} APPLE_MTP_BOOTSTRAP_SEND_GATE;
+
+void
+AppleMtpBootstrapSendGateInit(
+    APPLE_MTP_BOOTSTRAP_SEND_GATE *Gate
+    );
+
+/*
+ * Returns non-zero if this pass may proceed (sets InFlight = 1).
+ * Checks that no send is already in flight, no COMM command is pending, and
+ * Command is still the endpoint's next expected command BEFORE any GPIO or
+ * settle side effects run.  If another send is in flight, records RetryNeeded
+ * so the active pass re-queues the work item if it exits without sending.
+ */
+int
+AppleMtpBootstrapSendGateTryBegin(
+    APPLE_MTP_BOOTSTRAP_SEND_GATE *Gate,
+    const APPLE_MTP_BOOTSTRAP_CONTEXT *Bootstrap,
+    APPLE_MTP_BOOTSTRAP_COMMAND Command,
+    int AnyPending
+    );
+
+/*
+ * Re-validates after reacquiring TransportLock that no other COMM command
+ * became pending and Command is still the next expected bootstrap command.
+ */
+int
+AppleMtpBootstrapSendGateCanCommit(
+    const APPLE_MTP_BOOTSTRAP_CONTEXT *Bootstrap,
+    APPLE_MTP_BOOTSTRAP_COMMAND Command,
+    int AnyPending
+    );
+
+/*
+ * Releases InFlight and clears RetryNeeded.  Sets *ShouldRequeue = 1 when a
+ * concurrent pass was bounced while InFlight and this pass exited without
+ * sending a command (so no ACK or timeout is armed to drive progress).
+ */
+void
+AppleMtpBootstrapSendGateFinish(
+    APPLE_MTP_BOOTSTRAP_SEND_GATE *Gate,
+    int CommandSent,
+    int *ShouldRequeue
+    );

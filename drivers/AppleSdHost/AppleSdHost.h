@@ -163,6 +163,8 @@ typedef struct _APPLE_SDHOST_SLOT {
     LONG DartBypassStatus;
     struct ntasi_sd_dart_domain DartDomain;
     BOOLEAN DartBypassEnabled;
+    BOOLEAN DartCarrierManaged;
+    BOOLEAN DartForcePio;
 
     /* ADMA2 is advertised to SDPORT.  Requires DartBypassEnabled plus the
      * controller's own ADMA2 and 64-bit address capability bits. */

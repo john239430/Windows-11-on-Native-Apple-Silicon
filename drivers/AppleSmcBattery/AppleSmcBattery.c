@@ -329,6 +329,27 @@ AppleSmcBatteryEvtDeviceAdd(
         AppleSmcBatteryEvtSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
 
+    /*
+     * Battery IOCTLs go to battc as raw IRPs, before KMDF makes a WDFREQUEST
+     * out of them.  battc completes (or pends, with its own cancel routine)
+     * every IRP it accepts, so a WDFREQUEST wrapped around one is never
+     * returned to the framework and KMDF counts it as driver-owned forever.
+     * J815 boot 23: a driver update sent IRP_MN_QUERY_REMOVE to NTAS0053 and
+     * it never completed ("Detected driver hang while installing device"),
+     * which held the PnP engine until power-off; Windows shutdown spins on
+     * the same kind of wait.  Only what battc refuses (STATUS_NOT_SUPPORTED)
+     * reaches the queue below.
+     */
+    {
+        UCHAR major = IRP_MJ_DEVICE_CONTROL;
+
+        status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
+            DeviceInit, AppleSmcBatteryEvtWdmPreprocessDeviceControl,
+            major, NULL, 0);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
     /* battc's IOCTL contract is METHOD_BUFFERED throughout (poclass.h). */
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
 
@@ -894,6 +915,48 @@ AppleSmcBatteryPollOnce(
         }
     }
 
+    /*
+     * B0RM's byte order from the firmware generation (macsmc-power.c:
+     * b0rm_native = BCF0 is 1 byte).  Learned once per driver start; until
+     * GET_KEY_INFO answers for BCF0, plausibility decides as before.
+     *
+     * Only probe and consume retry budget once the SMC session is actually
+     * answering key reads (stats.decoded > 0), and preserve the main key
+     * loop's LastKeyInfoStatus and ConsecutiveFailures so Macs without BCF0
+     * do not log a spurious key-info error or churn the link.
+     */
+    if (!Context->B0rmOrderKnown && Context->B0rmOrderAttempts < 5 &&
+        stats.decoded > 0) {
+        NTSTATUS savedKeyInfoStatus = Context->Link.LastKeyInfoStatus;
+        ULONG savedConsecutiveFailures = Context->Link.ConsecutiveFailures;
+        UCHAR bcf0Size = 0;
+
+        status = AppleSmcBatteryLinkGetKeyInfo(
+            &Context->Link, (const UCHAR *)"BCF0", &bcf0Size);
+        Context->Link.LastKeyInfoStatus = savedKeyInfoStatus;
+        Context->Link.ConsecutiveFailures = savedConsecutiveFailures;
+        if (NT_SUCCESS(status)) {
+            if (bcf0Size == 1 || bcf0Size == 4) {
+                Context->B0rmOrderKnown = TRUE;
+                Context->B0rmNative = (bcf0Size == 1);
+                BATT_LOG(DPFLTR_INFO_LEVEL, "BCF0 width %u: B0RM %s order\n",
+                         (unsigned)bcf0Size,
+                         Context->B0rmNative ? "native" : "big-endian");
+            } else {
+                Context->B0rmOrderAttempts++;
+            }
+        } else if (status != STATUS_DEVICE_NOT_READY &&
+                   status != STATUS_IO_TIMEOUT &&
+                   status != STATUS_INVALID_DEVICE_REQUEST &&
+                   status != STATUS_REVISION_MISMATCH) {
+            Context->B0rmOrderAttempts++;
+        }
+    }
+    if (Context->B0rmOrderKnown) {
+        sample.b0rm_native.present = true;
+        sample.b0rm_native.value = Context->B0rmNative != FALSE;
+    }
+
     ntasi_smc_battery_derive(&sample, &report);
     AppleSmcBatteryCommit(Context, &report, &stats, TRUE, failedRequired,
                           failedRequiredFirmwareSize);
@@ -938,6 +1001,7 @@ AppleSmcBatteryPollThread(
             AppleSmcBatteryLinkClose(&context->Link);
             status = AppleSmcBatteryLinkOpen(&context->Link);
             if (NT_SUCCESS(status)) {
+                context->B0rmOrderAttempts = 0;
                 AppleSmcBatteryStageReached(context,
                                             APPLE_SMC_BATTERY_STAGE_LINK_OPEN);
                 (VOID)AppleSmcBatteryLinkQueryStatus(&context->Link);
@@ -1300,6 +1364,28 @@ AppleSmcBatteryDisableStatusNotify(
 
 /* -- IOCTL ----------------------------------------------------------------- */
 
+NTSTATUS
+AppleSmcBatteryEvtWdmPreprocessDeviceControl(
+    WDFDEVICE Device,
+    PIRP Irp
+    )
+{
+    PAPPLE_SMC_BATTERY_CONTEXT context = AppleSmcBatteryGetContext(Device);
+    PVOID classHandle = context->ClassHandle;
+    NTSTATUS status;
+
+    if (classHandle != NULL) {
+        /* battc owns the IRP unless it says STATUS_NOT_SUPPORTED. */
+        status = BatteryClassIoctl(classHandle, Irp);
+        if (status != STATUS_NOT_SUPPORTED)
+            return status;
+    }
+    /* Not a battery IOCTL (or no battc registration yet): KMDF's queue
+     * completes it with a real WDFREQUEST. */
+    IoSkipCurrentIrpStackLocation(Irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+}
+
 VOID
 AppleSmcBatteryEvtIoDeviceControl(
     WDFQUEUE Queue,
@@ -1345,7 +1431,9 @@ AppleSmcBatteryEvtIoDeviceControl(
      * driver's teardown path (StopPolling, LinkClose, BatteryClassUnload) does
      * not drain, on purpose.
      */
-    status = BatteryClassIoctl(classHandle, WdfRequestWdmGetIrp(Request));
-    if (status == STATUS_NOT_SUPPORTED)
-        WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+    /* Since 0.5.2.0 battc sees every IOCTL first, in the WDM preprocess
+     * callback; what reaches the queue is what battc already refused. */
+    UNREFERENCED_PARAMETER(classHandle);
+    status = STATUS_INVALID_DEVICE_REQUEST;
+    WdfRequestComplete(Request, status);
 }

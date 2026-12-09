@@ -1,0 +1,130 @@
+; SPDX-License-Identifier: MIT
+; AppleAgxWddmG17Render.inx - J813/J815 (T8142, M5) G17 render-only adapter package.
+;
+; Binds AppleAgxWddm.sys to ACPI\AURA8170, the render-only G17 device that Mu
+; publishes when the host does not select the unified display (AURA8171), and
+; registers the Borealis user-mode drivers for it.
+;
+; AgxwStartMode = 'G17R' (0x47313752) routes DxgkDdiStartDevice to the
+; render-only start (km/AppleAgxWddm.c AgxwG17BackendStart, WDDM glue in
+; km/AppleAgxWddmUnifiedRender.c). The start is one-shot: it deletes and
+; flushes AgxwRenderArm = 'G17R' from the driver key before it touches any
+; register, and a start without the arm (every boot-time start) fails closed,
+; so the display keeps its own driver (AURA8180) and nothing is retried. The
+; adapter publishes no present source or child: it is a render-only device in
+; the System class, like the inbox Basic Render Driver.
+;
+; User mode: the Borealis Vulkan ICD (vulkan_asahi.dll over D3DKMT, found
+; through VulkanDriverName), the D3D11 DDI (AuroraD3D11Triton.dll over the
+; UMD-safe DXVK pair) in the DX10/DX11 slots, and the native D3D12 UMD
+; (AuroraD3D12.dll, OpenAdapter12, shaders through dxil-spirv) in the DX12
+; slot. Triton admits a process only through its first-draw switches
+; (umd/compat/tritonFirstDraw.c); without them every D3D11 device on this
+; adapter is refused and the runtime falls back. AuroraD3D12.dll is ARM64
+; only (no ARM64X/ARM64EC half), so it serves native ARM64 processes.
+;
+; Packaged as Active\AppleAgxWddm\AppleAgxWddm.inf (the catalog is named after
+; the directory). DriverVer is above the probe package's so it replaces it.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/07/2026,0.1.880.0
+CatalogFile = AppleAgxWddm.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir   = 13
+AppleAgxWddm_UMD = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+; Every file listed here must ship in the package directory, or pnputil fails
+; the whole install.
+[SourceDisksFiles]
+AppleAgxWddm.sys       = 1,,
+AuroraD3D11Triton.dll  = 1,,
+AuroraD3D12.dll        = 1,,
+dxvk_d3d11.dll         = 1,,
+dxvk_dxgi.dll          = 1,,
+vulkan_asahi.dll       = 1,,
+asahi_d3dkmt_icd.json  = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NT$ARCH$.10.0...26100
+
+[Standard.NT$ARCH$.10.0...26100]
+%AppleAgxWddm.T8142RenderDesc% = AppleAgxWddm_T8142Render_Device, ACPI\AURA8170
+
+[AppleAgxWddm_T8142Render_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+AddReg       = AppleAgxWddm_T8142Render_Settings, AppleAgxWddm_VulkanIcd
+
+[AppleAgxWddm_T8142Render_Device.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+
+[AppleAgxWddm_T8142Render_Device.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+
+[AppleAgxWddm_Driver]
+AppleAgxWddm.sys
+
+[AppleAgxWddm_UMD]
+AuroraD3D11Triton.dll,,,0
+AuroraD3D12.dll,,,0
+dxvk_d3d11.dll,,,0
+dxvk_dxgi.dll,,,0
+vulkan_asahi.dll,,,0
+asahi_d3dkmt_icd.json,,,0
+
+; KMT slots: unsupported DX9 placeholder, then the DX10, DX11 and DX12 UMDs by
+; their absolute DriverStore paths.
+[AppleAgxWddm_T8142Render_Settings]
+HKR,, AgxwStartMode, %REG_DWORD%, 0x47313752
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 1
+; One memory segment: with no G17 local pool the render-only start must answer
+; QUERYSEGMENT with a single aperture segment (FAILURE-MODEL S1). The 512 MiB
+; reporting-only segment the unified adapter adds for About/DXGI is off here.
+HKR,, AgxwUmaDedicatedVramMb, %REG_DWORD%, 0
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 GPU"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 (G17G)"
+
+; A render-only adapter may not be the POST device (dxgkrnl's ACPI-POST
+; fallback fails its start with StartAdapter_PostDeviceIsRenderOnly). The
+; package no longer turns that fallback off with the global
+; GraphicsDrivers value DisableAutoAcpiPostDeivce (Microsoft's spelling):
+; with it set, dxgkrnl also stops handing the POST display to the ACPI
+; display owner (ACPI\AURA8180), whose start then finds no framebuffer.
+; The display owner is the POST device on the J815; the render adapter
+; never is.
+
+[AppleAgxWddm_VulkanIcd]
+HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,0
+
+[AppleAgxWddm_Service_Inst]
+DisplayName   = %AppleAgxWddm.SVCDESC%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START -- never boot-critical
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleAgxWddm.sys
+
+[AppleAgxWddm_Security_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
+
+[Strings]
+ProviderString                = "Aurora Silicon"
+StdMfg                        = "Aurora Silicon"
+DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
+AppleAgxWddm.T8142RenderDesc  = "Apple M5 GPU (render-only)"
+AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
+
+REG_DWORD     = 0x00010001
+REG_SZ        = 0x00000000
+REG_MULTI_SZ  = 0x00010000

@@ -4,9 +4,11 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include <initguid.h>
+#include <vhf.h>
 
 #include "AppleKbdBacklightCore.h"
 #include "AppleKbdBacklightIoctl.h"
+#include "AppleKbdBacklightLampArray.h"
 
 /*
  * ACPI\NTAS0051 (\_SB.KBL0) publishes memory resources in this order:
@@ -40,8 +42,21 @@ typedef struct _APPLE_KBL_DEVICE_CONTEXT {
     APPLE_KBL_MMIO Pmgr;
     APPLE_KBL_MMIO PmgrParent;
     APPLE_KBL_PLATFORM_LAYOUT Platform;
-    /* Current logical brightness, applied on entry to D0. */
+    /*
+     * StateLock serializes every FPWM register write and the state below
+     * between the PnP/power callbacks (PASSIVE), the IOCTL queue (PASSIVE)
+     * and the VHF feature callbacks (<= DISPATCH).  It is never held across
+     * a PMGR power-state poll.
+     */
+    KSPIN_LOCK StateLock;
+    /* Level the driver owns: DefaultBrightness at boot, then IOCTL sets.
+     * Shown whenever the LampArray is autonomous. */
+    ULONG AutonomousBrightness;
+    /* Level last programmed (or to program on D0 entry). */
     ULONG Brightness;
+    /* Windows Dynamic Lighting view of the backlight (HID LampArray). */
+    APPLE_KBL_LAMPARRAY LampArray;
+    VHFHANDLE Vhf;
     /* PS snapshot of ps_fpwm0 before this driver's first power-up, so D0
      * exit can put the domain back instead of leaking it on. */
     ULONG InitialLeafPs;
@@ -63,3 +78,6 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE AppleKblEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AppleKblEvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AppleKblEvtD0Exit;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleKblEvtIoDeviceControl;
+EVT_WDF_DEVICE_CONTEXT_CLEANUP AppleKblEvtDeviceCleanup;
+EVT_VHF_ASYNC_OPERATION AppleKblEvtVhfGetFeature;
+EVT_VHF_ASYNC_OPERATION AppleKblEvtVhfSetFeature;

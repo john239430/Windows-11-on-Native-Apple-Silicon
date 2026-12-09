@@ -91,7 +91,18 @@ else
     mv "$out/AppleAopSensors.unsigned.sys" "$out/AppleAopSensors.sys"
 fi
 
-sed 's/\$ARCH\$/arm64/g' "$driver/AppleAopSensors.inx" > "$out/AppleAopSensors.inf"
+driver_date=$(date -u +%m/%d/%Y)
+epoch_days=$(( ( $(date -u +%s) - $(date -u -j -f %Y-%m-%d 2026-01-01 +%s) ) / 86400 ))
+minute_of_day=$(( 10#$(date -u +%H) * 60 + 10#$(date -u +%M) ))
+driver_ver="${driver_date},1.0.${epoch_days}.${minute_of_day}"
+(( epoch_days >= 0 && epoch_days <= 65535 && minute_of_day <= 65535 )) || {
+    print -u2 "generated DriverVer is out of range: $driver_ver"; exit 3
+}
+sed -e 's/\$ARCH\$/arm64/g' -e "s|[\$]DRIVERVER[\$]|$driver_ver|g" \
+    "$driver/AppleAopSensors.inx" > "$out/AppleAopSensors.inf"
+grep -qE '^DriverVer[[:space:]]*=[[:space:]]*[0-9]' "$out/AppleAopSensors.inf" || {
+    print -u2 'DriverVer substitution failed; the INF would be rejected'; exit 3
+}
 headers=$("$readobj" --file-headers --coff-imports "$out/AppleAopSensors.sys")
 [[ $headers == *IMAGE_FILE_MACHINE_ARM64* &&
    $headers == *"Name: WDFLDR.SYS"* ]] || {

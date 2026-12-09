@@ -46,8 +46,18 @@
 #define AURA_USBC_SEC_APCIEC_DEBUG       0x32u
 #define AURA_USBC_SEC_APCIEC_PORT0_CFG   0x33u
 #define AURA_USBC_SEC_DART_APCIEC        0x34u
+#define AURA_USBC_SEC_PCIE_POLICY        0x35u
 
 #define AURA_USBC_SEC_FLAG_RAW           0x0001u
+
+#define AURA_USB4_PCIE_POLICY_VERSION    1u
+#define AURA_USB4_MAX_POLICY_PORTS       4u
+
+#define AURA_USB4_IOMMU_IDENTITY         0u
+#define AURA_USB4_IOMMU_STRICT           1u
+#define AURA_USB4_IOMMU_BYPASS           2u
+#define AURA_USB4_IOMMU_DISABLED         3u
+#define AURA_USB4_IOMMU_COUNT            4u
 
 #pragma pack(push, 1)
 
@@ -78,6 +88,27 @@ typedef struct _AURA_USBC_HANDOFF_HEADER {
     uint32_t Crc32;
     uint32_t Reserved;
 } AURA_USBC_HANDOFF_HEADER;
+
+typedef struct _AURA_USB4_PORT_PCI_WINDOWS {
+    uint64_t EcamBase;
+    uint64_t EcamSize;
+    uint64_t Mmio64Base;
+    uint64_t Mmio64Size;
+    uint64_t Mmio32Base;
+    uint64_t Mmio32Size;
+    uint64_t Pref32Base;
+    uint64_t Pref32Size;
+} AURA_USB4_PORT_PCI_WINDOWS;
+
+typedef struct _AURA_USB4_PCIE_POLICY {
+    uint32_t                   Version;
+    uint8_t                    IommuMode;
+    uint8_t                    ResizableBarEnable;
+    uint16_t                   Reserved0;
+    uint64_t                   DramBase;
+    uint64_t                   DramSize;
+    AURA_USB4_PORT_PCI_WINDOWS Ports[AURA_USB4_MAX_POLICY_PORTS];
+} AURA_USB4_PCIE_POLICY;
 
 #pragma pack(pop)
 

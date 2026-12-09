@@ -190,7 +190,7 @@ static int release(void)
 }
 static void retained_test_cleanup(void)
 { /* Fixture process owns artificial allocations; no target cleanup is implied. */
-    for (unsigned i = 0; i < AGXW_G17_OBJECT_COUNT; i++)
+    for (unsigned i = 0; i < AGXW_G17_OBJECT_COUNT_MAX; i++)
     {
         free(f.graph.buffers[i].cpu);
         free(f.graph.buffers[i].pages);
@@ -521,6 +521,78 @@ int main(int argc, char **argv)
               f.reads == f.fault_reads && f.writes == f.fault_writes,
           "deep partial allocation stops rollback traffic and retains prerequisites");
     retained_test_cleanup();
+
+    /* common26 (GPU firmware 26B123): lower-table prelink, 18 objects, 46 mappings. */
+    static const uint64_t links[] = {0x1000080000ull, 0x7201838000ull, 0x7201840000ull,
+                                     0x7201848000ull, 0x7201870000ull, 0x7201898000ull,
+                                     0x72018c0000ull, 0x8000000000ull};
+    setup();
+    check(!agxw_kernel_uat_link_tables(&f.mapper, links, 8, f.journal, 94),
+          "common26 lower tables linked before start");
+    check((f.tables[0].words[1] & 3) == 3 && (f.tables[0].words[7] & 3) == 3 &&
+              (f.tables[0].words[8] & 3) == 3 && !f.mapper.mapping_count,
+          "lower root entries 1, 7 and 8 link tables without a mapping record");
+    for (unsigned i = 0; i < 8; i++)
+        check(agxw_kernel_uat_translate(&f.mapper, links[i], &pa, &pte) ==
+                  NTASI_AGX_UAT_ERR_UNMAPPED,
+              "linked lower page has no leaf");
+    check(!agxw_kernel_uat_link_tables(&f.mapper, links, 8, f.journal, 94),
+          "linking again is idempotent");
+    check(!agxw_g17_graph_build(&f.graph, &ops, AGXW_G17_PROFILE_26B123, 0) &&
+              f.live == 18 && f.graph.object_count == 18,
+          "common26 graph owns 18 objects");
+    for (unsigned i = 0; i < 18; i++)
+    {
+        char name[1024];
+        snprintf(name, sizeof(name), "%s/c26-object-%02u.bin", argv[1], i);
+        FILE *out = fopen(name, "wb");
+        if (!out)
+            return 2;
+        const struct agxw_g17_object_info *d =
+            agxw_g17_profile_object(AGXW_G17_PROFILE_26B123, i);
+        check(d && fwrite(f.graph.buffers[i].cpu, 1, d->bytes, out) == d->bytes,
+              "common26 object written");
+        fclose(out);
+    }
+    check(!bind() && f.graph.mapped_count == AGXW_G17_MAPPING_COUNT_26B123,
+          "common26 objects, lower aliases and MMIO windows mapped");
+    {
+        const struct agxw_g17_object_info *kick =
+            agxw_g17_profile_object(AGXW_G17_PROFILE_26B123, AGXW_G17_KICK_SHARED);
+        struct ntasi_agx_uat_params g = {42, 42};
+        struct ntasi_agx_uat_prot shared = {1, 0, 1, 1, 2, 0, 0};
+        uint64_t expected = 0;
+        check(!agxw_kernel_uat_translate(&f.mapper, kick->va, &pa, &pte) &&
+                  !ntasi_agx_uat_pte_encode(&g, pa, &shared, &expected) && pte == expected &&
+                  pa == f.graph.buffers[AGXW_G17_KICK_SHARED].pages[0],
+              "KICK_SHARED is GPU+firmware shared RW");
+    }
+    check(!agxw_kernel_uat_translate(&f.mapper, 0x7201838000ull, &pa, &pte) &&
+              pa == f.graph.buffers[AGXW_G17_PB_DESCRIPTOR].pages[0],
+          "PB lower view aliases its object in the prelinked table");
+    check(!agxw_kernel_uat_translate(&f.mapper, 0x72018c0000ull + 7 * PAGE, &pa, &pte) &&
+              pa == f.graph.buffers[AGXW_G17_COMPLETION_3].pages[7],
+          "last completion ring alias resolves");
+    check(agxw_kernel_uat_translate(&f.mapper, 0xfffffc20c07e0000ull, &pa, &pte) != 0,
+          "common26 sentinel stays unmapped");
+    check(!release() && !f.live && !f.mapper.mapping_count, "common26 graph released");
+    check(!agxw_kernel_uat_unlink_tables(&f.mapper, links, 8, f.journal, 94) &&
+              !(f.tables[0].words[1] & 1) && !(f.tables[0].words[7] & 1) &&
+              !(f.tables[0].words[8] & 1),
+          "unlink reclaims the prelinked tables");
+    check(!agxw_kernel_uat_unconfigure(&f.mapper) && f.table_alloc == f.table_free,
+          "common26: every owned table released");
+    setup();
+    struct ntasi_agx_uat_prot rw = {1, 1, 1, 0, 2, 0, 1};
+    uint64_t one = 0x10030000000ull;
+    check(!agxw_kernel_uat_link_tables(&f.mapper, links, 8, f.journal, 94) &&
+              !agxw_kernel_uat_map_pages(&f.mapper, links[1], &one, 1, &rw, f.journal, 94) &&
+              !agxw_kernel_uat_unlink_tables(&f.mapper, links, 8, f.journal, 94) &&
+              !agxw_kernel_uat_translate(&f.mapper, links[1], &pa, &pte) && pa == one,
+          "unlink keeps a table that still holds a recorded mapping");
+    check(!agxw_kernel_uat_unmap_pages(&f.mapper, links[1], 1, f.journal, 94) &&
+              !agxw_kernel_uat_unconfigure(&f.mapper) && f.table_alloc == f.table_free,
+          "the mapping's own unmap reclaims the rest");
     printf("RESULT PASS %u\n", checks);
     return 0;
 }

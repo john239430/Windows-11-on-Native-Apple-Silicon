@@ -19,6 +19,7 @@ build_and_run() {
         "$root/AppleMtpProtocol.c" \
         "$root/AppleMtpBootstrap.c" \
         "$root/AppleMtpHid.c" \
+        "$root/AppleTrackpadHaptics.c" \
         "$root/tests/AppleMtpHidTests.c" \
         -o "$out/$name"
     "$out/$name"

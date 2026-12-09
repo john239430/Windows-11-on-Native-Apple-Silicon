@@ -44,7 +44,7 @@ EngineAdapterAttach(
     if (ctx == NULL)
         return E_OUTOFMEMORY;
 
-    Pipeline->EngineContext = ctx;
+    Pipeline->EngineContext = (PWINIBIO_ENGINE_CONTEXT)ctx;
     return S_OK;
 }
 
@@ -124,13 +124,13 @@ EngineAdapterQueryHashAlgorithms(
 {
     UNREFERENCED_PARAMETER(Pipeline);
 
-    if (AlgorithmCount == NULL || AlgorithmBufferSize == NULL || AlgorithmBuffer == NULL)
-        return E_POINTER;
-
-    *AlgorithmCount      = 0;
-    *AlgorithmBufferSize = 0;
-    *AlgorithmBuffer     = NULL;
-    return S_OK;
+    if (AlgorithmCount != NULL)
+        *AlgorithmCount = 0;
+    if (AlgorithmBufferSize != NULL)
+        *AlgorithmBufferSize = 0;
+    if (AlgorithmBuffer != NULL)
+        *AlgorithmBuffer = NULL;
+    return E_NOTIMPL;
 }
 
 static HRESULT WINAPI
@@ -143,7 +143,7 @@ EngineAdapterSetHashAlgorithm(
     UNREFERENCED_PARAMETER(Pipeline);
     UNREFERENCED_PARAMETER(AlgorithmBufferSize);
     UNREFERENCED_PARAMETER(AlgorithmBuffer);
-    return WINBIO_E_UNSUPPORTED_PROPERTY;
+    return E_NOTIMPL;
 }
 
 /*
@@ -635,7 +635,7 @@ static const GUID MESA_ENGINE_ADAPTER_ID = {
 };
 
 static WINBIO_ENGINE_INTERFACE g_EngineInterface = {
-    .Version               = { WINBIO_ENGINE_INTERFACE_VERSION_1 },
+    .Version               = WINBIO_ENGINE_INTERFACE_VERSION_1,
     .Type                  = WINBIO_ADAPTER_TYPE_ENGINE,
     .Size                  = sizeof(WINBIO_ENGINE_INTERFACE),
     .AdapterId             = { 0 },

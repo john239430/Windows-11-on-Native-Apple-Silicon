@@ -184,6 +184,9 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL: frame %u st=0x%x fw=0x%x dart=0x%x@0x%llx\n",
                     f, eout.Status, eout.FwStatus, eout.DartError,
                     (unsigned long long)eout.DartFaultAddr);
+            memset(&caps, 0, sizeof(caps));
+            if (DeviceIoControl(h, IOCTL_AVE_GET_CAPS, NULL, 0, &caps, sizeof(caps), &br, NULL))
+                print_caps(&caps);
             if (fp) fclose(fp);
             CloseHandle(h);
             return 1;

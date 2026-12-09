@@ -388,6 +388,19 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
     Ctx->GuestPortMask = hdr->GuestPortMask;
     Ctx->HandoffSections = hdr->SectionCount;
     Ctx->HandoffValid = TRUE;
+
+    (void)apple_usb4_extract_pcie_policy(Ctx->HandoffBase, (uint32_t)Ctx->HandoffLen,
+                                         Ctx->ChipId, &Ctx->PciePolicy,
+                                         &Ctx->PciePolicyFromHandoff);
+    USB4_LOG(DPFLTR_INFO_LEVEL,
+             "PCIe/eGPU policy (%s): iommu=%u rebar=%u dram=0x%llx+0x%llx p0_mmio64=0x%llx+0x%llx\n",
+             Ctx->PciePolicyFromHandoff ? "AUCT" : "default",
+             (unsigned)Ctx->PciePolicy.IommuMode,
+             (unsigned)Ctx->PciePolicy.ResizableBarEnable,
+             (unsigned long long)Ctx->PciePolicy.DramBase,
+             (unsigned long long)Ctx->PciePolicy.DramSize,
+             (unsigned long long)Ctx->PciePolicy.Ports[0].Mmio64Base,
+             (unsigned long long)Ctx->PciePolicy.Ports[0].Mmio64Size);
     return TRUE;
 }
 
@@ -890,6 +903,259 @@ static void AcioDartFree(PAPPLE_USB4_PORT_STATE Port)
     Port->Dart.L3Virt = NULL;
     Port->Dart.DmaPoolVirt = NULL;
     Port->Dart.Allocated = FALSE;
+}
+
+/* -------------------------------------------------------------------------
+ * Thunderbolt PCIe IOMMU (dart-apciec) Slab Pool & eGPU ReBAR Bring-Up
+ * ------------------------------------------------------------------------- */
+
+typedef struct _USB4_MMIO_WINDOW_CTX {
+    volatile uint8_t *Base;
+    ULONG             Len;
+} USB4_MMIO_WINDOW_CTX;
+
+static uint32_t KernelMmioRead32(void *Ctx, uint32_t Offset)
+{
+    const USB4_MMIO_WINDOW_CTX *w = (const USB4_MMIO_WINDOW_CTX *)Ctx;
+    if (!w || !w->Base || Offset + 4u > w->Len) {
+        return 0xFFFFFFFFu;
+    }
+    return RegRead32(w->Base, Offset);
+}
+
+static void KernelMmioWrite32(void *Ctx, uint32_t Offset, uint32_t Value)
+{
+    const USB4_MMIO_WINDOW_CTX *w = (const USB4_MMIO_WINDOW_CTX *)Ctx;
+    if (!w || !w->Base || Offset + 4u > w->Len) {
+        return;
+    }
+    RegWrite32(w->Base, Offset, Value);
+}
+
+static int DartPoolAllocTable(void *Ctx, uint64_t **OutVa, uint64_t *OutPa)
+{
+    APPLE_USB4_DART_SLAB_POOL *pool = (APPLE_USB4_DART_SLAB_POOL *)Ctx;
+    if (!pool || !OutVa || !OutPa) {
+        return -1;
+    }
+
+    APPLE_USB4_DART_SLAB *slab = NULL;
+    if (pool->SlabCount > 0u) {
+        APPLE_USB4_DART_SLAB *tail = &pool->Slabs[pool->SlabCount - 1u];
+        if (tail->UsedTables < tail->TotalTables) {
+            slab = tail;
+        }
+    }
+
+    if (!slab) {
+        if (pool->SlabCount >= APPLE_USB4_DART_MAX_SLABS) {
+            return -1;
+        }
+        static const uint32_t kTryCounts[] = { APPLE_USB4_DART_SLAB_TABLES, 16u, 1u };
+        PHYSICAL_ADDRESS low, high, boundary;
+        low.QuadPart = 0;
+        high.QuadPart = 0x3FFFFFFFFFFLL; /* 42-bit Apple DART2 PA limit */
+        boundary.QuadPart = 0;
+
+        void    *raw = NULL;
+        uint32_t numTables = 0u;
+        for (ULONG k = 0; k < ARRAYSIZE(kTryCounts); k++) {
+            SIZE_T bytes = ((SIZE_T)kTryCounts[k] + 1u) * (SIZE_T)USB4_DART_APCIEC_PAGE_SIZE;
+            /* Normal Non-Cacheable (MmWriteCombined) guarantees hardware DART table
+             * walks immediately observe every PTE without CPU cache-clean races. */
+            raw = MmAllocateContiguousMemorySpecifyCache(bytes, low, high, boundary, MmWriteCombined);
+            if (raw) {
+                numTables = kTryCounts[k];
+                RtlZeroMemory(raw, bytes);
+                break;
+            }
+        }
+        if (!raw || numTables == 0u) {
+            return -1;
+        }
+
+        PHYSICAL_ADDRESS rawPa = MmGetPhysicalAddress(raw);
+        uint64_t alignedPa = ((uint64_t)rawPa.QuadPart + USB4_DART_APCIEC_PAGE_MASK) &
+                             ~USB4_DART_APCIEC_PAGE_MASK;
+        SIZE_T delta = (SIZE_T)(alignedPa - (uint64_t)rawPa.QuadPart);
+
+        slab = &pool->Slabs[pool->SlabCount++];
+        slab->RawAlloc    = raw;
+        slab->AlignedVa   = (uint8_t *)raw + delta;
+        slab->AlignedPa   = alignedPa;
+        slab->TotalTables = numTables;
+        slab->UsedTables  = 0u;
+    }
+
+    uint32_t idx = slab->UsedTables++;
+    *OutVa = (uint64_t *)(slab->AlignedVa + (SIZE_T)idx * (SIZE_T)USB4_DART_APCIEC_PAGE_SIZE);
+    *OutPa = slab->AlignedPa + (uint64_t)idx * USB4_DART_APCIEC_PAGE_SIZE;
+    return 0;
+}
+
+static uint64_t *DartPoolPaToVa(void *Ctx, uint64_t Pa)
+{
+    APPLE_USB4_DART_SLAB_POOL *pool = (APPLE_USB4_DART_SLAB_POOL *)Ctx;
+    if (!pool) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < pool->SlabCount; i++) {
+        APPLE_USB4_DART_SLAB *s = &pool->Slabs[i];
+        uint64_t span = (uint64_t)s->TotalTables * USB4_DART_APCIEC_PAGE_SIZE;
+        if (Pa >= s->AlignedPa && Pa < s->AlignedPa + span) {
+            return (uint64_t *)(s->AlignedVa + (SIZE_T)(Pa - s->AlignedPa));
+        }
+    }
+    return NULL;
+}
+
+static void DartPoolFlushCache(void *Ctx, void *Va, size_t Size)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+    UNREFERENCED_PARAMETER(Va);
+    UNREFERENCED_PARAMETER(Size);
+    KeMemoryBarrier();
+}
+
+static void DartSlabPoolFreeAll(APPLE_USB4_DART_SLAB_POOL *Pool)
+{
+    if (!Pool) {
+        return;
+    }
+    for (uint32_t i = 0; i < Pool->SlabCount; i++) {
+        if (Pool->Slabs[i].RawAlloc) {
+            MmFreeContiguousMemory(Pool->Slabs[i].RawAlloc);
+            Pool->Slabs[i].RawAlloc = NULL;
+        }
+    }
+    RtlZeroMemory(Pool, sizeof(*Pool));
+}
+
+static void AcioPcieBringUp(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
+{
+    if (Port->ApciecIntr2Axi != NULL) {
+        /* T6031 PCIe-C requires pulsing Intr2AXI bridge open before accessing DART/ECAM */
+        RegWrite32(Port->ApciecIntr2Axi, APCIEC_INTR2AXI_CTRL, APCIEC_INTR2AXI_ENABLE);
+        KeMemoryBarrier();
+    }
+
+    /* Apply live iBoot ADT tunables for APCIEC fabric & dart-apciec */
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_APCIEC_RC, (uint16_t)Port->PortIndex,
+                              Port->ApciecRc, Port->ApciecRcLen);
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_APCIEC_FABRIC, (uint16_t)Port->PortIndex,
+                              Port->ApciecFabric, Port->ApciecFabricLen);
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_APCIEC_DEBUG, (uint16_t)Port->PortIndex,
+                              Port->ApciecDebug, Port->ApciecDebugLen);
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_APCIEC_PORT0_CFG, (uint16_t)Port->PortIndex,
+                              Port->ApciecPort0, Port->ApciecPort0Len);
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_DART_APCIEC, (uint16_t)Port->PortIndex,
+                              Port->DartApciec, Port->DartApciecLen);
+
+    /* Configure dart-apciec Thunderbolt PCIe IOMMU per UEFI TbtIommuMode policy */
+    if (Port->DartApciec != NULL && Port->DartApciecLen >= 0x1800u) {
+        static const APPLE_USB4_DART_TABLE_OPS kTableOps = {
+            DartPoolAllocTable,
+            DartPoolPaToVa,
+            DartPoolFlushCache,
+        };
+        static const APPLE_USB4_MMIO_OPS kMmioOps = {
+            KernelMmioRead32,
+            KernelMmioWrite32,
+        };
+
+        uint8_t reqMode = Ctx->PciePolicy.IommuMode;
+        uint32_t p3 = RegRead32(Port->DartApciec, USB4_DART_REG_PARAMS3);
+        uint8_t vaWidth = (uint8_t)((p3 >> 16) & 0x3Fu);
+        uint8_t paWidth = (uint8_t)((p3 >> 24) & 0x3Fu);
+        if (vaWidth == 0u) vaWidth = 42u;
+        if (paWidth == 0u) paWidth = 42u;
+
+        if ((reqMode == AURA_USB4_IOMMU_IDENTITY || reqMode == AURA_USB4_IOMMU_BYPASS) &&
+            !Ctx->SharedIdentityReady) {
+            uint64_t dramBase = Ctx->PciePolicy.DramBase;
+            uint64_t dramSize = Ctx->PciePolicy.DramSize;
+            if (dramBase == 0ULL) dramBase = 0x0000010000000000ULL;
+            if (dramSize == 0ULL) dramSize = 0x0000000400000000ULL; /* 16 GiB safe fallback */
+            if (apple_usb4_dart_build_identity_domain(&kTableOps, &Ctx->DartPool,
+                                                      dramBase, dramSize, paWidth, vaWidth,
+                                                      &Ctx->SharedIdentityDomain) == USB4_PCIE_OK) {
+                Ctx->SharedIdentityReady = TRUE;
+                USB4_LOG(DPFLTR_INFO_LEVEL,
+                         "dart-apciec shared %u-level identity map built (root=0x%llx tables=%u pages=%llu)\n",
+                         Ctx->SharedIdentityDomain.FourLevel ? 4u : 3u,
+                         (unsigned long long)Ctx->SharedIdentityDomain.RootPa,
+                         Ctx->SharedIdentityDomain.TablesAllocated,
+                         (unsigned long long)Ctx->SharedIdentityDomain.MappedPages);
+            } else {
+                USB4_LOG(DPFLTR_ERROR_LEVEL, "dart-apciec identity map allocation failed!\n");
+            }
+        }
+
+        if (reqMode == AURA_USB4_IOMMU_STRICT && !Port->DartApciecStrictReady) {
+            uint8_t fourLevel = (vaWidth > 36u) ? 1u : 0u;
+            if (apple_usb4_dart_init_strict_domain(&kTableOps, &Ctx->DartPool,
+                                                   fourLevel, paWidth, vaWidth,
+                                                   &Port->DartApciecStrictDomain) == USB4_PCIE_OK) {
+                Port->DartApciecStrictReady = TRUE;
+            }
+        }
+
+        USB4_MMIO_WINDOW_CTX dartCtx = { Port->DartApciec, Port->DartApciecLen };
+        int drc = apple_usb4_dart_apciec_configure(
+                      &kMmioOps, &dartCtx, (uint32_t)Port->DartApciecLen, reqMode,
+                      Ctx->SharedIdentityReady ? &Ctx->SharedIdentityDomain : NULL,
+                      Port->DartApciecStrictReady ? &Port->DartApciecStrictDomain : NULL,
+                      &Port->DartApciecState);
+        USB4_LOG(DPFLTR_INFO_LEVEL,
+                 "port%u: dart-apciec IOMMU rc=%d req=%u active=%u on=%u fb=%u %uL sids=%u mapped=%lluMiB\n",
+                 Port->PortIndex, drc,
+                 (unsigned)Port->DartApciecState.RequestedMode,
+                 (unsigned)Port->DartApciecState.ActiveMode,
+                 (unsigned)Port->DartApciecState.Active,
+                 (unsigned)Port->DartApciecState.BypassFallback,
+                 Port->DartApciecState.FourLevel ? 4u : 3u,
+                 Port->DartApciecState.NumSids,
+                 (unsigned long long)Port->DartApciecState.MappedMiB);
+    }
+
+    /* Enumerate PCIe ECAM, identify Thunderbolt eGPUs (Class 0x03), and negotiate ReBAR (Cap 0x0015) */
+    if (Port->ApciecEcam != NULL && Port->ApciecEcamLen >= 0x100000u) {
+        static const APPLE_USB4_MMIO_OPS kEcamOps = {
+            KernelMmioRead32,
+            KernelMmioWrite32,
+        };
+        USB4_MMIO_WINDOW_CTX ecamCtx = { Port->ApciecEcam, Port->ApciecEcamLen };
+        const AURA_USB4_PORT_PCI_WINDOWS *pwin =
+            (Port->PortIndex < AURA_USB4_MAX_POLICY_PORTS)
+                ? &Ctx->PciePolicy.Ports[Port->PortIndex]
+                : NULL;
+
+        (void)apple_usb4_pcie_enumerate_and_configure(
+                  &kEcamOps, &ecamCtx, (uint32_t)Port->ApciecEcamLen,
+                  pwin, Ctx->PciePolicy.ResizableBarEnable, &Port->PcieEnum);
+        Port->PcieRootId       = Port->PcieEnum.RootId;
+        Port->PcieDownstreamId = Port->PcieEnum.DownstreamId;
+        Port->PcieLinkUp       = Port->PcieEnum.LinkUp;
+
+        if (Port->PcieEnum.EgpuPresent) {
+            USB4_LOG(DPFLTR_INFO_LEVEL,
+                     "port%u: Thunderbolt eGPU %04x:%04x (bdf=%02x:%02x.%u class=0x%06x) ReBAR(pol=%u cap=%u active=%u BAR%u=%uMiB/max=%uMiB @0x%llx)\n",
+                     Port->PortIndex,
+                     (unsigned)Port->PcieEnum.EgpuVendorId,
+                     (unsigned)Port->PcieEnum.EgpuDeviceId,
+                     (unsigned)((Port->PcieEnum.EgpuBdf >> 8) & 0xFFu),
+                     (unsigned)((Port->PcieEnum.EgpuBdf >> 3) & 0x1Fu),
+                     (unsigned)(Port->PcieEnum.EgpuBdf & 0x7u),
+                     Port->PcieEnum.EgpuClassCode,
+                     (unsigned)Port->PcieEnum.RebarPolicyEnabled,
+                     (unsigned)Port->PcieEnum.EgpuRebarSupported,
+                     (unsigned)Port->PcieEnum.EgpuRebarActive,
+                     (unsigned)Port->PcieEnum.EgpuRebarBarIndex,
+                     Port->PcieEnum.EgpuRebarBarSizeMiB,
+                     Port->PcieEnum.EgpuRebarMaxSupportedMiB,
+                     (unsigned long long)Port->PcieEnum.EgpuVramBarBase);
+        }
+    }
 }
 
 static void AcioDartFlushAll(volatile uint8_t *DartBase, uint32_t VerMaj, uint32_t VerMin)
@@ -1625,7 +1891,7 @@ static NTSTATUS EnableProtocolAdapter(
     return Usb4CfgWrite32(Port, Route, NTASI_USB4_CFG_PORT, AdapterPort, cap, v);
 }
 
-static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_PORT_STATE Port)
+static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
     if (!Port->NhiActive || Port->HostLanePort == 0 || Port->HostLaneCap == 0) {
         return;
@@ -1802,22 +2068,13 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_PORT_STATE Port)
             if (NT_SUCCESS(e1) && NT_SUCCESS(e2)) {
                 Port->PcieTunnelActive = 1u;
                 Port->State = APPLE_USB4_STATE_TUNNELS_UP;
-                if (Port->ApciecIntr2Axi != NULL) {
-                    /* T6031 PCIe-C requires pulsing Intr2AXI bridge open before accessing DART/ECAM */
-                    RegWrite32(Port->ApciecIntr2Axi, APCIEC_INTR2AXI_CTRL, APCIEC_INTR2AXI_ENABLE);
-                    KeMemoryBarrier();
-                }
-                if (Port->ApciecEcam) {
-                    Port->PcieRootId = RegRead32(Port->ApciecEcam, 0x0000u);
-                    Port->PcieDownstreamId = RegRead32(Port->ApciecEcam, 0x100000u);
-                    if (Port->PcieDownstreamId != 0xFFFFFFFFu && Port->PcieDownstreamId != 0u) {
-                        Port->PcieLinkUp = 1u;
-                    }
-                }
+                AcioPcieBringUp(Ctx, Port);
                 USB4_LOG(DPFLTR_INFO_LEVEL,
-                         "port%u: PCIe tunnel ACTIVE (host adp=%u <-> peer adp=%u, ecam=%08x/%08x)\n",
+                         "port%u: PCIe tunnel ACTIVE (host adp=%u <-> peer adp=%u, ecam=%08x/%08x, iommu=%u, egpu=%u)\n",
                          Port->PortIndex, Port->HostPciePort, Port->PeerPcieUpPort,
-                         Port->PcieRootId, Port->PcieDownstreamId);
+                         Port->PcieRootId, Port->PcieDownstreamId,
+                         (unsigned)Port->DartApciecState.ActiveMode,
+                         (unsigned)Port->PcieEnum.EgpuPresent);
             }
         }
     }
@@ -1874,6 +2131,16 @@ static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE 
         (void)SetTypecPipeTarget(Port->PortIndex, APPLE_TYPEC_PIPE_DUMMY);
         Port->PipeRoutedUsb4 = 0;
     }
+    if (Port->DartApciec && Port->DartApciecState.Active && Port->Powered && Port->CioResetDone) {
+        static const APPLE_USB4_MMIO_OPS kMmioOps = {
+            KernelMmioRead32,
+            KernelMmioWrite32,
+        };
+        USB4_MMIO_WINDOW_CTX dartCtx = { Port->DartApciec, Port->DartApciecLen };
+        apple_usb4_dart_apciec_disable(&kMmioOps, &dartCtx, (uint32_t)Port->DartApciecLen,
+                                       &Port->DartApciecState);
+    }
+    RtlZeroMemory(&Port->PcieEnum, sizeof(Port->PcieEnum));
     AcioNhiStop(Port);
     Port->DartActive = FALSE;
     BOOLEAN lstxHigh = (Port->Powered && Port->CioResetDone && Port->Rc != NULL &&
@@ -2126,7 +2393,7 @@ static NTSTATUS AcioStartPort(
     for (int w = 0; w < 30; w++) {
         DelayUs(50000);
         RtkitDrainMailbox(Port);
-        Usb4ProbeLinkAndTunnels(Port);
+        Usb4ProbeLinkAndTunnels(Ctx, Port);
         if (Port->LinkUp) {
             break;
         }
@@ -2215,7 +2482,17 @@ static void PollAllPorts(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
             for (int k = 0; k < 16 && NhiRxPop(port, &rxPdf, rxWire, &rxLen); k++) {
                 Usb4HandleUnsolicitedRx(port, rxPdf, rxWire, rxLen);
             }
-            Usb4ProbeLinkAndTunnels(port);
+            Usb4ProbeLinkAndTunnels(Ctx, port);
+        }
+        if (port->DartApciec && port->DartApciecState.Active && port->Powered && port->CioResetDone) {
+            static const APPLE_USB4_MMIO_OPS kMmioOps = {
+                KernelMmioRead32,
+                KernelMmioWrite32,
+            };
+            USB4_MMIO_WINDOW_CTX dartCtx = { port->DartApciec, port->DartApciecLen };
+            (void)apple_usb4_dart_apciec_poll_faults(&kMmioOps, &dartCtx,
+                                                     (uint32_t)port->DartApciecLen,
+                                                     &port->DartApciecState);
         }
     }
 
@@ -2296,13 +2573,18 @@ VOID AppleUsb4EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject
 static void FillStatusResponse(PAPPLE_USB4_DEVICE_CONTEXT Ctx, APPLE_USB4_STATUS_RESPONSE *Resp)
 {
     RtlZeroMemory(Resp, sizeof(*Resp));
-    Resp->Version = 1u;
+    Resp->Version = 2u;
     Resp->ChipId = Ctx->ChipId;
     Resp->BoardId = Ctx->BoardId;
     Resp->GuestPortMask = Ctx->GuestPortMask;
     Resp->HandoffValid = Ctx->HandoffValid ? 1u : 0u;
     Resp->HandoffSections = Ctx->HandoffSections;
     Resp->PollTicks = Ctx->PollTicks;
+    Resp->PolicyFromHandoff = Ctx->PciePolicyFromHandoff ? 1u : 0u;
+    Resp->PolicyIommuMode = Ctx->PciePolicy.IommuMode;
+    Resp->PolicyRebarEnable = Ctx->PciePolicy.ResizableBarEnable;
+    Resp->PolicyDramBase = Ctx->PciePolicy.DramBase;
+    Resp->PolicyDramSize = Ctx->PciePolicy.DramSize;
 
     for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
         PAPPLE_USB4_PORT_STATE src = &Ctx->Ports[p];
@@ -2373,6 +2655,32 @@ static void FillStatusResponse(PAPPLE_USB4_DEVICE_CONTEXT Ctx, APPLE_USB4_STATUS
         dst->IrqCount = (uint32_t)src->IrqCount;
         dst->StartCount = src->StartCount;
         dst->DromLength = src->DromLength;
+
+        dst->IommuRequestedMode      = src->DartApciecState.Active
+                                           ? src->DartApciecState.RequestedMode
+                                           : Ctx->PciePolicy.IommuMode;
+        dst->IommuActiveMode         = src->DartApciecState.ActiveMode;
+        dst->IommuActive             = src->DartApciecState.Active;
+        dst->IommuBypassFallback     = src->DartApciecState.BypassFallback;
+        dst->IommuFourLevel          = src->DartApciecState.FourLevel;
+        dst->RebarPolicyEnabled      = Ctx->PciePolicy.ResizableBarEnable;
+        dst->EgpuPresent             = src->PcieEnum.EgpuPresent;
+        dst->EgpuRebarSupported      = src->PcieEnum.EgpuRebarSupported;
+        dst->EgpuRebarActive         = src->PcieEnum.EgpuRebarActive;
+        dst->EgpuRebarBarIndex       = src->PcieEnum.EgpuRebarBarIndex;
+        dst->EgpuBdf                 = src->PcieEnum.EgpuBdf;
+        dst->EgpuVendorId            = src->PcieEnum.EgpuVendorId;
+        dst->EgpuDeviceId            = src->PcieEnum.EgpuDeviceId;
+        dst->EgpuClassCode           = src->PcieEnum.EgpuClassCode;
+        dst->EgpuRebarBarSizeMiB     = src->PcieEnum.EgpuRebarBarSizeMiB;
+        dst->EgpuRebarMaxSupportedMiB = src->PcieEnum.EgpuRebarMaxSupportedMiB;
+        dst->IommuFaultCount         = src->DartApciecState.FaultCount;
+        dst->IommuMappedMiB          = src->DartApciecState.MappedMiB;
+        dst->EgpuVramBarBase         = src->PcieEnum.EgpuVramBarBase;
+        if (p < AURA_USB4_MAX_POLICY_PORTS) {
+            dst->PortMmio64Base = Ctx->PciePolicy.Ports[p].Mmio64Base;
+            dst->PortMmio64Size = Ctx->PciePolicy.Ports[p].Mmio64Size;
+        }
     }
 }
 
@@ -2473,7 +2781,7 @@ VOID AppleUsb4EvtIoDeviceControl(
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 WdfWaitLockAcquire(ctx->Lock, NULL);
-                Usb4ProbeLinkAndTunnels(&ctx->Ports[req->PortIndex]);
+                Usb4ProbeLinkAndTunnels(ctx, &ctx->Ports[req->PortIndex]);
                 WdfWaitLockRelease(ctx->Lock);
                 st = STATUS_SUCCESS;
             }
@@ -2669,6 +2977,8 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
         if (port->Present) {
             AcioStopPort(ctx, port);
             AcioDartFree(port);
+            port->DartApciecStrictReady = FALSE;
+            RtlZeroMemory(&port->DartApciecStrictDomain, sizeof(port->DartApciecStrictDomain));
         }
         UnmapWindow(&port->Nhi, &port->NhiLen);
         UnmapWindow(&port->Pdf, &port->PdfLen);
@@ -2694,6 +3004,9 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
     UnmapWindow(&ctx->PmgrCioBase, &ctx->PmgrCioLen);
     UnmapWindow(&ctx->PmgrCioSubBase, &ctx->PmgrCioSubLen);
     UnmapWindow(&ctx->AopGpioBase, &ctx->AopGpioLen);
+    DartSlabPoolFreeAll(&ctx->DartPool);
+    ctx->SharedIdentityReady = FALSE;
+    RtlZeroMemory(&ctx->SharedIdentityDomain, sizeof(ctx->SharedIdentityDomain));
     if (ctx->HandoffBase) {
         MmUnmapIoSpace(ctx->HandoffBase, ctx->HandoffLen);
         ctx->HandoffBase = NULL;

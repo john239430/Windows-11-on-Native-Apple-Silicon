@@ -11,12 +11,26 @@
 #include <gpio.h>
 #define RESHUB_USE_HELPER_ROUTINES
 #include <reshub.h>
+#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
 
 /* Byte-identical to GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT in
  * AppleKbdBacklightIoctl.h; kept local so no uuid.lib / INITGUID is required. */
 static const GUID kAppleMtpKblInterfaceGuid = {
     0x60950781U, 0x5aa4U, 0x40c0U,
     { 0xa3U, 0xfeU, 0xe0U, 0x2dU, 0xeeU, 0xe1U, 0x0dU, 0x6eU }
+};
+
+/* Byte-identical to GUID_DEVINTERFACE_APPLE_SMC in ../AppleSmc/AppleSmcIoctl.h
+ * (published by AppleSmcGpio, the SMC owner). */
+static const GUID kAppleMtpSmcInterfaceGuid = {
+    0x7f3ea6f2U, 0x96a4U, 0x4c0fU,
+    { 0xb6U, 0xa8U, 0x2aU, 0x8aU, 0x55U, 0xe0U, 0xbeU, 0x26U }
+};
+
+/* Byte-identical to GUID_DEVINTERFACE_APPLE_MTP_HID in AppleMtpHidIoctl.h. */
+static const GUID kAppleMtpControlInterfaceGuid = {
+    0x9c51a7e4U, 0x3b8dU, 0x4f22U,
+    { 0x91U, 0xa6U, 0x5eU, 0x2cU, 0x84U, 0xd0U, 0xb7U, 0x13U }
 };
 
 #define APPLE_MTP_KBL_STEP_SIZE         16U
@@ -78,6 +92,24 @@ AppleMtpLoadSettings(
         (USHORT)(APPLE_MTP_HID_TAP_MAX_TIME_MS_DEFAULT * 10U);
     Context->TapMaxDistanceRaw =
         (USHORT)APPLE_MTP_HID_TAP_MAX_DISTANCE_DEFAULT;
+    Context->PalmRejectionEnabled =
+        APPLE_MTP_HID_PALM_REJECTION_ENABLED_DEFAULT != 0U;
+    Context->PalmClassToolMajor =
+        (USHORT)APPLE_TRACKPAD_PALM_CLASS_TOOL_MAJOR_DEFAULT;
+    Context->PalmLargeToolMajor =
+        (USHORT)APPLE_TRACKPAD_PALM_LARGE_TOOL_MAJOR_DEFAULT;
+    Context->PalmTouchMajor =
+        (USHORT)APPLE_TRACKPAD_PALM_TOUCH_MAJOR_DEFAULT;
+    Context->PalmTypingDelayMs =
+        (USHORT)APPLE_TRACKPAD_PALM_TYPING_DELAY_MS_DEFAULT;
+    Context->PalmEdgeZonePercent =
+        (UCHAR)APPLE_TRACKPAD_PALM_EDGE_ZONE_PERCENT_DEFAULT;
+    Context->HapticFeedbackEnabled = TRUE;
+    Context->HapticIntensity = (UCHAR)APPLE_HAPTIC_INTENSITY_DEFAULT;
+    Context->ClickLevel = (UCHAR)APPLE_HAPTIC_CLICK_MEDIUM;
+    Context->SilentClick = FALSE;
+    Context->ForceClickEnabled = TRUE;
+    AppleTrackpadHapticsReset(&Context->Haptics);
     Context->OperationTimeoutMs =
         APPLE_MTP_HID_OPERATION_TIMEOUT_MS_DEFAULT;
     Context->FnMode = APPLE_KBD_FN_MODE_MEDIA_FIRST;
@@ -115,6 +147,66 @@ AppleMtpLoadSettings(
             key, L"FnMode", APPLE_KBD_FN_MODE_MEDIA_FIRST);
         if (fnMode <= APPLE_KBD_FN_MODE_FKEYS_FIRST)
             Context->FnMode = fnMode;
+    }
+    {
+        ULONG palmClassToolMajor;
+        ULONG palmLargeToolMajor;
+        ULONG palmTouchMajor;
+        ULONG palmTypingDelayMs;
+        ULONG palmEdgeZonePercent;
+
+        Context->PalmRejectionEnabled = AppleMtpReadParameterUlong(
+            key, L"PalmRejectionEnabled",
+            APPLE_MTP_HID_PALM_REJECTION_ENABLED_DEFAULT) != 0U;
+        palmClassToolMajor = AppleMtpReadParameterUlong(
+            key, L"PalmClassToolMajor",
+            APPLE_TRACKPAD_PALM_CLASS_TOOL_MAJOR_DEFAULT);
+        palmLargeToolMajor = AppleMtpReadParameterUlong(
+            key, L"PalmLargeToolMajor",
+            APPLE_TRACKPAD_PALM_LARGE_TOOL_MAJOR_DEFAULT);
+        palmTouchMajor = AppleMtpReadParameterUlong(
+            key, L"PalmTouchMajor",
+            APPLE_TRACKPAD_PALM_TOUCH_MAJOR_DEFAULT);
+        palmTypingDelayMs = AppleMtpReadParameterUlong(
+            key, L"PalmTypingDelayMs",
+            APPLE_TRACKPAD_PALM_TYPING_DELAY_MS_DEFAULT);
+        palmEdgeZonePercent = AppleMtpReadParameterUlong(
+            key, L"PalmEdgeZonePercent",
+            APPLE_TRACKPAD_PALM_EDGE_ZONE_PERCENT_DEFAULT);
+        if (palmClassToolMajor <= APPLE_MTP_HID_PALM_AREA_MAX)
+            Context->PalmClassToolMajor = (USHORT)palmClassToolMajor;
+        if (palmLargeToolMajor <= APPLE_MTP_HID_PALM_AREA_MAX)
+            Context->PalmLargeToolMajor = (USHORT)palmLargeToolMajor;
+        if (palmTouchMajor <= APPLE_MTP_HID_PALM_AREA_MAX)
+            Context->PalmTouchMajor = (USHORT)palmTouchMajor;
+        if (palmTypingDelayMs <= APPLE_MTP_HID_PALM_TYPING_DELAY_MS_MAX)
+            Context->PalmTypingDelayMs = (USHORT)palmTypingDelayMs;
+        if (palmEdgeZonePercent <= APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX)
+            Context->PalmEdgeZonePercent = (UCHAR)palmEdgeZonePercent;
+    }
+    {
+        ULONG hapticIntensity;
+        ULONG clickLevel;
+
+        Context->HapticFeedbackEnabled = AppleMtpReadParameterUlong(
+            key, L"HapticFeedbackEnabled", 1U) != 0U;
+        hapticIntensity = AppleMtpReadParameterUlong(
+            key, L"HapticIntensity", APPLE_HAPTIC_INTENSITY_DEFAULT);
+        clickLevel = AppleMtpReadParameterUlong(
+            key, L"ClickLevel", APPLE_HAPTIC_CLICK_MEDIUM);
+        Context->SilentClick = AppleMtpReadParameterUlong(
+            key, L"SilentClick", 0U) != 0U;
+        Context->ForceClickEnabled = AppleMtpReadParameterUlong(
+            key, L"ForceClickEnabled", 1U) != 0U;
+        if (hapticIntensity <= APPLE_HAPTIC_INTENSITY_MAX)
+            Context->HapticIntensity = (UCHAR)hapticIntensity;
+        if (clickLevel >= APPLE_HAPTIC_CLICK_LIGHT &&
+            clickLevel <= APPLE_HAPTIC_CLICK_FIRM)
+            Context->ClickLevel = (UCHAR)clickLevel;
+        AppleTrackpadHapticsConfigure(
+            &Context->Haptics, Context->HapticFeedbackEnabled,
+            Context->HapticIntensity, Context->ClickLevel,
+            Context->SilentClick, Context->ForceClickEnabled);
     }
 
     /* Firmware is supplied by the installer/user and is board-specific.  A
@@ -282,6 +374,22 @@ AppleMtpFindEndpointByInterface(
     return NULL;
 }
 
+static PAPPLE_MTP_ENDPOINT
+AppleMtpFindEndpointByKind(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    APPLE_MTP_HID_ENDPOINT_KIND Kind
+    )
+{
+    ULONG index;
+
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (Context->Endpoints[index].Present &&
+            Context->Endpoints[index].Kind == Kind)
+            return &Context->Endpoints[index];
+    }
+    return NULL;
+}
+
 static PAPPLE_MTP_GPIO_INTERFACE
 AppleMtpFindOrCreateGpioInterface(
     PAPPLE_MTP_DEVICE_CONTEXT Context,
@@ -340,16 +448,28 @@ AppleMtpFindOrCreateEndpoint(
         endpoint->Kind = kind;
         endpoint->Interface = Init->Interface;
         AppleMtpInitializeVhfInstanceId(endpoint);
-        if (kind == AppleMtpHidKeyboard)
+        if (kind == AppleMtpHidKeyboard) {
             AppleKeyboardFnReset(&endpoint->KeyboardFn,
                                  (uint8_t)Context->FnMode);
-        if (kind == AppleMtpHidMultiTouch)
+            RtlZeroMemory(endpoint->LastPressedKeys,
+                          sizeof(endpoint->LastPressedKeys));
+        }
+        if (kind == AppleMtpHidMultiTouch) {
             AppleTrackpadPrecisionReset(&endpoint->Precision);
-        if (kind == AppleMtpHidMultiTouch)
             AppleTrackpadPrecisionConfigureTap(
                 &endpoint->Precision, Context->TapToClickFallback,
                 Context->TapMaxTime100us, Context->TapMaxDistanceRaw,
                 Context->ButtonDisabled);
+            AppleTrackpadPrecisionConfigurePalm(
+                &endpoint->Precision, Context->PalmRejectionEnabled,
+                Context->PalmClassToolMajor, Context->PalmLargeToolMajor,
+                Context->PalmTouchMajor, Context->PalmTypingDelayMs,
+                Context->PalmEdgeZonePercent);
+            AppleTrackpadPrecisionConfigureHaptics(
+                &endpoint->Precision, 1,
+                Context->HapticFeedbackEnabled ? Context->HapticIntensity : 0U,
+                Context->ClickLevel);
+        }
         if (AppleMtpBootstrapInitialize(
                 &endpoint->Bootstrap, Init->InterfaceKind,
                 Init->Interface) != AppleMtpBootstrapSuccess) {
@@ -397,6 +517,62 @@ AppleMtpTransmitLocked(
     return STATUS_SUCCESS;
 }
 
+/* TransportLock must be held. Sends a fire-and-forget 0x53 output report to
+ * the Apple MTP Taptic Engine actuator endpoint. */
+static void
+AppleMtpPlayHapticLocked(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    const UCHAR *PlayReport,
+    size_t PlayReportLength
+    )
+{
+    PAPPLE_MTP_ENDPOINT actuator;
+    size_t packetLength = 0;
+    UCHAR sequence;
+
+    if (PlayReport == NULL || PlayReportLength < 4U ||
+        InterlockedCompareExchange(&Context->Active, 1, 1) == 0)
+        return;
+    actuator = AppleMtpFindEndpointByKind(Context, AppleMtpHidActuator);
+    if (actuator == NULL || actuator->Vhf == NULL)
+        return;
+
+    sequence = Context->TxSequence[actuator->Interface]++;
+    if (AppleMtpBuildSetReportPacket(
+            sequence, actuator->Interface, AppleMtpOutputReport,
+            PlayReport, PlayReportLength, Context->TxPacket,
+            sizeof(Context->TxPacket), &packetLength) == AppleMtpSuccess) {
+        (void)AppleMtpTransmitLocked(Context, Context->TxPacket, packetLength);
+    }
+}
+
+/* TransportLock must be held. Returns the actuator to device-controlled mode
+ * (report 0x21 = 0) before sleep / release. */
+static void
+AppleMtpSendActuatorSleepModeLocked(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    static const UCHAR sleepReport[2] = { APPLE_TAPTIC_REPORT_MODE, 0U };
+    PAPPLE_MTP_ENDPOINT actuator;
+    size_t packetLength = 0;
+    UCHAR sequence;
+
+    if (!Context->Haptics.HostModeActive)
+        return;
+    actuator = AppleMtpFindEndpointByKind(Context, AppleMtpHidActuator);
+    if (actuator == NULL || actuator->Vhf == NULL)
+        return;
+
+    sequence = Context->TxSequence[actuator->Interface]++;
+    if (AppleMtpBuildSetReportPacket(
+            sequence, actuator->Interface, AppleMtpFeatureReport,
+            sleepReport, sizeof(sleepReport), Context->TxPacket,
+            sizeof(Context->TxPacket), &packetLength) == AppleMtpSuccess) {
+        (void)AppleMtpTransmitLocked(Context, Context->TxPacket, packetLength);
+    }
+}
+
 static UCHAR
 AppleMtpBootstrapReportId(
     APPLE_MTP_BOOTSTRAP_COMMAND Command
@@ -418,6 +594,90 @@ AppleMtpBootstrapReportId(
 }
 
 static NTSTATUS
+AppleMtpWriteGpio(
+    WDFIOTARGET Target,
+    UCHAR Value
+    );
+
+/*
+ * Drive the multitouch reset line through the SMC owner's own interface
+ * (AppleSmcGpio APPLE_SMCGPIO_DIAG_SET_MTP_RESET): 0 asserts, 1 releases.
+ * The SMC driver decides which pin that is (the board's SMCG _DSD afe-reset pin);
+ * nothing here names one.  Used when GpioClx refuses the AFE reset GpioIo
+ * connection (J815: open STATUS_GPIO_INCOMPATIBLE_CONNECT_MODE or write
+ * STATUS_ACCESS_DENIED, the controller's ConnectIoPins never called), because
+ * the AFE must be held in reset through the firmware upload.  PASSIVE_LEVEL;
+ * one open, one IOCTL, one close.
+ */
+static NTSTATUS
+AppleMtpSmcSetMtpReset(
+    UCHAR Level
+    )
+{
+    PWSTR links = NULL;
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attributes;
+    IO_STATUS_BLOCK iosb;
+    HANDLE handle = NULL;
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS status;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    status = IoGetDeviceInterfaces(&kAppleMtpSmcInterfaceGuid, NULL, 0,
+                                   &links);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (links == NULL || links[0] == UNICODE_NULL) {
+        if (links != NULL)
+            ExFreePool(links);
+        return STATUS_DEVICE_DOES_NOT_EXIST;
+    }
+    RtlInitUnicodeString(&name, links);
+    InitializeObjectAttributes(&attributes, &name,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    status = ZwCreateFile(&handle, FILE_READ_DATA | SYNCHRONIZE, &attributes,
+                          &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    ExFreePool(links);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    RtlZeroMemory(&in, sizeof(in));
+    RtlZeroMemory(&out, sizeof(out));
+    in.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    in.Function = APPLE_SMCGPIO_DIAG_SET_MTP_RESET;
+    in.Key[0] = Level != 0U ? 1U : 0U;
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    status = ZwDeviceIoControlFile(handle, NULL, NULL, NULL, &iosb,
+                                   IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION,
+                                   &in, sizeof(in), &out, sizeof(out));
+    if (status == STATUS_PENDING)
+        status = STATUS_INVALID_DEVICE_STATE;
+    (VOID)ZwClose(handle);
+    return status;
+}
+
+static BOOLEAN
+AppleMtpAnyBootstrapPendingLocked(
+    const APPLE_MTP_DEVICE_CONTEXT *Context
+    )
+{
+    ULONG index;
+
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (Context->Endpoints[index].BootstrapPendingCommand !=
+            AppleMtpBootstrapCommandNone)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static NTSTATUS
 AppleMtpSendBootstrapCommand(
     PAPPLE_MTP_ENDPOINT Endpoint,
     APPLE_MTP_BOOTSTRAP_COMMAND Command
@@ -430,31 +690,116 @@ AppleMtpSendBootstrapCommand(
     NTSTATUS status;
     size_t length = 0;
     UCHAR sequence;
-    ULONG index;
+    int sent = 0;
+    int shouldRequeue = 0;
 
     KeAcquireSpinLock(&context->TransportLock, &oldIrql);
     if (InterlockedCompareExchange(&context->Active, 1, 1) == 0) {
         KeReleaseSpinLock(&context->TransportLock, oldIrql);
         return STATUS_DEVICE_NOT_READY;
     }
-    if (Endpoint->BootstrapPendingCommand !=
-        AppleMtpBootstrapCommandNone) {
+    /*
+     * The endpoint work item can run on two threads at once, and MTP's COMM
+     * interface permits only one device-control transaction at a time.  Gate
+     * entry under TransportLock BEFORE driving any AFE reset GPIO or sleeping
+     * so a stale or concurrent pass cannot touch hardware side effects or
+     * silently drop out without re-queueing.
+     */
+    if (!AppleMtpBootstrapSendGateTryBegin(
+            &context->BootstrapSendGate, &Endpoint->Bootstrap, Command,
+            AppleMtpAnyBootstrapPendingLocked(context) ? 1 : 0)) {
         KeReleaseSpinLock(&context->TransportLock, oldIrql);
         return STATUS_DEVICE_BUSY;
     }
+
     /*
-     * MTP's COMM interface permits one device-control transaction at a
-     * time (the upstream dchid_comm_cmd path serializes on one mutex and
-     * waits for each ACK).  Do not issue another endpoint bootstrap command
-     * until the currently pending COMM ACK has been consumed.
+     * On power-method-2 machines with an ACPI afe-reset GpioIo connection
+     * (e.g. J815 macOS 27.x MTP firmware, SMC GPIO 28 / gP1c active-low),
+     * match Linux dockchannel-hid: hold AFE reset asserted across firmware
+     * upload and WillChange(OFF)->HasChanged(OFF), then release it and settle
+     * 50 ms between WillChange(ON) and HasChanged(ON).
      */
-    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
-        if (&context->Endpoints[index] != Endpoint &&
-            context->Endpoints[index].BootstrapPendingCommand !=
-                AppleMtpBootstrapCommandNone) {
-            KeReleaseSpinLock(&context->TransportLock, oldIrql);
-            return STATUS_DEVICE_BUSY;
+    if (Endpoint->Kind == AppleMtpHidMultiTouch &&
+        Endpoint->Bootstrap.PowerMethod ==
+            APPLE_MTP_POWER_METHOD_TRANSACTIONAL) {
+        BOOLEAN doGpio = FALSE;
+        UCHAR gpioLevel = 1U;
+        BOOLEAN doDelay = FALSE;
+
+        /* The board declares an AFE reset line: drive it, through GpioClx
+         * when that connection works and through the SMC owner otherwise. */
+        BOOLEAN haveAfe = context->GpioConnections[
+            APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present;
+
+        if (Command == AppleMtpBootstrapCommandFirmware && haveAfe) {
+            doGpio = TRUE;
+            gpioLevel = 0U;
+            doDelay = TRUE;
+        } else if (Command == AppleMtpBootstrapCommandResetAssertHas &&
+                   haveAfe) {
+            doGpio = TRUE;
+            gpioLevel = 0U;
+            doDelay = TRUE;
+        } else if (Command == AppleMtpBootstrapCommandResetReleaseHas) {
+            if (haveAfe) {
+                doGpio = TRUE;
+                gpioLevel = 1U;
+            }
+            doDelay = TRUE;
         }
+        if (doGpio || doDelay) {
+            WDFIOTARGET afeTarget = context->Pm2AfeResetTarget;
+            NTSTATUS gpioWriteStatus = STATUS_SUCCESS;
+
+            KeReleaseSpinLock(&context->TransportLock, oldIrql);
+            if (doGpio) {
+                gpioWriteStatus = afeTarget != NULL ?
+                    AppleMtpWriteGpio(afeTarget, gpioLevel) :
+                    STATUS_DEVICE_NOT_READY;
+                if (!NT_SUCCESS(gpioWriteStatus)) {
+                    NTSTATUS smcStatus = AppleMtpSmcSetMtpReset(gpioLevel);
+
+                    context->MtDiagGpioSmcStatus = smcStatus;
+                    if (NT_SUCCESS(smcStatus)) {
+                        context->MtDiagGpioSmcWrites++;
+                        gpioWriteStatus = smcStatus;
+                    }
+                }
+                context->MtDiagGpioStatus = gpioWriteStatus;
+                if (NT_SUCCESS(gpioWriteStatus))
+                    context->MtDiagGpioWrites++;
+                MTP_LOG(NT_SUCCESS(gpioWriteStatus) ?
+                            DPFLTR_INFO_LEVEL : DPFLTR_WARNING_LEVEL,
+                        "interface=%u pm2 afe-reset=%u cmd=%u status=%08lx\n",
+                        Endpoint->Interface, gpioLevel, Command,
+                        (ULONG)gpioWriteStatus);
+            }
+            if (doDelay) {
+                LARGE_INTEGER delay;
+
+                delay.QuadPart = -(LONGLONG)APPLE_MTP_POWER_SETTLE_MS * 10000LL;
+                (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            }
+            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+            if (InterlockedCompareExchange(&context->Active, 1, 1) == 0) {
+                AppleMtpBootstrapSendGateFinish(
+                    &context->BootstrapSendGate, 0, &shouldRequeue);
+                KeReleaseSpinLock(&context->TransportLock, oldIrql);
+                return STATUS_DEVICE_NOT_READY;
+            }
+        }
+    }
+    /* Re-verify after any unlocked window that the state has not moved on. */
+    if (!AppleMtpBootstrapSendGateCanCommit(
+            &Endpoint->Bootstrap, Command,
+            AppleMtpAnyBootstrapPendingLocked(context) ? 1 : 0)) {
+        AppleMtpBootstrapSendGateFinish(
+            &context->BootstrapSendGate, 0, &shouldRequeue);
+        KeReleaseSpinLock(&context->TransportLock, oldIrql);
+        if (shouldRequeue &&
+            InterlockedCompareExchange(&context->Active, 1, 1) != 0)
+            WdfWorkItemEnqueue(context->EndpointWorkItem);
+        return STATUS_DEVICE_BUSY;
     }
 
     sequence = context->TxSequence[APPLE_MTP_INTERFACE_COMM]++;
@@ -484,17 +829,6 @@ AppleMtpSendBootstrapCommand(
                 APPLE_MTP_POWER_PHASE_WILL_CHANGE :
                 APPLE_MTP_POWER_PHASE_HAS_CHANGED;
 
-        if (Endpoint->Bootstrap.PowerMethod ==
-                APPLE_MTP_POWER_METHOD_TRANSACTIONAL &&
-            Command == AppleMtpBootstrapCommandResetReleaseHas) {
-            LARGE_INTEGER delay;
-
-            delay.QuadPart = -(LONGLONG)APPLE_MTP_POWER_SETTLE_MS * 10000LL;
-            KeReleaseSpinLock(&context->TransportLock, oldIrql);
-            KeDelayExecutionThread(KernelMode, FALSE, &delay);
-            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
-        }
-
         mtpStatus = AppleMtpBuildResetInterfacePacket(
             sequence, Endpoint->Interface, state,
             Endpoint->Bootstrap.PowerMethod, phase, 0U,
@@ -521,9 +855,15 @@ AppleMtpSendBootstrapCommand(
                 AppleMtpBootstrapReportId(Command);
             Endpoint->BootstrapDeadline100ns =
                 AppleMtpOperationDeadline(context);
+            sent = 1;
         }
     }
+    AppleMtpBootstrapSendGateFinish(
+        &context->BootstrapSendGate, sent, &shouldRequeue);
     KeReleaseSpinLock(&context->TransportLock, oldIrql);
+    if (shouldRequeue &&
+        InterlockedCompareExchange(&context->Active, 1, 1) != 0)
+        WdfWorkItemEnqueue(context->EndpointWorkItem);
     return status;
 }
 
@@ -820,6 +1160,52 @@ AppleMtpHandleCommandResponse(
         WdfWorkItemEnqueue(Context->EndpointWorkItem);
         return;
     }
+    if (endpoint != NULL && endpoint->Kind == AppleMtpHidActuator &&
+        Context->ActuatorInitPending &&
+        Context->ActuatorInitSequence == Message->Packet->Sequence) {
+        BOOLEAN queueWork = TRUE;
+
+        mtpStatus = AppleMtpValidateAck(
+            Message, Context->ActuatorInitSequence, endpoint->Interface,
+            AppleMtpFeatureReport, Context->ActuatorInitRequestType,
+            Context->ActuatorInitReportId, &ack);
+        Context->ActuatorInitPending = FALSE;
+        Context->ActuatorInitDeadline100ns = 0ULL;
+        if (Context->ActuatorInitStage == AppleMtpActuatorInitGetPress) {
+            if (mtpStatus == AppleMtpSuccess && ack.ReturnCode == 0U) {
+                (void)AppleTrackpadHapticsStoreFactoryWaveform(
+                    &Context->Haptics, APPLE_TAPTIC_PRESS_WAVEFORM,
+                    ack.Response, ack.ResponseLength);
+            }
+            Context->ActuatorInitStage = AppleMtpActuatorInitGetRelease;
+        } else if (Context->ActuatorInitStage == AppleMtpActuatorInitGetRelease) {
+            if (mtpStatus == AppleMtpSuccess && ack.ReturnCode == 0U) {
+                (void)AppleTrackpadHapticsStoreFactoryWaveform(
+                    &Context->Haptics, APPLE_TAPTIC_RELEASE_WAVEFORM,
+                    ack.Response, ack.ResponseLength);
+            }
+            Context->ActuatorInitStage = AppleMtpActuatorInitSetHostMode;
+        } else if (Context->ActuatorInitStage == AppleMtpActuatorInitSetHostMode) {
+            if (mtpStatus == AppleMtpSuccess && ack.ReturnCode == 0U) {
+                PAPPLE_MTP_ENDPOINT mtEndpoint =
+                    AppleMtpFindEndpointByKind(Context, AppleMtpHidMultiTouch);
+
+                Context->Haptics.HostModeActive = 1U;
+                AppleTrackpadHapticsResetForce(&Context->Haptics);
+                if (mtEndpoint != NULL)
+                    AppleTrackpadPrecisionSetHostButton(
+                        &mtEndpoint->Precision, 1, 0);
+            } else {
+                Context->Haptics.HostModeActive = 0U;
+            }
+            Context->ActuatorInitStage = AppleMtpActuatorInitDone;
+            Context->TelemetryForcePublish = TRUE;
+        }
+        KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+        if (queueWork)
+            WdfWorkItemEnqueue(Context->EndpointWorkItem);
+        return;
+    }
     if (endpoint == NULL || endpoint->PendingHandle == NULL) {
         KeReleaseSpinLock(&Context->TransportLock, oldIrql);
         return;
@@ -982,11 +1368,19 @@ AppleMtpHandleInputReport(
         return;
     }
     if (endpoint->Kind == AppleMtpHidMultiTouch) {
+        ULONGLONG now100ns = KeQueryInterruptTime();
+
         KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
-        status = AppleTrackpadPrecisionTranslateMtp(
+        if (Context->Haptics.HostModeActive) {
+            AppleTrackpadPrecisionSetHostButton(
+                &endpoint->Precision, 1, Context->Haptics.ButtonDown);
+        }
+        status = AppleTrackpadPrecisionTranslateMtpAtTime(
             &endpoint->Precision, report.WireReport,
             report.WireReportLength,
-            (USHORT)(KeQueryInterruptTime() / 1000U), precisionReport) ==
+            (USHORT)(now100ns / 1000ULL),
+            now100ns / 10000ULL,
+            precisionReport) ==
             AppleTrackpadPrecisionSuccess ?
             STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
         if (NT_SUCCESS(status))
@@ -997,6 +1391,64 @@ AppleMtpHandleInputReport(
                 tapReleaseReport, precisionReport, sizeof(tapReleaseReport));
             tapReleaseReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH - 1U] = 0U;
             submitTapRelease = TRUE;
+        }
+        if (NT_SUCCESS(status) && Context->Haptics.HostModeActive) {
+            APPLE_HAPTIC_CONTACT hContacts[APPLE_TRACKPAD_PRECISION_MAX_CONTACTS];
+            uint32_t resX = 99U;
+            uint32_t resY = 98U;
+            APPLE_HAPTIC_EVENT hapticEvent;
+            UCHAR playBuf[APPLE_TAPTIC_PLAY_REPORT_MAX];
+            size_t playLen;
+            uint8_t ci;
+
+            if (endpoint->Precision.WidthHundredthsMm != 0U &&
+                endpoint->Precision.RawMaxX > endpoint->Precision.RawMinX) {
+                uint64_t spanX = (uint64_t)((int64_t)endpoint->Precision.RawMaxX -
+                                            (int64_t)endpoint->Precision.RawMinX);
+                uint64_t r = (spanX * 100ULL +
+                              endpoint->Precision.WidthHundredthsMm / 2ULL) /
+                             endpoint->Precision.WidthHundredthsMm;
+                if (r > 0ULL && r <= UINT32_MAX)
+                    resX = (uint32_t)r;
+            }
+            if (endpoint->Precision.HeightHundredthsMm != 0U &&
+                endpoint->Precision.RawMaxY > endpoint->Precision.RawMinY) {
+                uint64_t spanY = (uint64_t)((int64_t)endpoint->Precision.RawMaxY -
+                                            (int64_t)endpoint->Precision.RawMinY);
+                uint64_t r = (spanY * 100ULL +
+                              endpoint->Precision.HeightHundredthsMm / 2ULL) /
+                             endpoint->Precision.HeightHundredthsMm;
+                if (r > 0ULL && r <= UINT32_MAX)
+                    resY = (uint32_t)r;
+            }
+            for (ci = 0U; ci < endpoint->Precision.LastConfidentCount; ci++) {
+                hContacts[ci].Slot = endpoint->Precision.LastConfidentSlots[ci];
+                hContacts[ci].X = endpoint->Precision.LastConfidentX[ci];
+                hContacts[ci].Y = endpoint->Precision.LastConfidentY[ci];
+                hContacts[ci].Pressure =
+                    endpoint->Precision.LastConfidentPressure[ci];
+            }
+            hapticEvent = AppleTrackpadHapticsStepForce(
+                &Context->Haptics, hContacts,
+                endpoint->Precision.LastConfidentCount,
+                resX, resY, now100ns / 10000ULL);
+            AppleTrackpadPrecisionSetHostButton(
+                &endpoint->Precision, 1, Context->Haptics.ButtonDown);
+            if (!submitTapRelease && endpoint->Precision.ButtonEnabled &&
+                !endpoint->Precision.ButtonDisabled) {
+                precisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH - 1U] =
+                    Context->Haptics.ButtonDown ? 1U : 0U;
+            }
+            if (hapticEvent != AppleHapticEventNone) {
+                playLen = AppleTrackpadHapticsBuildPlayReport(
+                    &Context->Haptics, hapticEvent, 0U, 0, playBuf);
+                if (playLen > 0U)
+                    AppleMtpPlayHapticLocked(Context, playBuf, playLen);
+                if (hapticEvent == AppleHapticEventPress)
+                    Context->Haptics.ClicksPlayed++;
+                else if (hapticEvent == AppleHapticEventDeepPress)
+                    Context->Haptics.DeepClicksPlayed++;
+            }
         }
         KeReleaseSpinLock(&Context->TransportLock, oldIrql);
         if (!NT_SUCCESS(status)) {
@@ -1024,6 +1476,20 @@ AppleMtpHandleInputReport(
                 Context->KblRepeatDir = (LONG)fnOut.KblRepeatDir;
                 Context->KblRepeatStart100ns = fnOut.KblRepeatDir != 0 ?
                     KeQueryInterruptTime() : 0ULL;
+            }
+        }
+        if (AppleKeyboardDetectNewKeyPress(
+                endpoint->LastPressedKeys,
+                translated ? fnOut.KeyboardReport : report.WireReport,
+                translated ? fnOut.KeyboardReportLength :
+                             report.WireReportLength) != 0) {
+            PAPPLE_MTP_ENDPOINT mtEndpoint =
+                AppleMtpFindEndpointByKind(Context, AppleMtpHidMultiTouch);
+
+            if (mtEndpoint != NULL) {
+                AppleTrackpadPrecisionNotifyKeyActivity(
+                    &mtEndpoint->Precision, KeQueryInterruptTime() / 10000ULL);
+                Context->KeyboardDwtTriggers++;
             }
         }
         KeReleaseSpinLock(&Context->TransportLock, oldIrql);
@@ -1259,8 +1725,24 @@ AppleMtpCompletePrecisionFeature(
             &Endpoint->Precision, HidTransferPacket->reportId,
             HidTransferPacket->reportBuffer,
             HidTransferPacket->reportBufferLen);
+        if (precisionStatus == AppleTrackpadPrecisionSuccess &&
+            AppleTrackpadPrecisionTakeHapticsDirty(&Endpoint->Precision)) {
+            PAPPLE_MTP_DEVICE_CONTEXT ctx = Endpoint->Device;
+
+            ctx->HapticIntensity = Endpoint->Precision.HapticIntensity;
+            ctx->HapticFeedbackEnabled = ctx->HapticIntensity > 0U;
+            ctx->ClickLevel = Endpoint->Precision.HapticClickLevel;
+            AppleTrackpadHapticsConfigure(
+                &ctx->Haptics, ctx->HapticFeedbackEnabled,
+                ctx->HapticIntensity, ctx->ClickLevel,
+                ctx->SilentClick, ctx->ForceClickEnabled);
+            ctx->SettingsPersistPending = TRUE;
+            ctx->TelemetryForcePublish = TRUE;
+        }
     }
     KeReleaseSpinLock(&Endpoint->Device->TransportLock, oldIrql);
+    if (Endpoint->Device->SettingsPersistPending)
+        WdfWorkItemEnqueue(Endpoint->Device->EndpointWorkItem);
 
     if (precisionStatus == AppleTrackpadPrecisionSuccess)
         status = STATUS_SUCCESS;
@@ -1290,10 +1772,34 @@ AppleMtpQueueVhfOperation(
     size_t length = 0;
     UCHAR sequence;
 
-    if (Endpoint->Kind == AppleMtpHidMultiTouch &&
-        Kind != AppleMtpVhfWriteReport) {
-        AppleMtpCompletePrecisionFeature(
-            Endpoint, VhfOperationHandle, HidTransferPacket, Kind);
+    if (Endpoint->Kind == AppleMtpHidMultiTouch) {
+        if (Kind != AppleMtpVhfWriteReport) {
+            AppleMtpCompletePrecisionFeature(
+                Endpoint, VhfOperationHandle, HidTransferPacket, Kind);
+            return;
+        }
+        /* Handle Windows 11 SimpleHapticsController Manual Trigger (0x43). */
+        if (HidTransferPacket != NULL &&
+            HidTransferPacket->reportBuffer != NULL &&
+            HidTransferPacket->reportId ==
+                APPLE_TRACKPAD_HAPTIC_TRIGGER_REPORT_ID) {
+            UCHAR playBuf[APPLE_TAPTIC_PLAY_REPORT_MAX];
+            size_t playLen;
+
+            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+            playLen = AppleTrackpadHapticsBuildManualTriggerReport(
+                &context->Haptics, HidTransferPacket->reportBuffer,
+                HidTransferPacket->reportBufferLen, playBuf);
+            if (playLen > 0U) {
+                AppleMtpPlayHapticLocked(context, playBuf, playLen);
+                context->Haptics.ManualTriggersPlayed++;
+            }
+            KeReleaseSpinLock(&context->TransportLock, oldIrql);
+            (void)VhfAsyncOperationComplete(VhfOperationHandle, STATUS_SUCCESS);
+            return;
+        }
+        (void)VhfAsyncOperationComplete(
+            VhfOperationHandle, STATUS_NOT_SUPPORTED);
         return;
     }
 
@@ -1431,6 +1937,52 @@ AppleMtpEvtOperationTimeout(
         (now - context->KblRepeatStart100ns) >=
             APPLE_MTP_KBL_REPEAT_DELAY_100NS) {
         kblRepeatStep = context->KblRepeatDir;
+    }
+    {
+        PAPPLE_MTP_ENDPOINT mtEndpoint =
+            AppleMtpFindEndpointByKind(context, AppleMtpHidMultiTouch);
+
+        if (mtEndpoint != NULL && mtEndpoint->Vhf != NULL) {
+            ULONG telemetrySeq =
+                mtEndpoint->PrecisionReportsTranslated +
+                context->KeyboardDwtTriggers +
+                mtEndpoint->Precision.PalmClassRejections +
+                mtEndpoint->Precision.PalmAreaRejections +
+                mtEndpoint->Precision.PalmTypingRejections +
+                mtEndpoint->Precision.PalmClicksSuppressed +
+                (ULONG)mtEndpoint->Precision.MtpTouchStatesDetected +
+                context->Haptics.ClicksPlayed +
+                context->Haptics.DeepClicksPlayed +
+                context->Haptics.ManualTriggersPlayed +
+                ((ULONG)context->Haptics.HostModeActive << 8) +
+                ((ULONG)context->HapticIntensity << 16) +
+                ((ULONG)context->ClickLevel << 24);
+
+            if ((context->TelemetryForcePublish ||
+                 context->SettingsPersistPending ||
+                 telemetrySeq != context->LastTelemetrySeq) &&
+                (context->LastTelemetryPublish100ns == 0ULL ||
+                 now < context->LastTelemetryPublish100ns ||
+                 (now - context->LastTelemetryPublish100ns) >=
+                     APPLE_MTP_HID_TELEMETRY_INTERVAL_100NS)) {
+                queueWork = TRUE;
+            }
+        }
+    }
+    if (context->ActuatorInitPending &&
+        AppleMtpDeadlineExpired(now, context->ActuatorInitDeadline100ns)) {
+        context->ActuatorInitPending = FALSE;
+        context->ActuatorInitDeadline100ns = 0ULL;
+        if (context->ActuatorInitStage == AppleMtpActuatorInitGetPress)
+            context->ActuatorInitStage = AppleMtpActuatorInitGetRelease;
+        else if (context->ActuatorInitStage == AppleMtpActuatorInitGetRelease)
+            context->ActuatorInitStage = AppleMtpActuatorInitSetHostMode;
+        else {
+            context->Haptics.HostModeActive = 0U;
+            context->ActuatorInitStage = AppleMtpActuatorInitDone;
+            context->TelemetryForcePublish = TRUE;
+        }
+        queueWork = TRUE;
     }
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
         PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
@@ -1635,7 +2187,7 @@ AppleMtpOpenGpioTarget(
     if (!NT_SUCCESS(status))
         return status;
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(
-        &openParams, &path, GENERIC_WRITE);
+        &openParams, &path, GENERIC_READ | GENERIC_WRITE);
     status = WdfIoTargetOpen(GpioInterface->Target, &openParams);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(GpioInterface->Target);
@@ -1825,6 +2377,56 @@ AppleMtpServicePendingGpio(
 }
 
 static NTSTATUS
+AppleMtpOpenPm2AfeResetTarget(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    PAPPLE_MTP_GPIO_CONNECTION connection;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    UNICODE_STRING path;
+    WCHAR pathBuffer[RESOURCE_HUB_PATH_CHARS];
+    NTSTATUS status;
+
+    if (Context->Pm2AfeResetTarget != NULL)
+        return STATUS_SUCCESS;
+    connection =
+        &Context->GpioConnections[APPLE_MTP_GPIO_CONNECTION_AFE_RESET];
+    if (!connection->Present)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    RtlZeroMemory(pathBuffer, sizeof(pathBuffer));
+    path.Buffer = pathBuffer;
+    path.Length = 0;
+    path.MaximumLength = sizeof(pathBuffer);
+    status = RESOURCE_HUB_CREATE_PATH_FROM_ID(
+        &path, connection->IdLowPart, connection->IdHighPart);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = Context->Device;
+    status = WdfIoTargetCreate(
+        Context->Device, &attributes, &Context->Pm2AfeResetTarget);
+    if (!NT_SUCCESS(status))
+        return status;
+    /*
+     * Read+write, as in the documented GpioClx output-pin pattern.  J815
+     * boot 27: a GENERIC_WRITE-only handle opened, but GpioClx failed every
+     * IOCTL_GPIO_WRITE_PINS on it with STATUS_ACCESS_DENIED without ever
+     * calling the controller's ConnectIoPins (SMC GPIO ConnectCalls 0).
+     */
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(
+        &openParams, &path, GENERIC_READ | GENERIC_WRITE);
+    status = WdfIoTargetOpen(Context->Pm2AfeResetTarget, &openParams);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(Context->Pm2AfeResetTarget);
+        Context->Pm2AfeResetTarget = NULL;
+    }
+    return status;
+}
+
+static NTSTATUS
 AppleMtpPrepareEndpointResources(
     PAPPLE_MTP_ENDPOINT Endpoint
     )
@@ -1841,9 +2443,18 @@ AppleMtpPrepareEndpointResources(
         else
             gpioStatus = AppleMtpOpenGpioTarget(
                 Endpoint->Device, gpioInterface);
+    } else if (Endpoint->Kind == AppleMtpHidMultiTouch &&
+               Endpoint->Device->GpioConnections[
+                   APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present) {
+        /* Soft-fail: record status but never disable keyboard/MTP if SMC GPIO
+         * is momentarily unavailable. */
+        Endpoint->Device->MtDiagGpioStatus =
+            AppleMtpOpenPm2AfeResetTarget(Endpoint->Device);
     }
-    if (Endpoint->Bootstrap.RequiresFirmware)
+    if (Endpoint->Bootstrap.RequiresFirmware) {
         firmwareStatus = AppleMtpLoadTrackpadFirmware(Endpoint);
+        Endpoint->Device->MtDiagFwStatus = firmwareStatus;
+    }
     status = AppleMtpBootstrapResourcesReady(
         &Endpoint->Bootstrap, NT_SUCCESS(gpioStatus),
         NT_SUCCESS(firmwareStatus));
@@ -1969,6 +2580,407 @@ AppleMtpSeedVhfChildDevnode(
     return seeded;
 }
 
+static void
+AppleMtpWriteStatusUlong(
+    WDFKEY Key,
+    PCWSTR Name,
+    ULONG Value
+    )
+{
+    UNICODE_STRING valueName;
+
+    RtlInitUnicodeString(&valueName, Name);
+    (void)WdfRegistryAssignULong(Key, &valueName, Value);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+AppleMtpStepActuatorInit(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    PAPPLE_MTP_ENDPOINT actuator;
+    KIRQL oldIrql;
+    APPLE_MTP_STATUS mtpStatus = AppleMtpInvalidArgument;
+    NTSTATUS status = STATUS_SUCCESS;
+    size_t packetLength = 0;
+    UCHAR sequence;
+    UCHAR reportId = 0U;
+    APPLE_MTP_REQUEST_TYPE reqType = AppleMtpGetReport;
+    UCHAR hostModeCmd[2] = { APPLE_TAPTIC_REPORT_MODE, 1U };
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    if (InterlockedCompareExchange(&Context->Active, 1, 1) == 0 ||
+        Context->ActuatorInitPending ||
+        Context->ActuatorInitStage == AppleMtpActuatorInitDone) {
+        KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+        return;
+    }
+    actuator = AppleMtpFindEndpointByKind(Context, AppleMtpHidActuator);
+    if (actuator == NULL || actuator->Vhf == NULL) {
+        KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+        return;
+    }
+    if (Context->ActuatorInitStage == AppleMtpActuatorInitIdle)
+        Context->ActuatorInitStage = AppleMtpActuatorInitGetPress;
+
+    sequence = Context->TxSequence[actuator->Interface]++;
+    if (Context->ActuatorInitStage == AppleMtpActuatorInitGetPress) {
+        reportId = APPLE_TAPTIC_PRESS_WAVEFORM;
+        reqType = AppleMtpGetReport;
+        mtpStatus = AppleMtpBuildGetReportPacket(
+            sequence, actuator->Interface, AppleMtpFeatureReport,
+            reportId, Context->TxPacket, sizeof(Context->TxPacket),
+            &packetLength);
+    } else if (Context->ActuatorInitStage == AppleMtpActuatorInitGetRelease) {
+        reportId = APPLE_TAPTIC_RELEASE_WAVEFORM;
+        reqType = AppleMtpGetReport;
+        mtpStatus = AppleMtpBuildGetReportPacket(
+            sequence, actuator->Interface, AppleMtpFeatureReport,
+            reportId, Context->TxPacket, sizeof(Context->TxPacket),
+            &packetLength);
+    } else if (Context->ActuatorInitStage == AppleMtpActuatorInitSetHostMode) {
+        reportId = APPLE_TAPTIC_REPORT_MODE;
+        reqType = AppleMtpSetReport;
+        mtpStatus = AppleMtpBuildSetReportPacket(
+            sequence, actuator->Interface, AppleMtpFeatureReport,
+            hostModeCmd, sizeof(hostModeCmd), Context->TxPacket,
+            sizeof(Context->TxPacket), &packetLength);
+    }
+    status = AppleMtpStatusToNtStatus(mtpStatus);
+    if (NT_SUCCESS(status)) {
+        status = AppleMtpTransmitLocked(
+            Context, Context->TxPacket, packetLength);
+    }
+    if (NT_SUCCESS(status)) {
+        Context->ActuatorInitPending = TRUE;
+        Context->ActuatorInitSequence = sequence;
+        Context->ActuatorInitReportId = reportId;
+        Context->ActuatorInitRequestType = reqType;
+        Context->ActuatorInitDeadline100ns =
+            KeQueryInterruptTime() + APPLE_MTP_HID_ACTUATOR_INIT_TIMEOUT_100NS;
+    }
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+AppleMtpPersistSettings(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    WDFKEY paramsKey = NULL;
+    KIRQL oldIrql;
+    BOOLEAN persist = FALSE;
+    ULONG hapticEnabled = 0U;
+    ULONG hapticIntensity = 0U;
+    ULONG clickLevel = 0U;
+    ULONG silentClick = 0U;
+    ULONG forceClick = 0U;
+    ULONG tapToClick = 0U;
+    ULONG palmEnabled = 0U;
+    ULONG palmDelay = 0U;
+    ULONG palmEdge = 0U;
+    ULONG fnMode = 0U;
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    if (Context->SettingsPersistPending) {
+        persist = TRUE;
+        Context->SettingsPersistPending = FALSE;
+        hapticEnabled = Context->HapticFeedbackEnabled ? 1U : 0U;
+        hapticIntensity = Context->HapticIntensity;
+        clickLevel = Context->ClickLevel;
+        silentClick = Context->SilentClick ? 1U : 0U;
+        forceClick = Context->ForceClickEnabled ? 1U : 0U;
+        tapToClick = Context->TapToClickFallback ? 1U : 0U;
+        palmEnabled = Context->PalmRejectionEnabled ? 1U : 0U;
+        palmDelay = Context->PalmTypingDelayMs;
+        palmEdge = Context->PalmEdgeZonePercent;
+        fnMode = Context->FnMode;
+    }
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+
+    if (!persist)
+        return;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Context->Device), KEY_READ | KEY_WRITE,
+            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+        return;
+
+    AppleMtpWriteStatusUlong(paramsKey, L"HapticFeedbackEnabled", hapticEnabled);
+    AppleMtpWriteStatusUlong(paramsKey, L"HapticIntensity", hapticIntensity);
+    AppleMtpWriteStatusUlong(paramsKey, L"ClickLevel", clickLevel);
+    AppleMtpWriteStatusUlong(paramsKey, L"SilentClick", silentClick);
+    AppleMtpWriteStatusUlong(paramsKey, L"ForceClickEnabled", forceClick);
+    AppleMtpWriteStatusUlong(paramsKey, L"TapToClickFallback", tapToClick);
+    AppleMtpWriteStatusUlong(paramsKey, L"PalmRejectionEnabled", palmEnabled);
+    AppleMtpWriteStatusUlong(paramsKey, L"PalmTypingDelayMs", palmDelay);
+    AppleMtpWriteStatusUlong(paramsKey, L"PalmEdgeZonePercent", palmEdge);
+    AppleMtpWriteStatusUlong(paramsKey, L"FnMode", fnMode);
+    WdfRegistryClose(paramsKey);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+AppleMtpPublishTelemetry(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    PAPPLE_MTP_ENDPOINT mtEndpoint;
+    PAPPLE_MTP_ENDPOINT actEndpoint;
+    WDFKEY paramsKey = NULL;
+    WDFKEY statusKey = NULL;
+    UNICODE_STRING subkeyName;
+    KIRQL oldIrql;
+    ULONGLONG now = KeQueryInterruptTime();
+    ULONG seq = 0U;
+    ULONG widthMm = 0U;
+    ULONG heightMm = 0U;
+    ULONG rawMinX = 0U;
+    ULONG rawMaxX = 0U;
+    ULONG rawMinY = 0U;
+    ULONG rawMaxY = 0U;
+    ULONG reportsTranslated = 0U;
+    ULONG dwtTriggers = 0U;
+    ULONG classRejections = 0U;
+    ULONG areaRejections = 0U;
+    ULONG typingRejections = 0U;
+    ULONG clicksSuppressed = 0U;
+    ULONG touchStatesDetected = 0U;
+    ULONG actuatorReady = 0U;
+    ULONG hostHapticActive = 0U;
+    ULONG factoryPressStrength = 0U;
+    ULONG factoryReleaseStrength = 0U;
+    ULONG factoryPressLen = 0U;
+    ULONG factoryReleaseLen = 0U;
+    ULONG hapticClicksPlayed = 0U;
+    ULONG deepClicksPlayed = 0U;
+    ULONG manualTriggersPlayed = 0U;
+    ULONG hapticEnabled = 0U;
+    ULONG hapticIntensity = 0U;
+    ULONG clickLevel = 0U;
+    ULONG silentClick = 0U;
+    ULONG forceClick = 0U;
+    BOOLEAN publish = FALSE;
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    mtEndpoint = AppleMtpFindEndpointByKind(Context, AppleMtpHidMultiTouch);
+    actEndpoint = AppleMtpFindEndpointByKind(Context, AppleMtpHidActuator);
+    if (mtEndpoint != NULL && mtEndpoint->Vhf != NULL) {
+        seq = mtEndpoint->PrecisionReportsTranslated +
+              Context->KeyboardDwtTriggers +
+              mtEndpoint->Precision.PalmClassRejections +
+              mtEndpoint->Precision.PalmAreaRejections +
+              mtEndpoint->Precision.PalmTypingRejections +
+              mtEndpoint->Precision.PalmClicksSuppressed +
+              (ULONG)mtEndpoint->Precision.MtpTouchStatesDetected +
+              Context->Haptics.ClicksPlayed +
+              Context->Haptics.DeepClicksPlayed +
+              Context->Haptics.ManualTriggersPlayed +
+              ((ULONG)Context->Haptics.HostModeActive << 8) +
+              ((ULONG)Context->HapticIntensity << 16) +
+              ((ULONG)Context->ClickLevel << 24);
+        if (Context->TelemetryForcePublish || seq != Context->LastTelemetrySeq) {
+            publish = TRUE;
+            Context->TelemetryForcePublish = FALSE;
+            Context->LastTelemetrySeq = seq;
+            Context->LastTelemetryPublish100ns = now;
+            widthMm = mtEndpoint->Precision.WidthHundredthsMm;
+            heightMm = mtEndpoint->Precision.HeightHundredthsMm;
+            rawMinX = (ULONG)(LONG)mtEndpoint->Precision.RawMinX;
+            rawMaxX = (ULONG)(LONG)mtEndpoint->Precision.RawMaxX;
+            rawMinY = (ULONG)(LONG)mtEndpoint->Precision.RawMinY;
+            rawMaxY = (ULONG)(LONG)mtEndpoint->Precision.RawMaxY;
+            reportsTranslated = mtEndpoint->PrecisionReportsTranslated;
+            dwtTriggers = Context->KeyboardDwtTriggers;
+            classRejections = mtEndpoint->Precision.PalmClassRejections;
+            areaRejections = mtEndpoint->Precision.PalmAreaRejections;
+            typingRejections = mtEndpoint->Precision.PalmTypingRejections;
+            clicksSuppressed = mtEndpoint->Precision.PalmClicksSuppressed;
+            touchStatesDetected =
+                (ULONG)mtEndpoint->Precision.MtpTouchStatesDetected;
+            actuatorReady = (actEndpoint != NULL && actEndpoint->Vhf != NULL) ?
+                1U : 0U;
+            hostHapticActive = Context->Haptics.HostModeActive ? 1U : 0U;
+            factoryPressLen = (ULONG)Context->Haptics.PressBodyLength;
+            factoryReleaseLen = (ULONG)Context->Haptics.ReleaseBodyLength;
+            factoryPressStrength = factoryPressLen >= 3U ?
+                Context->Haptics.PressBody[1] : 0U;
+            factoryReleaseStrength = factoryReleaseLen >= 3U ?
+                Context->Haptics.ReleaseBody[1] : 0U;
+            hapticClicksPlayed = Context->Haptics.ClicksPlayed;
+            deepClicksPlayed = Context->Haptics.DeepClicksPlayed;
+            manualTriggersPlayed = Context->Haptics.ManualTriggersPlayed;
+            hapticEnabled = Context->HapticFeedbackEnabled ? 1U : 0U;
+            hapticIntensity = Context->HapticIntensity;
+            clickLevel = Context->ClickLevel;
+            silentClick = Context->SilentClick ? 1U : 0U;
+            forceClick = Context->ForceClickEnabled ? 1U : 0U;
+        }
+    }
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+
+    if (!publish)
+        return;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Context->Device), KEY_READ | KEY_WRITE,
+            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+        return;
+
+    RtlInitUnicodeString(&subkeyName, L"Status");
+    if (NT_SUCCESS(WdfRegistryCreateKey(
+            paramsKey, &subkeyName, KEY_WRITE, REG_OPTION_VOLATILE, NULL,
+            WDF_NO_OBJECT_ATTRIBUTES, &statusKey))) {
+        AppleMtpWriteStatusUlong(
+            statusKey, L"DriverVersion", APPLE_MTP_HID_TELEMETRY_VERSION);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmRejectionEnabled",
+            Context->PalmRejectionEnabled ? 1U : 0U);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmClassToolMajor", Context->PalmClassToolMajor);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmLargeToolMajor", Context->PalmLargeToolMajor);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmTouchMajor", Context->PalmTouchMajor);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmTypingDelayMs", Context->PalmTypingDelayMs);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmEdgeZonePercent", Context->PalmEdgeZonePercent);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"SensorWidthHundredthsMm", widthMm);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"SensorHeightHundredthsMm", heightMm);
+        AppleMtpWriteStatusUlong(statusKey, L"RawMinX", rawMinX);
+        AppleMtpWriteStatusUlong(statusKey, L"RawMaxX", rawMaxX);
+        AppleMtpWriteStatusUlong(statusKey, L"RawMinY", rawMinY);
+        AppleMtpWriteStatusUlong(statusKey, L"RawMaxY", rawMaxY);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"MtpTouchStatesDetected", touchStatesDetected);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PrecisionReportsTranslated", reportsTranslated);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"KeyboardDwtTriggers", dwtTriggers);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmClassRejections", classRejections);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmAreaRejections", areaRejections);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmTypingRejections", typingRejections);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmClicksSuppressed", clicksSuppressed);
+        AppleMtpWriteStatusUlong(statusKey, L"HapticEnabled", hapticEnabled);
+        AppleMtpWriteStatusUlong(statusKey, L"HapticIntensity", hapticIntensity);
+        AppleMtpWriteStatusUlong(statusKey, L"ClickLevel", clickLevel);
+        AppleMtpWriteStatusUlong(statusKey, L"SilentClick", silentClick);
+        AppleMtpWriteStatusUlong(statusKey, L"ForceClickEnabled", forceClick);
+        AppleMtpWriteStatusUlong(statusKey, L"ActuatorReady", actuatorReady);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"HostHapticActive", hostHapticActive);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"FactoryPressStrength", factoryPressStrength);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"FactoryReleaseStrength", factoryReleaseStrength);
+        AppleMtpWriteStatusUlong(statusKey, L"FactoryPressLen", factoryPressLen);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"FactoryReleaseLen", factoryReleaseLen);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"HapticClicksPlayed", hapticClicksPlayed);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"DeepClicksPlayed", deepClicksPlayed);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"ManualTriggersPlayed", manualTriggersPlayed);
+        WdfRegistryClose(statusKey);
+    }
+    WdfRegistryClose(paramsKey);
+}
+
+static void
+AppleMtpPublishMtDiag(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    PAPPLE_MTP_ENDPOINT mtEndpoint;
+    WDFKEY paramsKey = NULL;
+    WDFKEY diagKey = NULL;
+    UNICODE_STRING subkeyName;
+    KIRQL oldIrql;
+    ULONG state = 0U;
+    ULONG powerMethod = 0U;
+    ULONG readyObserved = 0U;
+    ULONG fwLen = 0U;
+    ULONG vhfCreated = 0U;
+    ULONG gpioPresent = 0U;
+    ULONG gpioOpen = 0U;
+    ULONG reportsTranslated = 0U;
+    ULONG fingerprint;
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    mtEndpoint = AppleMtpFindEndpointByKind(Context, AppleMtpHidMultiTouch);
+    gpioPresent = Context->GpioConnections[
+        APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present ? 1U : 0U;
+    gpioOpen = Context->Pm2AfeResetTarget != NULL ? 1U : 0U;
+    if (mtEndpoint != NULL) {
+        state = (ULONG)mtEndpoint->Bootstrap.State;
+        powerMethod = (ULONG)mtEndpoint->Bootstrap.PowerMethod;
+        readyObserved = mtEndpoint->Bootstrap.ReadyObserved ? 1U : 0U;
+        fwLen = mtEndpoint->FirmwareLength;
+        vhfCreated = mtEndpoint->Vhf != NULL ? 1U : 0U;
+        reportsTranslated = mtEndpoint->PrecisionReportsTranslated;
+    }
+    fingerprint = (state & 0xFFU) | ((powerMethod & 0xFU) << 8) |
+                  ((readyObserved & 1U) << 12) | ((vhfCreated & 1U) << 13) |
+                  ((gpioPresent & 1U) << 14) | ((gpioOpen & 1U) << 15) |
+                  ((Context->MtDiagGpioWrites & 0xFFU) << 16) |
+                  ((Context->MtDiagLastCmd & 0xFFU) << 24);
+    if (fingerprint == Context->MtDiagLastState) {
+        KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+        return;
+    }
+    Context->MtDiagLastState = fingerprint;
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Context->Device), KEY_READ | KEY_WRITE,
+            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+        return;
+
+    RtlInitUnicodeString(&subkeyName, L"MtDiag");
+    if (NT_SUCCESS(WdfRegistryCreateKey(
+            paramsKey, &subkeyName, KEY_WRITE, REG_OPTION_NON_VOLATILE, NULL,
+            WDF_NO_OBJECT_ATTRIBUTES, &diagKey))) {
+        AppleMtpWriteStatusUlong(diagKey, L"DriverVersion",
+                                 APPLE_MTP_HID_TELEMETRY_VERSION);
+        AppleMtpWriteStatusUlong(diagKey, L"State", state);
+        AppleMtpWriteStatusUlong(diagKey, L"PowerMethod", powerMethod);
+        AppleMtpWriteStatusUlong(diagKey, L"ReadyObserved", readyObserved);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioPresent", gpioPresent);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioOpen", gpioOpen);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioStatus",
+                                 (ULONG)Context->MtDiagGpioStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioWrites",
+                                 Context->MtDiagGpioWrites);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioSmcWrites",
+                                 Context->MtDiagGpioSmcWrites);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioSmcStatus",
+                                 (ULONG)Context->MtDiagGpioSmcStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"FwStatus",
+                                 (ULONG)Context->MtDiagFwStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"FwLen", fwLen);
+        AppleMtpWriteStatusUlong(diagKey, L"LastCmd", Context->MtDiagLastCmd);
+        AppleMtpWriteStatusUlong(diagKey, L"LastCmdStatus",
+                                 (ULONG)Context->MtDiagLastCmdStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"VhfCreated", vhfCreated);
+        AppleMtpWriteStatusUlong(diagKey, L"VhfStatus",
+                                 (ULONG)Context->MtDiagVhfStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"ReportsTranslated",
+                                 reportsTranslated);
+        WdfRegistryClose(diagKey);
+    }
+    WdfRegistryClose(paramsKey);
+}
+
 VOID
 AppleMtpEvtEndpointWorkItem(
     WDFWORKITEM WorkItem
@@ -2054,6 +3066,10 @@ AppleMtpEvtEndpointWorkItem(
             status = AppleMtpSendBootstrapCommand(endpoint, command);
             if (status == STATUS_DEVICE_BUSY)
                 continue;
+            if (endpoint->Kind == AppleMtpHidMultiTouch) {
+                context->MtDiagLastCmd = (ULONG)command;
+                context->MtDiagLastCmdStatus = (ULONG)status;
+            }
             if (!NT_SUCCESS(status)) {
                 AppleMtpBootstrapFail(&endpoint->Bootstrap);
                 endpoint->CreatePending = FALSE;
@@ -2062,6 +3078,7 @@ AppleMtpEvtEndpointWorkItem(
                         DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
                     "interface=%u bootstrap-command=%u status=%08lx\n",
                     endpoint->Interface, command, status);
+            AppleMtpPublishMtDiag(context);
             /* One COMM transaction per pass. Its ACK queues the next pass. */
             return;
         }
@@ -2150,7 +3167,245 @@ AppleMtpEvtEndpointWorkItem(
                 "interface=%u kind=%u descriptor=%u vhf=%08lx\n",
                 endpoint->Interface, endpoint->Kind,
                 endpoint->DescriptorLength, status);
+        if (endpoint->Kind == AppleMtpHidMultiTouch) {
+            context->MtDiagVhfStatus = status;
+        }
+        if (NT_SUCCESS(status) &&
+            (endpoint->Kind == AppleMtpHidMultiTouch ||
+             endpoint->Kind == AppleMtpHidActuator)) {
+            KIRQL oldIrql;
+
+            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+            context->TelemetryForcePublish = TRUE;
+            KeReleaseSpinLock(&context->TransportLock, oldIrql);
+        }
     }
+    AppleMtpStepActuatorInit(context);
+    AppleMtpPersistSettings(context);
+    AppleMtpPublishMtDiag(context);
+    AppleMtpPublishTelemetry(context);
+}
+
+static void
+AppleMtpFillSettingsLocked(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    PAPPLE_MTP_SETTINGS OutBuf
+    )
+{
+    PAPPLE_MTP_ENDPOINT mtEndpoint;
+    PAPPLE_MTP_ENDPOINT actEndpoint;
+
+    RtlZeroMemory(OutBuf, sizeof(*OutBuf));
+    mtEndpoint = AppleMtpFindEndpointByKind(Context, AppleMtpHidMultiTouch);
+    actEndpoint = AppleMtpFindEndpointByKind(Context, AppleMtpHidActuator);
+    OutBuf->Version = APPLE_MTP_SETTINGS_VERSION;
+    OutBuf->HapticEnabled = Context->HapticFeedbackEnabled ? 1U : 0U;
+    OutBuf->HapticIntensity = Context->HapticIntensity;
+    OutBuf->ClickLevel = Context->ClickLevel;
+    OutBuf->SilentClick = Context->SilentClick ? 1U : 0U;
+    OutBuf->ForceClickEnabled = Context->ForceClickEnabled ? 1U : 0U;
+    OutBuf->TapToClick = Context->TapToClickFallback ? 1U : 0U;
+    OutBuf->PalmRejectionEnabled = Context->PalmRejectionEnabled ? 1U : 0U;
+    OutBuf->PalmTypingDelayMs = Context->PalmTypingDelayMs;
+    OutBuf->PalmEdgeZonePercent = Context->PalmEdgeZonePercent;
+    OutBuf->FnMode = Context->FnMode;
+    OutBuf->ActuatorReady =
+        (actEndpoint != NULL && actEndpoint->Vhf != NULL) ? 1U : 0U;
+    OutBuf->HostHapticActive = Context->Haptics.HostModeActive ? 1U : 0U;
+    OutBuf->FactoryPressStrength = Context->Haptics.PressBodyLength >= 3U ?
+        Context->Haptics.PressBody[1] : 0U;
+    OutBuf->FactoryReleaseStrength =
+        Context->Haptics.ReleaseBodyLength >= 3U ?
+            Context->Haptics.ReleaseBody[1] : 0U;
+    if (mtEndpoint != NULL) {
+        OutBuf->SensorWidthHundredthsMm =
+            mtEndpoint->Precision.WidthHundredthsMm;
+        OutBuf->SensorHeightHundredthsMm =
+            mtEndpoint->Precision.HeightHundredthsMm;
+        OutBuf->PalmRejectionsTotal =
+            mtEndpoint->Precision.PalmClassRejections +
+            mtEndpoint->Precision.PalmAreaRejections +
+            mtEndpoint->Precision.PalmTypingRejections;
+    }
+    OutBuf->HapticClicksPlayed = Context->Haptics.ClicksPlayed;
+    OutBuf->DeepClicksPlayed = Context->Haptics.DeepClicksPlayed;
+}
+
+VOID
+AppleMtpEvtIoDeviceControl(
+    WDFQUEUE Queue,
+    WDFREQUEST Request,
+    size_t OutputBufferLength,
+    size_t InputBufferLength,
+    ULONG IoControlCode
+    )
+{
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t info = 0;
+
+    if (IoControlCode == IOCTL_APPLE_MTP_GET_SETTINGS) {
+        PAPPLE_MTP_SETTINGS outBuf = NULL;
+        KIRQL oldIrql;
+
+        if (OutputBufferLength < sizeof(APPLE_MTP_SETTINGS)) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        status = WdfRequestRetrieveOutputBuffer(
+            Request, sizeof(APPLE_MTP_SETTINGS), (PVOID *)&outBuf, NULL);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+        KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+        AppleMtpFillSettingsLocked(context, outBuf);
+        KeReleaseSpinLock(&context->TransportLock, oldIrql);
+        info = sizeof(APPLE_MTP_SETTINGS);
+        status = STATUS_SUCCESS;
+    } else if (IoControlCode == IOCTL_APPLE_MTP_SET_SETTINGS) {
+        PAPPLE_MTP_SETTINGS inBuf = NULL;
+        PAPPLE_MTP_SETTINGS outBuf = NULL;
+        APPLE_MTP_SETTINGS req;
+        PAPPLE_MTP_ENDPOINT mtEndpoint;
+        PAPPLE_MTP_ENDPOINT kbdEndpoint;
+        KIRQL oldIrql;
+
+        if (InputBufferLength < sizeof(APPLE_MTP_SETTINGS)) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        status = WdfRequestRetrieveInputBuffer(
+            Request, sizeof(APPLE_MTP_SETTINGS), (PVOID *)&inBuf, NULL);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+        req = *inBuf;
+        if (req.Version != APPLE_MTP_SETTINGS_VERSION ||
+            req.HapticIntensity > APPLE_HAPTIC_INTENSITY_MAX ||
+            req.ClickLevel < APPLE_HAPTIC_CLICK_LIGHT ||
+            req.ClickLevel > APPLE_HAPTIC_CLICK_FIRM ||
+            req.PalmTypingDelayMs > APPLE_MTP_HID_PALM_TYPING_DELAY_MS_MAX ||
+            req.PalmEdgeZonePercent >
+                APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX ||
+            req.FnMode > APPLE_KBD_FN_MODE_FKEYS_FIRST) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        if (OutputBufferLength >= sizeof(APPLE_MTP_SETTINGS)) {
+            if (!NT_SUCCESS(WdfRequestRetrieveOutputBuffer(
+                    Request, sizeof(APPLE_MTP_SETTINGS),
+                    (PVOID *)&outBuf, NULL))) {
+                outBuf = NULL;
+            }
+        }
+
+        KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+        context->HapticFeedbackEnabled = req.HapticEnabled != 0U;
+        context->HapticIntensity = (UCHAR)req.HapticIntensity;
+        context->ClickLevel = (UCHAR)req.ClickLevel;
+        context->SilentClick = req.SilentClick != 0U;
+        context->ForceClickEnabled = req.ForceClickEnabled != 0U;
+        context->TapToClickFallback = req.TapToClick != 0U;
+        context->PalmRejectionEnabled = req.PalmRejectionEnabled != 0U;
+        context->PalmTypingDelayMs = (USHORT)req.PalmTypingDelayMs;
+        context->PalmEdgeZonePercent = (UCHAR)req.PalmEdgeZonePercent;
+        context->FnMode = req.FnMode;
+
+        AppleTrackpadHapticsConfigure(
+            &context->Haptics, context->HapticFeedbackEnabled,
+            context->HapticIntensity, context->ClickLevel,
+            context->SilentClick, context->ForceClickEnabled);
+
+        mtEndpoint = AppleMtpFindEndpointByKind(context, AppleMtpHidMultiTouch);
+        if (mtEndpoint != NULL) {
+            AppleTrackpadPrecisionConfigureTap(
+                &mtEndpoint->Precision, context->TapToClickFallback,
+                context->TapMaxTime100us, context->TapMaxDistanceRaw,
+                context->ButtonDisabled);
+            AppleTrackpadPrecisionConfigurePalm(
+                &mtEndpoint->Precision, context->PalmRejectionEnabled,
+                context->PalmClassToolMajor, context->PalmLargeToolMajor,
+                context->PalmTouchMajor, context->PalmTypingDelayMs,
+                context->PalmEdgeZonePercent);
+            AppleTrackpadPrecisionConfigureHaptics(
+                &mtEndpoint->Precision, 1,
+                context->HapticFeedbackEnabled ? context->HapticIntensity : 0U,
+                context->ClickLevel);
+        }
+        kbdEndpoint = AppleMtpFindEndpointByKind(context, AppleMtpHidKeyboard);
+        if (kbdEndpoint != NULL)
+            kbdEndpoint->KeyboardFn.FnMode = (uint8_t)context->FnMode;
+
+        if ((req.Flags & APPLE_MTP_SET_FLAG_PREVIEW_CLICK) != 0U) {
+            UCHAR playBuf[APPLE_TAPTIC_PLAY_REPORT_MAX];
+            size_t playLen = AppleTrackpadHapticsBuildPlayReport(
+                &context->Haptics, AppleHapticEventPress, 0U, 0, playBuf);
+            if (playLen > 0U) {
+                AppleMtpPlayHapticLocked(context, playBuf, playLen);
+                context->Haptics.ManualTriggersPlayed++;
+            }
+        }
+
+        if (outBuf != NULL) {
+            AppleMtpFillSettingsLocked(context, outBuf);
+            info = sizeof(APPLE_MTP_SETTINGS);
+        }
+
+        context->SettingsPersistPending = TRUE;
+        context->TelemetryForcePublish = TRUE;
+        KeReleaseSpinLock(&context->TransportLock, oldIrql);
+        WdfWorkItemEnqueue(context->EndpointWorkItem);
+        status = STATUS_SUCCESS;
+    } else if (IoControlCode == IOCTL_APPLE_MTP_TEST_HAPTIC) {
+        PAPPLE_MTP_TEST_HAPTIC_REQ req = NULL;
+        APPLE_HAPTIC_EVENT ev = AppleHapticEventNone;
+        UCHAR playBuf[APPLE_TAPTIC_PLAY_REPORT_MAX];
+        size_t playLen;
+        KIRQL oldIrql;
+
+        if (InputBufferLength < sizeof(APPLE_MTP_TEST_HAPTIC_REQ)) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        status = WdfRequestRetrieveInputBuffer(
+            Request, sizeof(APPLE_MTP_TEST_HAPTIC_REQ), (PVOID *)&req, NULL);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+        if (req->Version != APPLE_MTP_SETTINGS_VERSION ||
+            (req->Intensity != 0xFFFFFFFFU &&
+             req->Intensity > APPLE_HAPTIC_INTENSITY_MAX)) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        if (req->Kind == APPLE_MTP_TEST_HAPTIC_PRESS)
+            ev = AppleHapticEventPress;
+        else if (req->Kind == APPLE_MTP_TEST_HAPTIC_RELEASE)
+            ev = AppleHapticEventRelease;
+        else if (req->Kind == APPLE_MTP_TEST_HAPTIC_DEEP_CLICK)
+            ev = AppleHapticEventDeepPress;
+        else {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+        playLen = AppleTrackpadHapticsBuildPlayReport(
+            &context->Haptics, ev,
+            req->Intensity == 0xFFFFFFFFU ? 0U : (uint8_t)req->Intensity,
+            req->Intensity != 0xFFFFFFFFU, playBuf);
+        if (playLen > 0U) {
+            AppleMtpPlayHapticLocked(context, playBuf, playLen);
+            context->Haptics.ManualTriggersPlayed++;
+        }
+        KeReleaseSpinLock(&context->TransportLock, oldIrql);
+        status = STATUS_SUCCESS;
+    }
+
+    WdfRequestCompleteWithInformation(Request, status, info);
 }
 
 NTSTATUS
@@ -2235,6 +3490,11 @@ AppleMtpEvtPrepareHardware(
     return STATUS_SUCCESS;
 
 Exit:
+    if (context->Pm2AfeResetTarget != NULL) {
+        WdfIoTargetClose(context->Pm2AfeResetTarget);
+        WdfObjectDelete(context->Pm2AfeResetTarget);
+        context->Pm2AfeResetTarget = NULL;
+    }
     RtlZeroMemory(
         context->GpioConnections, sizeof(context->GpioConnections));
     InterlockedExchange(&context->StmReady, 0);
@@ -2308,6 +3568,11 @@ AppleMtpEvtReleaseHardware(
         context->GpioInterfaces[index].EventPending = FALSE;
         RtlZeroMemory(context->GpioInterfaces[index].PendingWire,
                       sizeof(context->GpioInterfaces[index].PendingWire));
+    }
+    if (context->Pm2AfeResetTarget != NULL) {
+        WdfIoTargetClose(context->Pm2AfeResetTarget);
+        WdfObjectDelete(context->Pm2AfeResetTarget);
+        context->Pm2AfeResetTarget = NULL;
     }
     RtlZeroMemory(
         context->GpioConnections, sizeof(context->GpioConnections));
@@ -2543,6 +3808,12 @@ AppleMtpEvtD0Exit(
         WdfWorkItemFlush(context->KblWorkItem);
 
     KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+    AppleMtpSendActuatorSleepModeLocked(context);
+    context->Haptics.HostModeActive = 0U;
+    AppleTrackpadHapticsResetForce(&context->Haptics);
+    context->ActuatorInitStage = AppleMtpActuatorInitIdle;
+    context->ActuatorInitPending = FALSE;
+    context->ActuatorInitDeadline100ns = 0ULL;
     context->KblRepeatDir = 0;
     context->KblRepeatStart100ns = 0ULL;
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
@@ -2555,6 +3826,13 @@ AppleMtpEvtD0Exit(
             AppleKeyboardFnReset(
                 &context->Endpoints[index].KeyboardFn,
                 (uint8_t)context->FnMode);
+            RtlZeroMemory(context->Endpoints[index].LastPressedKeys,
+                          sizeof(context->Endpoints[index].LastPressedKeys));
+        } else if (context->Endpoints[index].Kind == AppleMtpHidMultiTouch) {
+            AppleTrackpadPrecisionSetHostButton(
+                &context->Endpoints[index].Precision, 0, 0);
+            AppleTrackpadPrecisionResetPalmState(
+                &context->Endpoints[index].Precision);
         }
         if (context->Endpoints[index].BootstrapPendingCommand !=
             AppleMtpBootstrapCommandNone) {
@@ -2656,9 +3934,32 @@ AppleMtpEvtDeviceAdd(
     WDF_INTERRUPT_CONFIG_INIT(
         &interruptConfig, AppleMtpEvtInterruptIsr,
         AppleMtpEvtInterruptDpc);
-    return WdfInterruptCreate(
+    status = WdfInterruptCreate(
         device, &interruptConfig, WDF_NO_OBJECT_ATTRIBUTES,
         &context->Interrupt);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    {
+        WDF_IO_QUEUE_CONFIG queueConfig;
+
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
+            &queueConfig, WdfIoQueueDispatchSequential);
+        queueConfig.EvtIoDeviceControl = AppleMtpEvtIoDeviceControl;
+        status = WdfIoQueueCreate(
+            device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
+    status = WdfDeviceCreateDeviceInterface(
+        device, &kAppleMtpControlInterfaceGuid, NULL);
+    if (!NT_SUCCESS(status)) {
+        MTP_LOG(DPFLTR_WARNING_LEVEL,
+                "control device interface registration failed status=0x%08lx\n",
+                (ULONG)status);
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS

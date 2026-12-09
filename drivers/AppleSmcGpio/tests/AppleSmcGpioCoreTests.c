@@ -68,15 +68,49 @@ static void test_allow_list(void)
 
     for (pin = 0; pin < NTASI_SMCGPIO_TOTAL_PINS; ++pin) {
         int expected = (pin == NTASI_SMCGPIO_PIN_AFE_RESET ||
-                        pin == NTASI_SMCGPIO_PIN_STM_RESET);
+                        pin == NTASI_SMCGPIO_PIN_STM_RESET ||
+                        pin == NTASI_SMCGPIO_PIN_T8142_AFE_RESET);
 
         check(ntasi_smcgpio_pin_allowed(pin) == (expected != 0),
-              "only the two published reset pins are allowed");
+              "only the published reset pins are allowed");
     }
+    check(!ntasi_smcgpio_pin_allowed(29),
+          "pin 29 has no published consumer and stays refused");
     /* Pin 22 is PCIe port power (t602x-j414-j416.dtsi:101): driving it
      * would cut power to live hardware. It must stay refused. */
     check(!ntasi_smcgpio_pin_allowed(22), "PCIe pwren pin 22 refused");
     check(!ntasi_smcgpio_pin_allowed(64), "out-of-range pin not allowed");
+}
+
+static void test_mtp_reset_mask(void)
+{
+    uint32_t mask = 0xFFFFFFFFu;
+
+    check(ntasi_smcgpio_mtp_reset_mask(NTASI_SMCGPIO_PIN_T8142_AFE_RESET,
+                                       &mask) == NTASI_SMCGPIO_OK &&
+              mask == 0x10000000u,
+          "J815 afe-reset (28) gives the mask the boot job used by hand");
+    check(ntasi_smcgpio_mtp_reset_mask(NTASI_SMCGPIO_PIN_AFE_RESET, &mask) ==
+                  NTASI_SMCGPIO_OK &&
+              mask == 0x02000000u,
+          "J414s afe-reset (25)");
+    mask = 0xFFFFFFFFu;
+    check(ntasi_smcgpio_mtp_reset_mask(22, &mask) ==
+                  NTASI_SMCGPIO_ERR_REFUSED &&
+              mask == 0,
+          "a pin outside the allow-list (PCIe pwren 22) names nothing");
+    mask = 0xFFFFFFFFu;
+    check(ntasi_smcgpio_mtp_reset_mask(29, &mask) ==
+                  NTASI_SMCGPIO_ERR_REFUSED &&
+              mask == 0,
+          "J815 stm-reset (29) has no consumer and stays refused");
+    mask = 0xFFFFFFFFu;
+    check(ntasi_smcgpio_mtp_reset_mask(64, &mask) ==
+                  NTASI_SMCGPIO_ERR_REFUSED &&
+              mask == 0,
+          "out-of-range pin");
+    check(ntasi_smcgpio_mtp_reset_mask(28, NULL) == NTASI_SMCGPIO_ERR_ARGUMENT,
+          "NULL output");
 }
 
 static void test_crosscheck(void)
@@ -85,6 +119,8 @@ static void test_crosscheck(void)
           "matching ADT key accepted for pin 25");
     check(ntasi_smcgpio_key_crosscheck(26, 0x67503161u),
           "matching ADT key accepted for pin 26");
+    check(ntasi_smcgpio_key_crosscheck(28, 0x67503163u),
+          "matching ADT key accepted for pin 28 (gP1c)");
     /* Uppercase hex, the low-gpio "gp" base, or any other disagreement
      * refuses the pin instead of trusting either side. */
     check(!ntasi_smcgpio_key_crosscheck(26, key4("gP1A")),
@@ -295,6 +331,7 @@ int main(void)
     test_key_map();
     test_output_command();
     test_allow_list();
+    test_mtp_reset_mask();
     test_crosscheck();
     test_mask_planning();
     test_diag_preprocess_ownership();

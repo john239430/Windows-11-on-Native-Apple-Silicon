@@ -48,6 +48,7 @@
     <Link>
       <ModuleDefinitionFile>AppleMesaBioAdapter.def</ModuleDefinitionFile>
       <AdditionalDependencies>winbio.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>

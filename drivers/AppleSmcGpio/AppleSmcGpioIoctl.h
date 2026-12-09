@@ -9,9 +9,10 @@
  * This exists because only one ACPI device (\_SB.SMCG, ACPI\NTAS0052) is
  * published for the SMC hardware, so Stage-1 "prove reads before any
  * write" validation must be reachable through the miniport that owns it.
- * The surface is strictly read-only: READ_KEY, GET_KEY_INFO and GET_STATUS.
- * Pin writes remain exclusively CLIENT_WriteGpioPinsUsingMask driven by
- * GpioIo connection I/O; no diagnostic function can drive a pin.
+ * It started read-only (READ_KEY, GET_KEY_INFO, GET_STATUS); the writable
+ * functions added since are listed below.  The only pins it can drive are the
+ * board's multitouch reset lines (SET_MTP_RESET); every other pin write stays
+ * CLIENT_WriteGpioPinsUsingMask, driven by GpioIo connection I/O.
  *
  * IT IS ALSO THE BATTERY DRIVER'S TRANSPORT.  AppleSmcBattery.sys lives on
  * its own devnode (\_SB.BAT0, ACPI\NTAS0053) and therefore cannot reach this
@@ -79,6 +80,15 @@
  * value, not its request.
  */
 #define APPLE_SMCGPIO_DIAG_SET_CHARGE_LIMIT 7u
+/*
+ * Added at version 3 (driver 0.7.5.0): drive the multitouch reset line.
+ * Key[0] = 0 asserts, 1 releases (the line is active-low).  The line is the
+ * pin the board publishes in the SMCG _DSD as "ntasp,smc-gpio-pin-afe-reset"
+ * (since 0.7.6.0; allow-listed pins only); the caller cannot name a pin, and
+ * without that property the function fails with STATUS_NOT_SUPPORTED.  AppleMtpHid uses it when GpioClx refuses its GpioIo
+ * connection, to hold the AFE in reset through the trackpad firmware upload.
+ */
+#define APPLE_SMCGPIO_DIAG_SET_MTP_RESET 8u
 
 typedef struct _APPLE_SMCGPIO_DIAG_IN {
     UINT32 Version;  /* APPLE_SMCGPIO_DIAG_VERSION (2 accepted for v2 fns) */

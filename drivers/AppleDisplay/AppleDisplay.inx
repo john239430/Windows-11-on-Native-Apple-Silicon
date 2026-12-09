@@ -110,7 +110,7 @@ Provider = %ProviderName%
 ; APPLE_DISPLAY_DIRECT_BURST=1; the next version compiles it out.
 ; 0.8.6.0: smoothness telemetry, sid16 fault records; burst escape compiled out.
 ; 0.8.7.0: J813 v3 external scanout backend; no VSync or unified GPU registration.
-DriverVer = 11/10/2026,0.8.7.0
+DriverVer = 12/07/2026,0.8.8.0
 CatalogFile = AppleDisplay.cat
 PnpLockdown = 1
 

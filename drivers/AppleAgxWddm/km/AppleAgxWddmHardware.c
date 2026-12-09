@@ -1333,16 +1333,14 @@ static void AgxwAscService(void *Context)
  * loss: ntasi_asc_transport contains poll/runtime state from the old silicon
  * epoch, even though its accessors and backing address remain unchanged. */
 static const struct ntasi_asc_ops AgxwAscOps = {
-    AgxwAscCpuRead32,
-    AgxwAscCpuWrite32,
-    AgxwAscMailboxRead32,
-    AgxwAscMailboxRead64,
-    AgxwAscMailboxWrite64,
-    AgxwAscBarrier,
-    AgxwAscBarrier,
-    AgxwAscService,
-    NULL, /* mailbox_read_pair: postoffice (ASC v8) transports only */
-    NULL, /* mailbox_write_pair */
+    .cpu_read32 = AgxwAscCpuRead32,
+    .cpu_write32 = AgxwAscCpuWrite32,
+    .mailbox_read32 = AgxwAscMailboxRead32,
+    .mailbox_read64 = AgxwAscMailboxRead64,
+    .mailbox_write64 = AgxwAscMailboxWrite64,
+    .dma_write_barrier = AgxwAscBarrier,
+    .dma_read_barrier = AgxwAscBarrier,
+    .service = AgxwAscService,
 };
 
 _Use_decl_annotations_

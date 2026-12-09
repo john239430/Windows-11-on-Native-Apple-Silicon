@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 07/28/2026,0.1.0.0
+DriverVer = 12/09/2026,0.2.0.0
 CatalogFile = AppleKbdBacklight.cat
 PnpLockdown = 1
 
@@ -27,6 +27,14 @@ AppleKbdBacklight.sys = 1,,
 [AppleKbdBacklight_Install.NT]
 CopyFiles = DriverCopyFiles
 
+; The driver is also a VHF source: it publishes a HID LampArray so Windows
+; Dynamic Lighting can set the backlight.  vhf.sys must sit below it.
+[AppleKbdBacklight_Install.NT.HW]
+AddReg = AppleKbdBacklight_VhfLowerFilter
+
+[AppleKbdBacklight_VhfLowerFilter]
+HKR,,"LowerFilters",0x00010000,"vhf"
+
 [DriverCopyFiles]
 AppleKbdBacklight.sys
 
@@ -42,8 +50,8 @@ ServiceBinary = %13%\AppleKbdBacklight.sys
 AddReg = AppleKbdBacklight_Parameters
 
 [AppleKbdBacklight_Parameters]
-; Brightness applied at boot, 0..255.  128 makes the very first hardware
-; run visibly self-announcing without being blinding.
+; Brightness applied at boot and whenever Dynamic Lighting hands the
+; backlight back (LampArray autonomous mode), 0..255.
 HKR,Parameters,"DefaultBrightness",0x00010001,128
 
 [AppleKbdBacklight_Install.NT.Wdf]

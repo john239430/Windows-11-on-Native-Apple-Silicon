@@ -128,7 +128,7 @@ NTSTATUS CenPlatformProviderDescribe(CEN_PLATFORM_PROVIDER *p,CEN_PLATFORM_INTER
     RtlZeroMemory(Interface,sizeof(*Interface));
     Interface->Header.Size=sizeof(*Interface);Interface->Header.Version=CEN_PLATFORM_VERSION;
     Interface->Header.Context=p;Interface->Header.InterfaceReference=Reference;Interface->Header.InterfaceDereference=Dereference;
-    Interface->ChipId=p->Core.config.chip;Interface->BoardId=p->Core.config.chip==0x8152?804:813;Interface->FirmwareProfile=p->Core.config.profile;
+    Interface->ChipId=p->Core.config.chip;Interface->BoardId=p->Core.config.chip==0x8152?804:(p->Core.config.board==0x26?815:813);Interface->FirmwareProfile=p->Core.config.profile;Interface->FirmwareRevision=p->Core.config.fw_rev;
     Interface->Acquire=Acquire;Interface->Allocate=Allocate;Interface->Quiesce=Quiesce;
     Interface->Free=Free;Interface->Release=Release;Interface->RequestRecovery=RequestRecovery;
     WdfWaitLockRelease(p->Lock);return STATUS_SUCCESS;

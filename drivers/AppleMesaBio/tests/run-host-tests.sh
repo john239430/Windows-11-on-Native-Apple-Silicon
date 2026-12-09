@@ -32,11 +32,28 @@ build_and_run() {
     "$out/$name"
 }
 
+build_and_run_j804() {
+    compiler=$1
+    name=$2
+    shift 2
+
+    "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        "$@" \
+        "$root/AppleMesaBioCore.c" \
+        "$root/AppleMesaBioJ804Proto.c" \
+        "$root/AppleMesaBioJ804Xart.c" \
+        "$root/tests/AppleMesaBioJ804Tests.c" \
+        -o "$out/$name"
+    "$out/$name"
+}
+
 compiler=${CC:-cc}
 build_and_run "$compiler" mesa-bio-core
+build_and_run_j804 "$compiler" mesa-bio-j804
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang mesa-bio-core-sanitize -fsanitize=address,undefined
+    build_and_run_j804 clang mesa-bio-j804-sanitize -fsanitize=address,undefined
 fi
 
 # ---- 2. WBDI ABI transcription ----

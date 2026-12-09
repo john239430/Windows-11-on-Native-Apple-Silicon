@@ -302,17 +302,16 @@ static void AppleDisplayAscService(void *Opaque)
     KeStallExecutionProcessor(1);
 }
 
+/* v4 mailbox (ntasi_asc_init): the v8 postoffice pair ops stay NULL. */
 static const struct ntasi_asc_ops AppleDisplayAscOps = {
-    AppleDisplayAscCpuRead32,
-    AppleDisplayAscCpuWrite32,
-    AppleDisplayAscMailboxRead32,
-    AppleDisplayAscMailboxRead64,
-    AppleDisplayAscMailboxWrite64,
-    AppleDisplayAscReadBarrier,
-    AppleDisplayAscWriteBarrier,
-    AppleDisplayAscService,
-    NULL, /* mailbox_read_pair: postoffice (ASC v8) transports only */
-    NULL, /* mailbox_write_pair */
+    .cpu_read32 = AppleDisplayAscCpuRead32,
+    .cpu_write32 = AppleDisplayAscCpuWrite32,
+    .mailbox_read32 = AppleDisplayAscMailboxRead32,
+    .mailbox_read64 = AppleDisplayAscMailboxRead64,
+    .mailbox_write64 = AppleDisplayAscMailboxWrite64,
+    .dma_read_barrier = AppleDisplayAscReadBarrier,
+    .dma_write_barrier = AppleDisplayAscWriteBarrier,
+    .service = AppleDisplayAscService,
 };
 
 static uint64_t AppleDisplayRtkitHighestPhysical(

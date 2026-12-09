@@ -602,10 +602,14 @@ AppleMesaBioCtrlGetInfo(
     info->mode             = ctx->Mode;
     info->presence_capable = AppleMesaBioPresenceCapable(ctx) ? 1u : 0u;
     info->presence_armed   = ctx->PresenceArmed ? 1u : 0u;
-#if defined(MESA_BIO_ENABLE_SEP) && MESA_BIO_ENABLE_SEP
-    info->backend_is_sep = (ctx->Backend == &ctx->Sep.base) ? 1u : 0u;
-#else
     info->backend_is_sep = 0u;
+#if defined(MESA_BIO_ENABLE_SEP) && MESA_BIO_ENABLE_SEP
+    if (ctx->Backend == &ctx->Sep.base)
+        info->backend_is_sep = 1u;
+#endif
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    if (ctx->Backend == &ctx->J804.base)
+        info->backend_is_sep = 1u;
 #endif
 
     *Written = sizeof(*info);
@@ -1156,6 +1160,21 @@ AppleMesaBioEvtPrepareHardware(
         }
         ctx->Backend = mesa_bio_sep_construct(&ctx->Sep, &ctx->Plat);
     }
+#elif defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    {
+        NTSTATUS j804Status = MesaJ804ProbeAndMap(&ctx->J804, Device, ResourcesTranslated);
+
+        if (NT_SUCCESS(j804Status)) {
+            ctx->Backend = mesa_bio_j804_construct(&ctx->J804);
+        } else if (j804Status == STATUS_NOT_FOUND) {
+            /* Root-enumerated or non-J804 instance: fall back cleanly to stub. */
+            mesa_bio_stub_construct(&ctx->Stub);
+            ctx->Backend = &ctx->Stub.base;
+        } else {
+            MESA_LOG(DPFLTR_ERROR_LEVEL, "j804 hardware map failed 0x%08lx\n", j804Status);
+            return j804Status;
+        }
+    }
 #else
     /*
      * Stub build: no hardware is touched, so the device is expected to be
@@ -1170,6 +1189,9 @@ AppleMesaBioEvtPrepareHardware(
         MESA_LOG(DPFLTR_ERROR_LEVEL, "backend '%s' init failed\n",
                  ctx->Backend->ops->name);
         ctx->Backend = NULL;
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+        MesaJ804Unmap(&ctx->J804);
+#endif
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -1191,6 +1213,9 @@ AppleMesaBioEvtReleaseHardware(
         ctx->Backend->ops->release(ctx->Backend);
         ctx->Backend = NULL;
     }
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    MesaJ804Unmap(&ctx->J804);
+#endif
 #if defined(MESA_BIO_ENABLE_SEP) && MESA_BIO_ENABLE_SEP
     MesaPlatDestroy(&ctx->Plat);
 #endif
@@ -1256,6 +1281,11 @@ AppleMesaBioEvtDeviceAdd(
     WDFDEVICE                      device;
     PAPPLE_MESA_BIO_CONTEXT        ctx;
     NTSTATUS                       status;
+    static const GUID              biometricClassGuid = {
+        0x53d29ef7U, 0x377cU, 0x4d14U,
+        { 0x86U, 0x4bU, 0xebU, 0x3aU, 0x85U, 0x76U, 0x93U, 0x59U }
+    };
+    DECLARE_CONST_UNICODE_STRING(devName, L"\\Device\\AppleMesaBio");
     DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
     UNREFERENCED_PARAMETER(Driver);
@@ -1264,8 +1294,15 @@ AppleMesaBioEvtDeviceAdd(
      * SYSTEM and Administrators only. WbioSrvc runs as LocalSystem, and nothing
      * else has any business issuing a biometric capture: an unprivileged caller
      * able to reach IOCTL_BIOMETRIC_CAPTURE_DATA could drive the sensor behind
-     * the user's back.
+     * the user's back. Assign device name + Biometric class before SDDL so
+     * IoCreateDeviceSecure validates the descriptor cleanly.
      */
+    status = WdfDeviceInitAssignName(DeviceInit, &devName);
+    if (!NT_SUCCESS(status))
+        return status;
+    WdfDeviceInitSetDeviceClass(DeviceInit, &biometricClassGuid);
+    WdfDeviceInitSetExclusive(DeviceInit, TRUE);
+    WdfDeviceInitSetCharacteristics(DeviceInit, FILE_DEVICE_SECURE_OPEN, TRUE);
     status = WdfDeviceInitAssignSDDLString(DeviceInit, &sddl);
     if (!NT_SUCCESS(status))
         return status;
@@ -1354,6 +1391,7 @@ DriverEntry(
 {
     WDF_DRIVER_CONFIG config;
 
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     WDF_DRIVER_CONFIG_INIT(&config, AppleMesaBioEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
                            &config, WDF_NO_HANDLE);

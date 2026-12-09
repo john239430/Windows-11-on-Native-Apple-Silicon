@@ -311,3 +311,46 @@ AppleKeyboardFnTranslateReport(
 
     return 1;
 }
+
+int
+AppleKeyboardDetectNewKeyPress(
+    uint8_t LastKeys[6],
+    const uint8_t *KeyboardReport,
+    size_t ReportLength
+    )
+{
+    unsigned int i;
+    unsigned int j;
+    int newKey = 0;
+
+    if (LastKeys == NULL || KeyboardReport == NULL ||
+        ReportLength < 9U ||
+        KeyboardReport[0] != APPLE_KBD_FN_REPORT_ID_KEYBOARD)
+        return 0;
+
+    /* Rollover error frame (0x01 across key slots): ignore and keep state. */
+    if (KeyboardReport[3] == 0x01U && KeyboardReport[4] == 0x01U &&
+        KeyboardReport[5] == 0x01U && KeyboardReport[6] == 0x01U)
+        return 0;
+
+    for (i = 0U; i < 6U; i++) {
+        uint8_t key = KeyboardReport[3U + i];
+        int found = 0;
+
+        if (key == 0x00U || key == 0x01U)
+            continue;
+        for (j = 0U; j < 6U; j++) {
+            if (LastKeys[j] == key) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            newKey = 1;
+            break;
+        }
+    }
+
+    memcpy(LastKeys, &KeyboardReport[3], 6U);
+    return newKey;
+}

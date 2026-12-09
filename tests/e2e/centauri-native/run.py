@@ -10,8 +10,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 HERE = pathlib.Path(__file__).resolve().parent
 # Key/RXC path: 49 = AciGetPrivacyConfig, 51 = AciRxClassifierManagement,
 # 196608 = AciSetMasterKey, 458801 = AciGetPrivacyConfig (0x70000-prefixed form).
-KNOWN_COMMANDS = {0, 1, 2, 6, 7, 9, 43, 49, 51, 52, 65551, 65537, 131072, 131073,
-                  196608, 458801}
+# Linux reference (centauri_wifi.c): 20 = link status, 131094 (0x20016) = roam
+# scan off after a join, 720897 (0xb0001) = statistics.
+KNOWN_COMMANDS = {0, 1, 2, 6, 7, 9, 20, 43, 49, 51, 52, 65551, 65537, 131072, 131073,
+                  131094, 196608, 458801, 720897}
 # FAILURE-MODES.md entries that no offline scenario can show; the reason for
 # each is given here. Every other entry must have at least one passing check.
 HARDWARE_ONLY = {
@@ -26,7 +28,7 @@ def sha(p):
 
 def failure_mode_ids():
     text = (HERE / "FAILURE-MODES.md").read_text()
-    return re.findall(r"^- ([A-I]\d+)\.", text, re.M)
+    return re.findall(r"^- ([A-J]\d+)\.", text, re.M)
 
 
 def strip_comments(text):

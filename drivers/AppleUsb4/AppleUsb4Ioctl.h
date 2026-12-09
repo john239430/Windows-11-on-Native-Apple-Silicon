@@ -41,6 +41,11 @@
 #define APPLE_USB4_STATE_XDOMAIN        6u
 #define APPLE_USB4_STATE_ERROR          7u
 
+#define APPLE_USB4_IOMMU_IDENTITY       0u
+#define APPLE_USB4_IOMMU_STRICT         1u
+#define APPLE_USB4_IOMMU_BYPASS         2u
+#define APPLE_USB4_IOMMU_DISABLED       3u
+
 #pragma pack(push, 1)
 
 typedef struct _APPLE_USB4_PORT_STATUS {
@@ -103,6 +108,29 @@ typedef struct _APPLE_USB4_PORT_STATUS {
     uint32_t IrqCount;
     uint32_t StartCount;
     uint32_t DromLength;
+
+    /* Thunderbolt PCIe IOMMU (dart-apciec) & eGPU Resizable BAR telemetry (v2) */
+    uint8_t  IommuRequestedMode;
+    uint8_t  IommuActiveMode;
+    uint8_t  IommuActive;
+    uint8_t  IommuBypassFallback;
+    uint8_t  IommuFourLevel;
+    uint8_t  RebarPolicyEnabled;
+    uint8_t  EgpuPresent;
+    uint8_t  EgpuRebarSupported;
+    uint8_t  EgpuRebarActive;
+    uint8_t  EgpuRebarBarIndex;
+    uint16_t EgpuBdf;
+    uint16_t EgpuVendorId;
+    uint16_t EgpuDeviceId;
+    uint32_t EgpuClassCode;
+    uint32_t EgpuRebarBarSizeMiB;
+    uint32_t EgpuRebarMaxSupportedMiB;
+    uint32_t IommuFaultCount;
+    uint64_t IommuMappedMiB;
+    uint64_t EgpuVramBarBase;
+    uint64_t PortMmio64Base;
+    uint64_t PortMmio64Size;
 } APPLE_USB4_PORT_STATUS, *PAPPLE_USB4_PORT_STATUS;
 
 typedef struct _APPLE_USB4_STATUS_RESPONSE {
@@ -113,7 +141,13 @@ typedef struct _APPLE_USB4_STATUS_RESPONSE {
     uint32_t HandoffValid;
     uint32_t HandoffSections;
     uint32_t PollTicks;
-    uint32_t Reserved;
+    uint32_t PolicyFromHandoff;
+    uint8_t  PolicyIommuMode;
+    uint8_t  PolicyRebarEnable;
+    uint16_t ReservedPolicy;
+    uint32_t ReservedPolicy2;
+    uint64_t PolicyDramBase;
+    uint64_t PolicyDramSize;
     APPLE_USB4_PORT_STATUS Ports[APPLE_USB4_MAX_PORTS];
 } APPLE_USB4_STATUS_RESPONSE, *PAPPLE_USB4_STATUS_RESPONSE;
 

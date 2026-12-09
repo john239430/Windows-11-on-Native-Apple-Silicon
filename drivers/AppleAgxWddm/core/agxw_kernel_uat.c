@@ -1116,6 +1116,143 @@ int agxw_kernel_uat_unmap_pages(
         journal_count, 0);
 }
 
+/* Link the L2/L3 tables that cover one lower device page without publishing a
+ * leaf. G17 common26 firmware samples the top-level entries of the kernel lower
+ * root only when its CPUs start, so these tables must exist before the start
+ * even though their pages are mapped later. No ownership record is created;
+ * agxw_kernel_uat_unlink_tables() reclaims the tables again. */
+static int agxw_kernel_uat_link_one(struct agxw_kernel_uat_mapper *mapper,
+                                    const struct ntasi_agx_uat_params *geometry,
+                                    uint64_t va, int link,
+                                    struct ntasi_agx_uat_path_snapshot *journal)
+{
+    static const struct ntasi_agx_uat_prot scratch_prot = {1, 1, 1, 1, 2, 0, 1};
+    uint64_t root = 0;
+    uint64_t entry = 0;
+    uint64_t table;
+    unsigned level;
+    int core;
+
+    if (ntasi_agx_uat_ttbr_decode(mapper->ttbr[ntasi_agx_uat_ttbr_sel(geometry, va)],
+                                  &root, &(uint16_t){0}) != NTASI_AGX_UAT_OK ||
+        !agxw_kernel_uat_physical_valid(mapper, root, NTASI_AGX_UAT_PAGE_SIZE))
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    core = ntasi_agx_uat_snapshot_path(geometry, &agxw_kernel_uat_pt_ops, mapper,
+                                       mapper->ttbr, va, journal);
+    if (core != NTASI_AGX_UAT_OK)
+        return core;
+    if (!link)
+        return ntasi_agx_uat_unmap_page(geometry, &agxw_kernel_uat_pt_ops, mapper,
+                                        mapper->ttbr, va);
+    /* A live leaf means the page is already mapped and its tables exist. */
+    table = root;
+    for (level = 1; level <= 3; level++) {
+        uint64_t entry_pa = table + (uint64_t)ntasi_agx_uat_index(geometry, va, level) * 8u;
+
+        if (agxw_kernel_uat_read64(mapper, entry_pa, &entry) != 0)
+            return NTASI_AGX_UAT_ERR_READ;
+        if (level == 3 || (entry & (NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE)) !=
+                              (NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE))
+            break;
+        table = entry & NTASI_AGX_UAT_OFFSET_MASK;
+    }
+    if (level == 3 && entry != 0)
+        return NTASI_AGX_UAT_OK;
+    /* Allocate the path with a scratch leaf (the root page, never published:
+     * the leaf is cleared again before the commit's TLBI), then clear it. */
+    core = ntasi_agx_uat_map_page(geometry, &agxw_kernel_uat_pt_ops, mapper, mapper->ttbr,
+                                  va, root, &scratch_prot);
+    if (core != NTASI_AGX_UAT_OK)
+        return core;
+    table = root;
+    for (level = 1; level <= 3; level++) {
+        uint64_t entry_pa = table + (uint64_t)ntasi_agx_uat_index(geometry, va, level) * 8u;
+
+        if (agxw_kernel_uat_read64(mapper, entry_pa, &entry) != 0)
+            return NTASI_AGX_UAT_ERR_READ;
+        if (level == 3)
+            return agxw_kernel_uat_write64(mapper, entry_pa, 0) != 0
+                       ? NTASI_AGX_UAT_ERR_WRITE : NTASI_AGX_UAT_OK;
+        if ((entry & (NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE)) !=
+            (NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE))
+            return NTASI_AGX_UAT_ERR_UNMAPPED;
+        table = entry & NTASI_AGX_UAT_OFFSET_MASK;
+    }
+    return NTASI_AGX_UAT_ERR_UNMAPPED;
+}
+
+static int agxw_kernel_uat_link_many(struct agxw_kernel_uat_mapper *mapper,
+                                     const uint64_t *device_addresses, uint32_t count,
+                                     struct ntasi_agx_uat_path_snapshot *journal,
+                                     size_t journal_count, int link)
+{
+    struct ntasi_agx_uat_params geometry = {
+        mapper && mapper->geometry_id <= 1u ? (mapper->geometry_id ? 42u : 39u) : 0u,
+        mapper && mapper->geometry_id == 1u ? 42u : 0u};
+    size_t used = 0;
+    uint32_t index;
+    int core = NTASI_AGX_UAT_OK;
+
+    if (mapper == NULL || device_addresses == NULL || journal == NULL || count == 0u ||
+        journal_count < (size_t)count)
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    if (mapper->configured == 0u || !agxw_kernel_uat_geometry_valid(&geometry))
+        return AGXW_KERNEL_UAT_ERR_NOT_CONFIGURED;
+    if (mapper->transaction_active != 0u || mapper->recovery_required != 0u)
+        return mapper->recovery_required != 0u ? AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED
+                                               : AGXW_KERNEL_UAT_ERR_STATE;
+    for (index = 0; index < count; index++) {
+        if (!agxw_kernel_uat_range_valid(mapper, device_addresses[index], 1u))
+            return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    agxw_kernel_uat_transaction_begin(mapper);
+    for (index = 0; index < count; index++) {
+        /* Unlinking skips a page that still has an ownership record: its own
+         * unmap reclaims the tables later. */
+        if (!link) {
+            int conflict = 0;
+
+            (void)agxw_kernel_uat_mapping_for_map(mapper, device_addresses[index], 1u,
+                                                  &conflict);
+            if (conflict)
+                continue;
+        }
+        core = agxw_kernel_uat_link_one(mapper, &geometry, device_addresses[index], link,
+                                        &journal[used]);
+        used++;
+        if (core != NTASI_AGX_UAT_OK)
+            break;
+    }
+    if (core != NTASI_AGX_UAT_OK) {
+        int rollback = agxw_kernel_uat_transaction_rollback(mapper, journal, used);
+
+        if (rollback != AGXW_KERNEL_UAT_OK)
+            return rollback;
+        return mapper->platform_status != 0 ? AGXW_KERNEL_UAT_ERR_PLATFORM
+                                            : AGXW_KERNEL_UAT_ERR_CORE;
+    }
+    agxw_kernel_uat_transaction_commit(mapper);
+    return AGXW_KERNEL_UAT_OK;
+}
+
+int agxw_kernel_uat_link_tables(struct agxw_kernel_uat_mapper *mapper,
+                                const uint64_t *device_addresses, uint32_t count,
+                                struct ntasi_agx_uat_path_snapshot *journal,
+                                size_t journal_count)
+{
+    return agxw_kernel_uat_link_many(mapper, device_addresses, count, journal,
+                                     journal_count, 1);
+}
+
+int agxw_kernel_uat_unlink_tables(struct agxw_kernel_uat_mapper *mapper,
+                                  const uint64_t *device_addresses, uint32_t count,
+                                  struct ntasi_agx_uat_path_snapshot *journal,
+                                  size_t journal_count)
+{
+    return agxw_kernel_uat_link_many(mapper, device_addresses, count, journal,
+                                     journal_count, 0);
+}
+
 int agxw_kernel_uat_configure(struct agxw_kernel_uat_mapper *mapper,
                               const struct agxw_kernel_uat_page *root0,
                               const struct agxw_kernel_uat_page *root1, uint64_t start,

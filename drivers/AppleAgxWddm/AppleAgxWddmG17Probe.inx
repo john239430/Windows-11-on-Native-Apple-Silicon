@@ -1,0 +1,83 @@
+; SPDX-License-Identifier: MIT
+; AppleAgxWddmG17Probe.inx - J813/J815 (T8142, M5) G17 firmware boot probe package.
+;
+; Binds AppleAgxWddm.sys to ACPI\AURA8170, the render-only G17 device that Mu
+; publishes when the host does not select the unified display (AURA8171). It
+; ships the kernel driver only: no user-mode driver, because this device never
+; becomes an adapter.
+;
+; AgxwStartMode = 'G17B' (0x47313742) routes DxgkDdiStartDevice to the boot
+; probe (km/AppleAgxWddmUnifiedGpu.c AgxwG17StartDevice). Without the one-shot
+; AgxwBootArm = 'G17B' in the driver key the probe admits the _CRS resources,
+; records them and fails the start with STATUS_DEVICE_NOT_READY; no register is
+; touched. An armed start deletes and flushes the arm before any register
+; access, starts both firmware processors, writes AgxwG17BootTrace/Outcome to
+; the driver key and still fails the start, so the boot framebuffer keeps the
+; panel. It runs at most once per boot (Control\AppleAgxWddmG17Probe marker).
+;
+; Packaged as Active\AppleAgxWddm\AppleAgxWddm.inf (the catalog is named after
+; the directory); the full package (AppleAgxWddm.inx) needs its UMDs first.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/07/2026,0.1.876.0
+CatalogFile = AppleAgxWddm.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAgxWddm.sys = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NT$ARCH$.10.0...26100
+
+[Standard.NT$ARCH$.10.0...26100]
+%AppleAgxWddm.T8142ProbeDesc% = AppleAgxWddm_T8142Probe_Device, ACPI\AURA8170
+
+[AppleAgxWddm_T8142Probe_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm_Driver
+AddReg       = AppleAgxWddm_T8142Probe_Settings
+
+[AppleAgxWddm_T8142Probe_Device.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+
+[AppleAgxWddm_T8142Probe_Device.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+
+[AppleAgxWddm_Driver]
+AppleAgxWddm.sys
+
+[AppleAgxWddm_T8142Probe_Settings]
+HKR,, AgxwStartMode, %REG_DWORD%, 0x47313742
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 1
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 GPU (firmware boot probe)"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 (G17G)"
+
+[AppleAgxWddm_Service_Inst]
+DisplayName   = %AppleAgxWddm.SVCDESC%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START -- never boot-critical
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleAgxWddm.sys
+
+[AppleAgxWddm_Security_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
+
+[Strings]
+ProviderString              = "Aurora Silicon"
+StdMfg                      = "Aurora Silicon"
+DiskName                    = "Aurora Silicon AGX WDDM Installation Disk"
+AppleAgxWddm.T8142ProbeDesc = "Apple M5 GPU (firmware boot probe)"
+AppleAgxWddm.SVCDESC        = "Apple AGX/DCP Full WDDM Miniport"
+
+REG_DWORD = 0x00010001
+REG_SZ    = 0x00000000

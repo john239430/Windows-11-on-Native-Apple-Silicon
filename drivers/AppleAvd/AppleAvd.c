@@ -1,17 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * AppleAvd.sys - Apple M5 (T8142 / Hibiscus) Hardware Video Decoder Driver.
+ * AppleAvd.sys - Apple Silicon (T6031 / T8142 / T8152) Hardware Video Decoder Driver.
  *
  * Non-PnP WDM kernel driver exposing \\.\AppleAvd:
- *   - Powers on PMGR AVD_SYS (0x380700310)
- *   - Initializes T8110/T8142 dart-avd (0x501020000, SIDs 0..2, 16 KiB pages,
- *     auto-detecting 2-level 36-bit vs 3-level 42-bit VA page tables)
- *   - Boots the open-source MIT CM3 queue firmware avd-fw-v5-t2.bin (AVQ1 ABI 2
- *     + AVM2 multi-VP pools: 4 HEVC, 4 H.264, 1 VP9, 3 AV1 VPs; 15 FIFOs)
+ *   - T6031 (M3 Max) / T8142 (M5): PMGR AVD_SYS, v2 dart-avd, MIT CM3 queue
+ *     firmware (AVQ1 ABI 2 + AVM2 multi-VP pools)
+ *   - T8152 (M6 / J804 / Kopsia): PMGR2 PSD #50, Gen3 dart-avd (TLBI HVC,
+ *     1 TiB IOVA window), direct host-driven Kopsia backend (no CM3 firmware)
+ *     with cleanroom external tunable blob (\SystemRoot\System32\drivers\apple-avd-t8152.bin)
  *   - Provides zero-copy cached DMA buffers mapped into both DART IOVA and the
  *     caller's user-mode address space (with process-safe IRP_MJ_CLEANUP)
- *   - Executes hardware decode programs via the CM3 SRAM word ring + doorbell
- *     with automatic fault diagnostics and PMGR reset recovery on timeout.
+ *   - Executes hardware decode programs with automatic fault diagnostics and
+ *     reset recovery.
  */
 
 #include <ntifs.h>
@@ -22,16 +22,55 @@
 #include "AppleDartCore.h"
 #include "AppleAdtCore.h"
 #include "AppleAvdIoctl.h"
+#include "AppleAvdTunable.h"
 #include "avd_fw_v5_t2.h"
 #include "avd_fw_v4_t0.h"
 
 #define AVD_POOL_TAG                  'dvAA'
 #define AVD_MAX_FABRIC_PARENTS        4u
 
+/* J804 (T8152) Aura EL2 Borealis media handoff + Gen3 DART TLBI HVC contract. */
+#define AVD_J804_MEDIA_CAPS_CALL      0x4A384D4544434150ULL /* "J8MEDCAP" */
+#define AVD_J804_MEDIA_CAPS_ACK       0x4A384D45444F4BULL   /* "J8MEDOK\0" */
+#define AVD_J804_MEDIA_CAP_AVD        (1ULL << 5)
+#define AVD_J804_HANDOFF_PA           0xF70040000ULL
+#define AVD_J804_HANDOFF_SIZE         0x4000u
+#define AVD_J804_HANDOFF_MAGIC        0x4456384Au /* "J8VD" */
+#define AVD_J804_TLBI_CALL            0x415644544C420001ULL /* "AVDTLB\0\1" */
+#define AVD_J804_TLBI_ACK             0x415644544C424F4BULL /* "AVDTLBOK" */
+
+#pragma pack(push, 1)
+typedef struct _AVD_J804_HANDOFF {
+    uint32_t Magic;
+    uint32_t Version;
+    uint32_t ChipId;
+    uint32_t Flags;
+    uint64_t PsdPa;
+    uint64_t DartPa;
+    uint32_t DartSize;
+    uint32_t Reserved0;
+    uint64_t CtrlPa;
+    uint32_t CtrlSize;
+    uint32_t Reserved1;
+    uint64_t WrapCtrlPa;
+    uint32_t WrapCtrlSize;
+    uint32_t Reserved2;
+    uint64_t PioDmaPa;
+    uint32_t PioDmaSize;
+    uint32_t Reserved3;
+    uint64_t DmaBase;
+    uint64_t DmaSize;
+    uint64_t TlbiHvcCall;
+} AVD_J804_HANDOFF;
+#pragma pack(pop)
+
 typedef struct _AVD_SOC_PROFILE {
     uint32_t SocId;
+    BOOLEAN UsePmgr2Psd;
+    BOOLEAN UseDirectHost;
     uint64_t PmgrBase;
     uint32_t PmgrSize;
+    uint32_t PsdOffset;
     uint32_t FabricParentCount;
     uint32_t FabricParentOff[AVD_MAX_FABRIC_PARENTS];
     uint32_t AvdSysOff;
@@ -45,15 +84,30 @@ typedef struct _AVD_SOC_PROFILE {
     uint32_t MboxSize;
     uint64_t CtrlBase;
     uint32_t CtrlSize;
+    uint64_t WrapCtrlBase;
+    uint32_t WrapCtrlSize;
+    uint64_t PioDmaBase;
+    uint32_t PioDmaSize;
+    uint64_t IovaBase;
+    uint64_t IovaSize;
     uint32_t ExpectedAperture;
+    uint32_t ExpectedHwVersion;
+    uint32_t DirectFifoSlots;
+    uint32_t DirectVpPool[4];
     const uint32_t *FwWords;
     uint32_t FwWordCount;
     uint32_t Quirks;
 } AVD_SOC_PROFILE;
 
+/* Default IOVA window on T6031/T8142: [1 MiB, 1 GiB) */
+#define AVD_IOVA_BASE                 0x00100000ULL
+#define AVD_IOVA_SIZE                 0x3FE00000ULL
+
 /* T8142 (J813 / M5): v5-t2 CM3 firmware, 3 AV1 VPs, v5 quirks. */
 static const AVD_SOC_PROFILE g_AvdProfileT8142 = {
     .SocId = 0x8142u,
+    .UsePmgr2Psd = FALSE,
+    .UseDirectHost = FALSE,
     .PmgrBase = 0x380700000ULL,
     .PmgrSize = 0x1000u,
     .FabricParentCount = 0u,
@@ -69,6 +123,8 @@ static const AVD_SOC_PROFILE g_AvdProfileT8142 = {
     .MboxSize = 0x4000u,
     .CtrlBase = 0x501100000ULL,
     .CtrlSize = 0x10000u,
+    .IovaBase = AVD_IOVA_BASE,
+    .IovaSize = AVD_IOVA_SIZE,
     .ExpectedAperture = 0x01094000u,
     .FwWords = g_AppleAvdFwV5T2,
     .FwWordCount = APPLE_AVD_FW_V5_T2_WORDS,
@@ -80,6 +136,8 @@ static const AVD_SOC_PROFILE g_AvdProfileT8142 = {
  * matching T8122 hardware layout. */
 static const AVD_SOC_PROFILE g_AvdProfileT6031 = {
     .SocId = 0x6031u,
+    .UsePmgr2Psd = FALSE,
+    .UseDirectHost = FALSE,
     .PmgrBase = 0x292800000ULL,
     .PmgrSize = 0x1000u,
     .FabricParentCount = 4u,
@@ -96,11 +154,41 @@ static const AVD_SOC_PROFILE g_AvdProfileT6031 = {
     .MboxSize = 0x4000u,
     .CtrlBase = 0x2CD100000ULL,
     .CtrlSize = 0x10000u,
+    .IovaBase = AVD_IOVA_BASE,
+    .IovaSize = AVD_IOVA_SIZE,
     .ExpectedAperture = 0x01092000u,
     .FwWords = g_AppleAvdFwV4T0,
     .FwWordCount = APPLE_AVD_FW_V4_T0_WORDS,
     .Quirks = 0u,
 };
+
+/* T8152 (J804 / M6 / Kopsia): PMGR2 PSD #50, Gen3 dart-avd (1 TiB IOVA window),
+ * direct host-driven backend (no CM3 firmware), VPs: HEVC=0..1, H264=4, VP9=8, AV1=9. */
+static const AVD_SOC_PROFILE g_AvdProfileT8152Template = {
+    .SocId = 0x8152u,
+    .UsePmgr2Psd = TRUE,
+    .UseDirectHost = TRUE,
+    .PmgrBase = 0x303A10000ULL,
+    .PmgrSize = 0x4000u,
+    .PsdOffset = 0x3200u,
+    .DartBase = 0x485020000ULL,
+    .DartSize = 0xC000u,
+    .CtrlBase = 0x485100000ULL,
+    .CtrlSize = 0x10000u,
+    .WrapCtrlBase = 0x4850C0000ULL,
+    .WrapCtrlSize = 0x4000u,
+    .PioDmaBase = 0x485070000ULL,
+    .PioDmaSize = 0x4000u,
+    .IovaBase = 0x10000100000ULL,
+    .IovaSize = AVD_IOVA_SIZE,
+    .ExpectedHwVersion = 0x40030u,
+    .DirectFifoSlots = 7u,
+    .DirectVpPool = { 0x003u, 0x010u, 0x100u, 0x200u },
+    .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128 |
+              APPLE_AVD_QUIRK_NO_RECOVERY_RESET | APPLE_AVD_QUIRK_DIRECT_HOST,
+};
+
+static AVD_SOC_PROFILE g_AvdProfileT8152Runtime;
 
 #define AVD_DART_SID_COUNT_USED       3u /* SIDs 0, 1, 2 */
 
@@ -140,9 +228,7 @@ static const AVD_SOC_PROFILE g_AvdProfileT6031 = {
 #define AVD_DART2_PADDR_MASK          0x0000003ffffffc00ULL
 #define AVD_DART2_PADDR_SHIFT         4u
 
-/* IOVA window: [1 MiB, 1 GiB) */
-#define AVD_IOVA_BASE                 0x00100000ULL
-#define AVD_IOVA_SIZE                 0x3FE00000ULL
+/* Maximum tracked IOVA free spans */
 #define AVD_MAX_IOVA_SPANS            512u
 
 /* Internal hardware instruction FIFO size (12 MiB, matching Linux fifo_size()) */
@@ -166,7 +252,17 @@ static const AVD_SOC_PROFILE g_AvdProfileT6031 = {
 #define AVD_REG_FLAG0_SET             0x90u
 #define AVD_REG_FLAG0_CLR             0x98u
 
-/* AVD v5 (T8122 / T8142) ctrl registers */
+/* AVD v5 / Kopsia (T8122 / T8142 / T8152) ctrl registers */
+#define AVD_KOPSIA_VP_PUSH_BASE       0x00cu
+#define AVD_KOPSIA_PP_KICK            0x040u
+#define AVD_KOPSIA_VP_LIMIT_BASE      0x044u
+#define AVD_KOPSIA_VP_LEVEL_BASE      0x07cu
+#define AVD_KOPSIA_VP_STATUS_BASE     0x194u
+#define AVD_KOPSIA_PP_STATUS          0x1c8u
+#define AVD_KOPSIA_STATUS_ABORT       (1u << 0)
+#define AVD_KOPSIA_STATUS_ERROR       (1u << 1)
+#define AVD_KOPSIA_STATUS_DONE        (1u << 2)
+#define AVD_KOPSIA_STATUS_ALL         (AVD_KOPSIA_STATUS_ABORT | AVD_KOPSIA_STATUS_ERROR | AVD_KOPSIA_STATUS_DONE)
 #define AVD_V5_VP_CTRL_CM3_IRQ_MASK   0x15cu
 #define AVD_V5_PP_CTRL_CM3_IRQ_MASK   0x190u
 #define AVD_V5_VP_INSN_FIFO_IOVA_LO   0x1d0u
@@ -272,6 +368,16 @@ typedef struct _AVD_DEVICE_STATE {
     PUCHAR Sram;
     PUCHAR Mbox;
     PUCHAR Ctrl;
+    PUCHAR WrapCtrl;
+    PUCHAR PioDma;
+
+    /* J804 Gen3 DART TLBI HVC + external direct-mode tunables */
+    uint64_t TlbiHvcCall;
+    BOOLEAN TunableLoaded;
+    APPLE_AVD_INIT_ENTRY *TunableInit;
+    uint32_t TunableInitCount;
+    APPLE_AVD_RMW_ENTRY *TunableRmw;
+    uint32_t TunableRmwCount;
 
     /* DART geometry and page tables */
     uint32_t DartVersion;
@@ -345,15 +451,106 @@ AvdDelayMs(_In_ uint32_t Ms)
     (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
 
+static void
+AvdDelayUs(_In_ uint32_t Us)
+{
+    LARGE_INTEGER interval;
+    interval.QuadPart = -10LL * (LONGLONG)Us;
+    (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+
 /* --------------------------------------------------------- SoC Detection */
 
+static BOOLEAN
+AvdQueryJ804MediaCap(VOID)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONGLONG x0 __asm__("x0") = AVD_J804_MEDIA_CAPS_CALL;
+    register ULONGLONG x1 __asm__("x1") = 0ULL;
+    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
+    return (x0 == AVD_J804_MEDIA_CAPS_ACK && (x1 & AVD_J804_MEDIA_CAP_AVD) != 0ULL)
+               ? TRUE : FALSE;
+#else
+    return FALSE;
+#endif
+}
+
+static void
+AvdInvokeGen3TlbiHvc(_In_ const AVD_DEVICE_STATE *Dev, _In_ uint32_t Sid)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    uint64_t callId = (Dev->TlbiHvcCall != 0ULL) ? Dev->TlbiHvcCall : AVD_J804_TLBI_CALL;
+    register ULONGLONG x0 __asm__("x0") = callId;
+    register ULONGLONG x1 __asm__("x1") = (ULONGLONG)Sid;
+    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
+    UNREFERENCED_PARAMETER(x0);
+    UNREFERENCED_PARAMETER(x1);
+#else
+    UNREFERENCED_PARAMETER(Dev);
+    UNREFERENCED_PARAMETER(Sid);
+#endif
+}
+
+static BOOLEAN
+AvdReadJ804Handoff(_Out_ AVD_J804_HANDOFF *Out)
+{
+    RtlZeroMemory(Out, sizeof(*Out));
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)AVD_J804_HANDOFF_PA;
+    PVOID va = MmMapIoSpaceEx(pa, AVD_J804_HANDOFF_SIZE, PAGE_READONLY);
+    if (!va)
+        return FALSE;
+    RtlCopyMemory(Out, va, sizeof(*Out));
+    MmUnmapIoSpace(va, AVD_J804_HANDOFF_SIZE);
+    return (Out->Magic == AVD_J804_HANDOFF_MAGIC && Out->Version >= 1u &&
+            Out->ChipId == 0x8152u &&
+            Out->DartPa != 0ULL && Out->DartSize >= 0xC000u &&
+            Out->CtrlPa != 0ULL && Out->CtrlSize >= 0x10000u &&
+            Out->WrapCtrlPa != 0ULL && Out->WrapCtrlSize >= 0x4000u &&
+            Out->PioDmaPa != 0ULL && Out->PioDmaSize >= 0x4000u &&
+            Out->PsdPa != 0ULL)
+               ? TRUE : FALSE;
+}
+
 static const AVD_SOC_PROFILE *
-AvdSelectProfileFromAdt(VOID)
+AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
 {
     /*
-     * Aura EL2 maps the live unfiltered ADT at APPLE_ADT_AURA_EL2_PA with
-     * Stage-2 Normal WB. Map with MmCached (never MmNonCached, which is
-     * Device-nGnRnE and faults on unaligned accesses).
+     * Check J804 (T8152) Aura EL2 media capability HVC FIRST: J804 does not
+     * map the EL2 ADT alias at APPLE_ADT_AURA_EL2_PA (0x5300000000).
+     */
+    if (AvdQueryJ804MediaCap()) {
+        AVD_J804_HANDOFF ho;
+        if (AvdReadJ804Handoff(&ho)) {
+            g_AvdProfileT8152Runtime = g_AvdProfileT8152Template;
+            g_AvdProfileT8152Runtime.PmgrBase = ho.PsdPa & ~0x3FFFULL;
+            g_AvdProfileT8152Runtime.PmgrSize = 0x4000u;
+            g_AvdProfileT8152Runtime.PsdOffset = (uint32_t)(ho.PsdPa & 0x3FFFULL);
+            g_AvdProfileT8152Runtime.DartBase = ho.DartPa;
+            g_AvdProfileT8152Runtime.DartSize = ho.DartSize;
+            g_AvdProfileT8152Runtime.CtrlBase = ho.CtrlPa;
+            g_AvdProfileT8152Runtime.CtrlSize = ho.CtrlSize;
+            g_AvdProfileT8152Runtime.WrapCtrlBase = ho.WrapCtrlPa;
+            g_AvdProfileT8152Runtime.WrapCtrlSize = ho.WrapCtrlSize;
+            g_AvdProfileT8152Runtime.PioDmaBase = ho.PioDmaPa;
+            g_AvdProfileT8152Runtime.PioDmaSize = ho.PioDmaSize;
+            if (ho.DmaBase != 0ULL && ho.DmaSize > 0x200000ULL) {
+                uint64_t avail = ho.DmaSize - 0x100000ULL;
+                g_AvdProfileT8152Runtime.IovaBase = ho.DmaBase + 0x100000ULL;
+                g_AvdProfileT8152Runtime.IovaSize =
+                    (avail < AVD_IOVA_SIZE) ? (avail & ~(uint64_t)(AVD_DART_PAGE_SIZE - 1u))
+                                            : AVD_IOVA_SIZE;
+            }
+            Dev->TlbiHvcCall = ho.TlbiHvcCall;
+            return &g_AvdProfileT8152Runtime;
+        }
+        return NULL;
+    }
+
+    /*
+     * On T6031/T8142, Aura EL2 maps the live unfiltered ADT at
+     * APPLE_ADT_AURA_EL2_PA with Stage-2 Normal WB. Map with MmCached
+     * (never MmNonCached, which is Device-nGnRnE and faults on unaligned accesses).
      */
     PHYSICAL_ADDRESS pa;
     pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
@@ -429,8 +626,46 @@ AvdPmgrEnableOne(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint32_t Off, _In_ BOOLEAN 
 }
 
 static NTSTATUS
+AvdPmgr2PsdSetState(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint32_t TargetState, _In_ uint32_t TimeoutMs)
+{
+    uint32_t base = Dev->Profile->PsdOffset;
+    if ((AvdRead32(Dev->Pmgr, base + 0x80u) & 0x7u) == TargetState)
+        return STATUS_SUCCESS;
+
+    AvdWrite32(Dev->Pmgr, base + 0x90u, TargetState);
+    for (uint32_t ms = 0; ms < TimeoutMs; ++ms) {
+        if ((AvdRead32(Dev->Pmgr, base + 0xBCu) & 1u) != 0u &&
+            (AvdRead32(Dev->Pmgr, base + 0x80u) & 0x7u) == TargetState) {
+            return STATUS_SUCCESS;
+        }
+        if (ms < 5u)
+            KeStallExecutionProcessor(200);
+        else
+            AvdDelayMs(1u);
+    }
+    return STATUS_DEVICE_POWER_FAILURE;
+}
+
+static NTSTATUS
 AvdPmgrPowerOn(_Inout_ AVD_DEVICE_STATE *Dev)
 {
+    if (Dev->Profile->UsePmgr2Psd) {
+        /*
+         * T8152 PMGR2 PSD #50 (avd): state 0 is active/full-perf (used by
+         * Linux t8152-psd); fall back to state 2 if PMP expects state 2.
+         * State 6 is OFF.
+         */
+        uint32_t cur = AvdRead32(Dev->Pmgr, Dev->Profile->PsdOffset + 0x80u) & 0x7u;
+        if (cur == 0u || cur == 2u)
+            return STATUS_SUCCESS;
+        NTSTATUS st = AvdPmgr2PsdSetState(Dev, 0u, 500u);
+        if (!NT_SUCCESS(st))
+            st = AvdPmgr2PsdSetState(Dev, 2u, 500u);
+        if (NT_SUCCESS(st))
+            KeStallExecutionProcessor(100);
+        return st;
+    }
+
     for (uint32_t i = 0; i < Dev->Profile->FabricParentCount; ++i) {
         NTSTATUS st = AvdPmgrEnableOne(Dev, Dev->Profile->FabricParentOff[i], FALSE);
         if (!NT_SUCCESS(st))
@@ -444,8 +679,8 @@ AvdPmgrPowerOn(_Inout_ AVD_DEVICE_STATE *Dev)
 static void
 AvdIovaInit(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    Dev->FreeSpans[0].Base = AVD_IOVA_BASE;
-    Dev->FreeSpans[0].Size = AVD_IOVA_SIZE;
+    Dev->FreeSpans[0].Base = Dev->Profile->IovaBase;
+    Dev->FreeSpans[0].Size = Dev->Profile->IovaSize;
     Dev->FreeSpanCount = 1u;
 }
 
@@ -479,7 +714,7 @@ AvdIovaAllocLocked(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint64_t Size, _Out_ uint
 static void
 AvdIovaFreeLocked(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint64_t Size)
 {
-    if (Size == 0 || Iova < AVD_IOVA_BASE)
+    if (Size == 0 || Iova < Dev->Profile->IovaBase)
         return;
 
     uint32_t pos = 0;
@@ -524,6 +759,12 @@ AvdDartFlushTlbLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
 
+    if (Dev->DartVersion >= 0x0300u) {
+        /* Gen3 DART (T8152): +0x80 is translation query, not TLBI; use EL2 TLBI HVC for SIDs 0..2. */
+        AvdInvokeGen3TlbiHvc(Dev, 0xFFFFu);
+        return;
+    }
+
     uint32_t v2Flag = (Dev->DartVersion >= 0x0202u) ? AVD_DART_TLB_CMD_V2 : 0u;
     for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
         for (uint32_t t = 0; t < 2000u; ++t) {
@@ -563,19 +804,58 @@ AvdDartCaptureFault(_Inout_ AVD_DEVICE_STATE *Dev, _Out_ uint32_t *OutErr, _Out_
     if (Dev->DartVersion >= 0x0202u) {
         uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
         if (pending != 0u) {
-            for (uint32_t sid = 0; sid < 32u; ++sid) {
+            uint32_t maxSid = (Dev->DartVersion >= 0x0300u) ? 16u : 32u;
+            for (uint32_t sid = 0; sid < maxSid; ++sid) {
                 if ((pending & (1u << sid)) == 0u)
                     continue;
-                uint32_t st = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_SID_STATUS(sid));
-                uint64_t lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
-                uint64_t hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
-                *OutErr = st | (sid << 24) | 0x80000000u;
+                uint32_t st = 0u;
+                uint32_t stOff = 0u;
+                uint64_t lo = 0ULL;
+                uint64_t hi = 0ULL;
+                if (Dev->DartVersion >= 0x0300u) {
+                    static const uint32_t kStrides[3] = { 0x40u, 0x100u, 0x400u };
+                    uint32_t v2Off = AVD_DART_V2_ERR_SID_STATUS(sid);
+                    uint32_t v2St = AvdRead32(Dev->Dart, v2Off);
+                    if (v2St != 0u) {
+                        st = v2St;
+                        stOff = v2Off;
+                        lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
+                        hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
+                    } else {
+                        for (uint32_t k = 0; k < 3u; ++k) {
+                            uint32_t base = 0x8000u + kStrides[k] * sid;
+                            if (base + 0x10u > Dev->Profile->DartSize)
+                                continue;
+                            uint32_t g3St = AvdRead32(Dev->Dart, base);
+                            if (g3St != 0u) {
+                                st = g3St;
+                                stOff = base;
+                                lo = AvdRead32(Dev->Dart, base + 0x08u);
+                                hi = AvdRead32(Dev->Dart, base + 0x0cu);
+                                break;
+                            }
+                        }
+                    }
+                    if (st == 0u)
+                        continue;
+                } else {
+                    stOff = AVD_DART_V2_ERR_SID_STATUS(sid);
+                    st = AvdRead32(Dev->Dart, stOff);
+                    lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
+                    hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
+                }
+                *OutErr = (st & 0x00ffffffu) | (sid << 24) | 0x80000000u;
                 *OutAddr = lo | (hi << 32);
-                AvdWrite32(Dev->Dart, AVD_DART_V2_ERR_SID_STATUS(sid), st);
+                AvdWrite32(Dev->Dart, stOff, st);
                 Dev->LastDartError = *OutErr;
                 Dev->LastDartFaultAddr = *OutAddr;
-                break;
+                return;
             }
+            *OutErr = (pending & 0x00ffffffu) | 0x80000000u;
+            *OutAddr = AvdRead32(Dev->Dart, 0x4060u);
+            AvdWrite32(Dev->Dart, AVD_DART_V2_EXCEPTION0, pending);
+            Dev->LastDartError = *OutErr;
+            Dev->LastDartFaultAddr = *OutAddr;
         }
     }
 }
@@ -990,11 +1270,260 @@ AvdFreeInstFifo(_Inout_ AVD_DEVICE_STATE *Dev)
 static void
 AvdFirmwareShutdownLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
+    if (Dev->Profile && Dev->Profile->UseDirectHost) {
+        if (Dev->Ctrl) {
+            for (uint32_t off = AVD_KOPSIA_VP_STATUS_BASE; off <= AVD_KOPSIA_PP_STATUS; off += 4u)
+                AvdWrite32(Dev->Ctrl, off, AVD_KOPSIA_STATUS_ALL);
+        }
+        return;
+    }
     if (!Dev->Mbox)
         return;
     AvdWrite32(Dev->Mbox, AVD_REG_RUN_CTRL, AVD_RUN_CTRL_STOP);
     AvdWrite32(Dev->Mbox, AVD_REG_FLAG0_CLR, 1u);
     AvdWrite32(Dev->Mbox, AVD_REG_MBOX_IRQ_ENABLE, 0u);
+}
+
+/* --------------------------------------------------------- T8152 Direct Host (Kopsia) */
+
+static void
+AvdFreeTunableBlob(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    if (Dev->TunableInit) {
+        ExFreePoolWithTag(Dev->TunableInit, AVD_POOL_TAG);
+        Dev->TunableInit = NULL;
+    }
+    if (Dev->TunableRmw) {
+        ExFreePoolWithTag(Dev->TunableRmw, AVD_POOL_TAG);
+        Dev->TunableRmw = NULL;
+    }
+    Dev->TunableInitCount = 0u;
+    Dev->TunableRmwCount = 0u;
+    Dev->TunableLoaded = FALSE;
+}
+
+static PUCHAR
+AvdKopsiaRegionBase(_In_ const AVD_DEVICE_STATE *Dev,
+                    _In_ uint32_t Region,
+                    _Out_ uint32_t *OutSize)
+{
+    *OutSize = 0u;
+    if (!Dev->Profile)
+        return NULL;
+    switch (Region) {
+    case APPLE_AVD_REGION_CTRL:
+        *OutSize = Dev->Profile->CtrlSize;
+        return Dev->Ctrl;
+    case APPLE_AVD_REGION_WRAPCTRL:
+        *OutSize = Dev->Profile->WrapCtrlSize;
+        return Dev->WrapCtrl;
+    case APPLE_AVD_REGION_PIODMA:
+        *OutSize = Dev->Profile->PioDmaSize;
+        return Dev->PioDma;
+    default:
+        return NULL;
+    }
+}
+
+static NTSTATUS
+AvdLoadTunableBlob(_Inout_ AVD_DEVICE_STATE *Dev, _In_ PCWSTR NtPath)
+{
+    AvdFreeTunableBlob(Dev);
+
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile = NULL;
+    FILE_STANDARD_INFORMATION fsi;
+
+    RtlInitUnicodeString(&path, NtPath);
+    InitializeObjectAttributes(&oa, &path,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+
+    NTSTATUS st = ZwCreateFile(&hFile,
+                               FILE_READ_DATA | SYNCHRONIZE,
+                               &oa,
+                               &iosb,
+                               NULL,
+                               FILE_ATTRIBUTE_NORMAL,
+                               FILE_SHARE_READ,
+                               FILE_OPEN,
+                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                               NULL,
+                               0u);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    RtlZeroMemory(&fsi, sizeof(fsi));
+    st = ZwQueryInformationFile(hFile, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
+    if (!NT_SUCCESS(st) ||
+        fsi.EndOfFile.QuadPart < (LONGLONG)sizeof(APPLE_AVD_TUNABLE_HDR) ||
+        (ULONGLONG)fsi.EndOfFile.QuadPart > APPLE_AVD_TUNABLE_MAX_BYTES) {
+        ZwClose(hFile);
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    SIZE_T size = (SIZE_T)fsi.EndOfFile.QuadPart;
+    uint8_t *raw = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, size, AVD_POOL_TAG);
+    if (!raw) {
+        ZwClose(hFile);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    LARGE_INTEGER offset;
+    offset.QuadPart = 0LL;
+    st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb, raw, (ULONG)size, &offset, NULL);
+    ZwClose(hFile);
+    if (!NT_SUCCESS(st) || iosb.Information != size) {
+        ExFreePoolWithTag(raw, AVD_POOL_TAG);
+        return NT_SUCCESS(st) ? STATUS_END_OF_FILE : st;
+    }
+
+    APPLE_AVD_TUNABLE_HDR hdr;
+    RtlCopyMemory(&hdr, raw, sizeof(hdr));
+    if (hdr.Magic != APPLE_AVD_TUNABLE_MAGIC ||
+        hdr.Version != APPLE_AVD_TUNABLE_VERSION ||
+        hdr.SocId != Dev->Profile->SocId ||
+        hdr.InitCount > APPLE_AVD_TUNABLE_MAX_INIT ||
+        hdr.RmwCount > APPLE_AVD_TUNABLE_MAX_RMW) {
+        ExFreePoolWithTag(raw, AVD_POOL_TAG);
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    SIZE_T initBytes = (SIZE_T)hdr.InitCount * sizeof(APPLE_AVD_INIT_ENTRY);
+    SIZE_T rmwBytes = (SIZE_T)hdr.RmwCount * sizeof(APPLE_AVD_RMW_ENTRY);
+    SIZE_T expectedSize = sizeof(hdr) + initBytes + rmwBytes;
+    if (size != expectedSize) {
+        ExFreePoolWithTag(raw, AVD_POOL_TAG);
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    uint32_t calcCrc = AppleAvdCrc32(raw + sizeof(hdr), (uint32_t)(initBytes + rmwBytes));
+    if (calcCrc != hdr.PayloadCrc32) {
+        ExFreePoolWithTag(raw, AVD_POOL_TAG);
+        return STATUS_CRC_ERROR;
+    }
+
+    const APPLE_AVD_INIT_ENTRY *inits = (const APPLE_AVD_INIT_ENTRY *)(raw + sizeof(hdr));
+    const APPLE_AVD_RMW_ENTRY *rmws = (const APPLE_AVD_RMW_ENTRY *)(raw + sizeof(hdr) + initBytes);
+
+    /* Bounds-check every register offset before committing the table. */
+    for (uint32_t i = 0; i < hdr.InitCount; ++i) {
+        uint32_t rSize = 0u;
+        if (!AvdKopsiaRegionBase(Dev, inits[i].Region, &rSize) ||
+            (inits[i].Offset & 3u) != 0u ||
+            inits[i].Offset + 4u > rSize) {
+            ExFreePoolWithTag(raw, AVD_POOL_TAG);
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+    }
+    for (uint32_t i = 0; i < hdr.RmwCount; ++i) {
+        uint32_t rSize = 0u;
+        if (!AvdKopsiaRegionBase(Dev, rmws[i].Region, &rSize) ||
+            (rmws[i].Offset & 3u) != 0u ||
+            rmws[i].Offset + 4u > rSize) {
+            ExFreePoolWithTag(raw, AVD_POOL_TAG);
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+    }
+
+    if (initBytes > 0u) {
+        Dev->TunableInit = (APPLE_AVD_INIT_ENTRY *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, initBytes, AVD_POOL_TAG);
+        if (!Dev->TunableInit) {
+            ExFreePoolWithTag(raw, AVD_POOL_TAG);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlCopyMemory(Dev->TunableInit, inits, initBytes);
+    }
+    if (rmwBytes > 0u) {
+        Dev->TunableRmw = (APPLE_AVD_RMW_ENTRY *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, rmwBytes, AVD_POOL_TAG);
+        if (!Dev->TunableRmw) {
+            AvdFreeTunableBlob(Dev);
+            ExFreePoolWithTag(raw, AVD_POOL_TAG);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlCopyMemory(Dev->TunableRmw, rmws, rmwBytes);
+    }
+
+    Dev->TunableInitCount = hdr.InitCount;
+    Dev->TunableRmwCount = hdr.RmwCount;
+    Dev->TunableLoaded = TRUE;
+    ExFreePoolWithTag(raw, AVD_POOL_TAG);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AvdKopsiaBootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    Dev->Ready = FALSE;
+    Dev->QfwActive = 0u;
+    Dev->MultiVp = 0u;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        Dev->VpPool[i] = 0u;
+        Dev->NextVp[i] = 0u;
+    }
+
+    Dev->HwVersion = AvdRead32(Dev->Ctrl, 0u);
+    if (Dev->Profile->ExpectedHwVersion != 0u &&
+        Dev->HwVersion != Dev->Profile->ExpectedHwVersion) {
+        Dev->LastError = STATUS_REVISION_MISMATCH;
+        return STATUS_REVISION_MISMATCH;
+    }
+
+    if (!Dev->TunableLoaded) {
+        NTSTATUS loadSt = AvdLoadTunableBlob(Dev, APPLE_AVD_TUNABLE_NT_PATH_T8152);
+        if (!NT_SUCCESS(loadSt)) {
+            Dev->LastError = (uint32_t)loadSt;
+            return loadSt;
+        }
+    }
+
+    /* Ordered unconditional bring-up writes (AVDWRAPCTRL, PIODMA, ctrl/DMAINTRATOP). */
+    for (uint32_t i = 0; i < Dev->TunableInitCount; ++i) {
+        uint32_t rSize = 0u;
+        PUCHAR base = AvdKopsiaRegionBase(Dev, Dev->TunableInit[i].Region, &rSize);
+        if (!base || Dev->TunableInit[i].Offset + 4u > rSize) {
+            Dev->LastError = STATUS_INVALID_IMAGE_FORMAT;
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+        AvdWrite32(base, Dev->TunableInit[i].Offset, Dev->TunableInit[i].Value);
+    }
+    KeMemoryBarrier();
+
+    /* Ordered masked RMW register tunables (ctrl first, then AVDWRAPCTRL & PIODMA). */
+    for (uint32_t i = 0; i < Dev->TunableRmwCount; ++i) {
+        uint32_t rSize = 0u;
+        PUCHAR base = AvdKopsiaRegionBase(Dev, Dev->TunableRmw[i].Region, &rSize);
+        if (!base || Dev->TunableRmw[i].Offset + 4u > rSize) {
+            Dev->LastError = STATUS_INVALID_IMAGE_FORMAT;
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+        uint32_t off = Dev->TunableRmw[i].Offset;
+        uint32_t mask = Dev->TunableRmw[i].Mask;
+        uint32_t val = Dev->TunableRmw[i].Value;
+        uint32_t cur = AvdRead32(base, off);
+        AvdWrite32(base, off, (cur & ~mask) | (val & mask));
+    }
+    KeMemoryBarrier();
+
+    /* W1C-clear all 14 direct VP/PP completion & error status registers (0x194..0x1C8). */
+    for (uint32_t off = AVD_KOPSIA_VP_STATUS_BASE; off <= AVD_KOPSIA_PP_STATUS; off += 4u)
+        AvdWrite32(Dev->Ctrl, off, AVD_KOPSIA_STATUS_ALL);
+    KeMemoryBarrier();
+
+    Dev->Capabilities = APPLE_AVD_CAP_HEVC | APPLE_AVD_CAP_H264 |
+                        APPLE_AVD_CAP_VP9 | APPLE_AVD_CAP_AV1;
+    Dev->FifoSlots = Dev->Profile->DirectFifoSlots;
+    Dev->MultiVp = 1u;
+    for (uint32_t c = 0; c < 4u; ++c)
+        Dev->VpPool[c] = Dev->Profile->DirectVpPool[c];
+    Dev->QfwActive = 1u; /* Keep IOCTL_AVD_GET_CAPS contract compatible with avd-test */
+    Dev->Ready = TRUE;
+    Dev->LastError = 0u;
+    return STATUS_SUCCESS;
 }
 
 static BOOLEAN
@@ -1158,6 +1687,30 @@ AvdPmgrResetSafe(_Inout_ AVD_DEVICE_STATE *Dev)
 static NTSTATUS
 AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
+    if (Dev->Profile && Dev->Profile->UseDirectHost) {
+        Dev->Resets++;
+        AvdFirmwareShutdownLocked(Dev);
+
+        /* Respect AVD_QUIRK_NO_RECOVERY_RESET: do not power-cycle PSD #50.
+         * Clear any latched DART faults, re-flush Gen3 TLB, and re-apply
+         * the direct-host Kopsia init/tunable sequence. */
+        uint32_t dErr = 0u;
+        uint64_t dAddr = 0ULL;
+        AvdDartCaptureFault(Dev, &dErr, &dAddr);
+
+        ExAcquireFastMutex(&Dev->DartLock);
+        Dev->DartParked = FALSE;
+        AvdDartProgramTableLocked(Dev, Dev->DartRootPhys);
+        ExReleaseFastMutex(&Dev->DartLock);
+
+        NTSTATUS kst = AvdKopsiaBootLocked(Dev);
+        if (!NT_SUCCESS(kst)) {
+            Dev->Ready = FALSE;
+            Dev->LastError = (uint32_t)kst;
+        }
+        return kst;
+    }
+
     Dev->Resets++;
     AvdFirmwareShutdownLocked(Dev);
     KeStallExecutionProcessor(1000);
@@ -1316,10 +1869,165 @@ AvdReadVpStatus(_In_ AVD_DEVICE_STATE *Dev, _In_ uint32_t Vp, _Out_ uint32_t Out
 }
 
 static NTSTATUS
+AvdKopsiaSubmitLocked(_Inout_ AVD_DEVICE_STATE *Dev,
+                      _In_ const AVD_SUBMIT_IN *In,
+                      _Out_ AVD_SUBMIT_OUT *Out)
+{
+    RtlZeroMemory(Out, sizeof(*Out));
+
+    if (!Dev->Ready || !Dev->QfwActive)
+        return STATUS_DEVICE_NOT_READY;
+    if (In->Codec > APPLE_AVD_CODEC_AV1 ||
+        In->ProgWords == 0u || In->ProgWords > APPLE_AVD_MAX_PROG_WORDS)
+        return STATUS_INVALID_PARAMETER;
+    if ((Dev->Capabilities & (1u << In->Codec)) == 0u)
+        return STATUS_NOT_SUPPORTED;
+
+    uint32_t ppKicks = (In->PpKicks == 0u) ? 1u : In->PpKicks;
+    uint32_t extra = ppKicks - 1u;
+    if (extra > AVDQ_MAX_PP_EXTRA)
+        return STATUS_INVALID_PARAMETER;
+
+    uint32_t timeoutMs = (In->TimeoutMs == 0u) ? 2000u : In->TimeoutMs;
+    if (timeoutMs > 10000u)
+        timeoutMs = 10000u;
+
+    const uint32_t slot = 0u;
+    uint32_t vp = AvdPickVpLocked(Dev, In->Codec);
+    Out->VpUsed = vp;
+
+    uint32_t cont = AVD_OP_EXEC | AVD_OP_EXEC_FIFO_IDX(slot) |
+                    AVD_OP_EXEC_FIFO_MASK(Dev->FifoSlots);
+    uint32_t kick = cont | AVD_OP_EXEC_FLAG_START_REV4;
+
+    uint32_t vpPushOff = AVD_KOPSIA_VP_PUSH_BASE + vp * 4u;
+    uint32_t vpLimitOff = AVD_KOPSIA_VP_LIMIT_BASE + vp * 4u;
+    uint32_t vpLevelOff = AVD_KOPSIA_VP_LEVEL_BASE + vp * 4u;
+    uint32_t vpStOff = AVD_KOPSIA_VP_STATUS_BASE + vp * 4u;
+
+    LARGE_INTEGER freq, t0, t1;
+    t0 = KeQueryPerformanceCounter(&freq);
+    LONGLONG deadlineTicks = (freq.QuadPart > 0)
+        ? (t0.QuadPart + ((LONGLONG)timeoutMs * freq.QuadPart) / 1000LL)
+        : 0LL;
+
+    AvdConfigureStreamV5(Dev, Dev->InstFifoIova, slot, vp);
+
+    /* Mandatory pre-clear of stale VP & PP status bits before pushing program words. */
+    AvdWrite32(Dev->Ctrl, vpStOff, AVD_KOPSIA_STATUS_ALL);
+    AvdWrite32(Dev->Ctrl, AVD_KOPSIA_PP_STATUS, AVD_KOPSIA_STATUS_ALL);
+    KeMemoryBarrier();
+
+    /* Push instruction words directly into the hardware VP FIFO, pacing on limit/level. */
+    uint32_t fifoLimit = AvdRead32(Dev->Ctrl, vpLimitOff);
+    for (uint32_t i = 0; i < In->ProgWords; ++i) {
+        if (fifoLimit != 0u) {
+            uint32_t spins = 0u;
+            while (AvdRead32(Dev->Ctrl, vpLevelOff) >= fifoLimit) {
+                KeStallExecutionProcessor(1);
+                if ((++spins & 0xFFu) == 0u && deadlineTicks > 0) {
+                    LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+                    if (now.QuadPart >= deadlineTicks) {
+                        Dev->FrameErrors++;
+                        Out->Status = 2u;
+                        AvdReadVpStatus(Dev, vp, Out->VpStatus);
+                        AvdDartCaptureFault(Dev, &Out->DartError, &Out->DartFaultAddr);
+                        return STATUS_SUCCESS;
+                    }
+                }
+            }
+        }
+        AvdWrite32(Dev->Ctrl, vpPushOff, In->Words[i]);
+    }
+    KeMemoryBarrier();
+
+    /* Two-stage polled completion: VP done -> kick PP -> PP done. */
+    BOOLEAN ppKicked = FALSE;
+    BOOLEAN completed = FALSE;
+    BOOLEAN hwError = FALSE;
+    uint32_t lastVps = 0u;
+    uint32_t lastPps = 0u;
+    uint32_t spinUs = 0u;
+
+    for (;;) {
+        uint32_t vps = AvdRead32(Dev->Ctrl, vpStOff);
+        uint32_t pps = AvdRead32(Dev->Ctrl, AVD_KOPSIA_PP_STATUS);
+        lastVps = vps;
+        lastPps = pps;
+
+        if (((vps | pps) & (AVD_KOPSIA_STATUS_ABORT | AVD_KOPSIA_STATUS_ERROR)) != 0u) {
+            AvdWrite32(Dev->Ctrl, vpStOff, vps & AVD_KOPSIA_STATUS_ALL);
+            AvdWrite32(Dev->Ctrl, AVD_KOPSIA_PP_STATUS, pps & AVD_KOPSIA_STATUS_ALL);
+            hwError = TRUE;
+            break;
+        }
+
+        if (!ppKicked && (vps & AVD_KOPSIA_STATUS_DONE) != 0u) {
+            AvdWrite32(Dev->Ctrl, vpStOff, AVD_KOPSIA_STATUS_DONE);
+            AvdWrite32(Dev->Ctrl, AVD_KOPSIA_PP_KICK, kick);
+            for (uint32_t k = 0; k < extra; ++k)
+                AvdWrite32(Dev->Ctrl, AVD_KOPSIA_PP_KICK, cont);
+            KeMemoryBarrier();
+            ppKicked = TRUE;
+            continue;
+        }
+
+        if (ppKicked && (pps & AVD_KOPSIA_STATUS_DONE) != 0u) {
+            AvdWrite32(Dev->Ctrl, AVD_KOPSIA_PP_STATUS, AVD_KOPSIA_STATUS_DONE);
+            completed = TRUE;
+            break;
+        }
+
+        if (spinUs < 5000u) {
+            KeStallExecutionProcessor(5);
+            spinUs += 5u;
+        } else {
+            LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+            if (deadlineTicks > 0 && now.QuadPart >= deadlineTicks)
+                break;
+            AvdDelayUs(200u);
+        }
+    }
+
+    t1 = KeQueryPerformanceCounter(NULL);
+    if (freq.QuadPart > 0) {
+        Out->ElapsedUs = (uint32_t)(((t1.QuadPart - t0.QuadPart) * 1000000LL) / freq.QuadPart);
+    }
+    Out->NotifyWord = ((lastPps & 0xffffu) << 16) | (lastVps & 0xffffu);
+
+    if (hwError) {
+        Dev->FrameErrors++;
+        Out->Status = 1u;
+        Out->DescStatus = 1u;
+        AvdReadVpStatus(Dev, vp, Out->VpStatus);
+        AvdDartCaptureFault(Dev, &Out->DartError, &Out->DartFaultAddr);
+        return STATUS_SUCCESS;
+    }
+
+    if (!completed) {
+        Dev->FrameErrors++;
+        Out->Status = 2u;
+        AvdWrite32(Dev->Ctrl, vpStOff, AVD_KOPSIA_STATUS_ALL);
+        AvdWrite32(Dev->Ctrl, AVD_KOPSIA_PP_STATUS, AVD_KOPSIA_STATUS_ALL);
+        AvdReadVpStatus(Dev, vp, Out->VpStatus);
+        AvdDartCaptureFault(Dev, &Out->DartError, &Out->DartFaultAddr);
+        return STATUS_SUCCESS;
+    }
+
+    AvdDartCaptureFault(Dev, &Out->DartError, &Out->DartFaultAddr);
+    Dev->FramesDecoded++;
+    Out->Status = 0u;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 AvdSubmitLocked(_Inout_ AVD_DEVICE_STATE *Dev,
                 _In_ const AVD_SUBMIT_IN *In,
                 _Out_ AVD_SUBMIT_OUT *Out)
 {
+    if (Dev->Profile && Dev->Profile->UseDirectHost)
+        return AvdKopsiaSubmitLocked(Dev, In, Out);
+
     RtlZeroMemory(Out, sizeof(*Out));
 
     if (!Dev->Ready || !Dev->QfwActive)
@@ -1936,6 +2644,8 @@ AvdUnmapAllMmio(_Inout_ AVD_DEVICE_STATE *Dev)
     const AVD_SOC_PROFILE *p = Dev->Profile;
     if (!p)
         return;
+    if (Dev->PioDma) { MmUnmapIoSpace(Dev->PioDma, p->PioDmaSize); Dev->PioDma = NULL; }
+    if (Dev->WrapCtrl) { MmUnmapIoSpace(Dev->WrapCtrl, p->WrapCtrlSize); Dev->WrapCtrl = NULL; }
     if (Dev->Ctrl) { MmUnmapIoSpace(Dev->Ctrl, p->CtrlSize); Dev->Ctrl = NULL; }
     if (Dev->Mbox) { MmUnmapIoSpace(Dev->Mbox, p->MboxSize); Dev->Mbox = NULL; }
     if (Dev->Sram) { MmUnmapIoSpace(Dev->Sram, p->SramSize); Dev->Sram = NULL; }
@@ -1952,6 +2662,7 @@ AvdUnload(_In_ PDRIVER_OBJECT DriverObject)
     ExAcquireFastMutex(&g_Avd.HwLock);
     g_Avd.Ready = FALSE;
     AvdFirmwareShutdownLocked(&g_Avd);
+    AvdFreeTunableBlob(&g_Avd);
     ExReleaseFastMutex(&g_Avd.HwLock);
 
     ExAcquireFastMutex(&g_Avd.DartLock);
@@ -1980,23 +2691,32 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     ExInitializeFastMutex(&g_Avd.HwLock);
     ExInitializeFastMutex(&g_Avd.DartLock);
 
-    g_Avd.Profile = AvdSelectProfileFromAdt();
+    g_Avd.Profile = AvdSelectProfileFromAdt(&g_Avd);
     if (!g_Avd.Profile)
         return STATUS_NOT_SUPPORTED;
 
-    /* Map MMIO apertures for the detected SoC's PMGR, dart-avd, and AVD. */
+    /* Map MMIO apertures for the detected SoC's PMGR/PSD, dart-avd, and AVD. */
     g_Avd.Pmgr = (PUCHAR)AvdMapMmio(g_Avd.Profile->PmgrBase, g_Avd.Profile->PmgrSize);
     g_Avd.Dart = (PUCHAR)AvdMapMmio(g_Avd.Profile->DartBase, g_Avd.Profile->DartSize);
-    g_Avd.Code = (PUCHAR)AvdMapMmio(g_Avd.Profile->CodeBase, g_Avd.Profile->CodeSize);
-    g_Avd.Sram = (PUCHAR)AvdMapMmio(g_Avd.Profile->SramBase, g_Avd.Profile->SramSize);
-    g_Avd.Mbox = (PUCHAR)AvdMapMmio(g_Avd.Profile->MboxBase, g_Avd.Profile->MboxSize);
     g_Avd.Ctrl = (PUCHAR)AvdMapMmio(g_Avd.Profile->CtrlBase, g_Avd.Profile->CtrlSize);
-    if (!g_Avd.Pmgr || !g_Avd.Dart || !g_Avd.Code || !g_Avd.Sram || !g_Avd.Mbox || !g_Avd.Ctrl) {
-        AvdUnmapAllMmio(&g_Avd);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    if (g_Avd.Profile->UseDirectHost) {
+        g_Avd.WrapCtrl = (PUCHAR)AvdMapMmio(g_Avd.Profile->WrapCtrlBase, g_Avd.Profile->WrapCtrlSize);
+        g_Avd.PioDma = (PUCHAR)AvdMapMmio(g_Avd.Profile->PioDmaBase, g_Avd.Profile->PioDmaSize);
+        if (!g_Avd.Pmgr || !g_Avd.Dart || !g_Avd.Ctrl || !g_Avd.WrapCtrl || !g_Avd.PioDma) {
+            AvdUnmapAllMmio(&g_Avd);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    } else {
+        g_Avd.Code = (PUCHAR)AvdMapMmio(g_Avd.Profile->CodeBase, g_Avd.Profile->CodeSize);
+        g_Avd.Sram = (PUCHAR)AvdMapMmio(g_Avd.Profile->SramBase, g_Avd.Profile->SramSize);
+        g_Avd.Mbox = (PUCHAR)AvdMapMmio(g_Avd.Profile->MboxBase, g_Avd.Profile->MboxSize);
+        if (!g_Avd.Pmgr || !g_Avd.Dart || !g_Avd.Code || !g_Avd.Sram || !g_Avd.Mbox || !g_Avd.Ctrl) {
+            AvdUnmapAllMmio(&g_Avd);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
 
-    /* Power on AVD_SYS domain first so dart-avd and AVD registers respond. */
+    /* Power on AVD domain first so dart-avd and AVD registers respond. */
     NTSTATUS status = AvdPmgrPowerOn(&g_Avd);
     if (!NT_SUCCESS(status)) {
         AvdUnmapAllMmio(&g_Avd);
@@ -2017,13 +2737,21 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         return status;
     }
 
-    /* Boot MIT CM3 queue firmware avd-fw-v5-t2.bin (best-effort if HW needs reset). */
-    status = AvdFirmwareBootLocked(&g_Avd);
-    if (!NT_SUCCESS(status)) {
-        status = AvdResetAndRebootLocked(&g_Avd);
+    /* Boot AVD backend (Kopsia direct host on T8152, MIT CM3 queue FW on T6031/T8142). */
+    if (g_Avd.Profile->UseDirectHost) {
+        status = AvdKopsiaBootLocked(&g_Avd);
         if (!NT_SUCCESS(status)) {
             /* Keep device loaded so IOCTL_AVD_GET_CAPS can report diagnostics. */
             g_Avd.LastError = (uint32_t)status;
+        }
+    } else {
+        status = AvdFirmwareBootLocked(&g_Avd);
+        if (!NT_SUCCESS(status)) {
+            status = AvdResetAndRebootLocked(&g_Avd);
+            if (!NT_SUCCESS(status)) {
+                /* Keep device loaded so IOCTL_AVD_GET_CAPS can report diagnostics. */
+                g_Avd.LastError = (uint32_t)status;
+            }
         }
     }
 
@@ -2048,6 +2776,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         &g_Avd.DeviceObject);
     if (!NT_SUCCESS(status)) {
         AvdFirmwareShutdownLocked(&g_Avd);
+        AvdFreeTunableBlob(&g_Avd);
         AvdFreeInstFifo(&g_Avd);
         AvdDartTeardown(&g_Avd);
         AvdUnmapAllMmio(&g_Avd);
@@ -2059,6 +2788,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         IoDeleteDevice(g_Avd.DeviceObject);
         g_Avd.DeviceObject = NULL;
         AvdFirmwareShutdownLocked(&g_Avd);
+        AvdFreeTunableBlob(&g_Avd);
         AvdFreeInstFifo(&g_Avd);
         AvdDartTeardown(&g_Avd);
         AvdUnmapAllMmio(&g_Avd);

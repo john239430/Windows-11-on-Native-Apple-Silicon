@@ -17,6 +17,12 @@ build_and_run() {
         "$root/tests/AppleKbdBacklightCoreTests.c" \
         -o "$out/$name"
     "$out/$name"
+    "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        "$@" "$root/AppleKbdBacklightCore.c" \
+        "$root/AppleKbdBacklightLampArray.c" \
+        "$root/tests/AppleKbdBacklightLampArrayTests.c" \
+        -o "$out/$name-lamparray"
+    "$out/$name-lamparray"
 }
 
 compiler=${CC:-cc}

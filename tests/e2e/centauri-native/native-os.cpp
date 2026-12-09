@@ -286,6 +286,7 @@ static PFN_WIFI_DEVICE_SEND_COMMAND SendCommand;
 static PFN_WIFI_DEVICE_CREATE_ADAPTER CreateAdapter;
 static NET_ADAPTER_DATAPATH_CALLBACKS Datapath;
 static ULONG OpenKeys, WorkerRuns, LinkStates, LastLinkState;
+static ULONG64 LastTxSpeed, LastRxSpeed;
 static WIFI_STATION_CAPABILITIES StationCaps;
 static WIFI_DEVICE_CAPABILITIES DeviceCaps;
 static BOOLEAN StationCapsSet, DeviceCapsSet;
@@ -753,6 +754,8 @@ static VOID LinkState(PNET_DRIVER_GLOBALS, NETADAPTER A, NET_ADAPTER_LINK_STATE 
     Obj(A, KAdapter, "NetAdapterSetLinkState adapter");
     ++LinkStates;
     LastLinkState = State ? (ULONG)State->MediaConnectState : 0;
+    LastTxSpeed = State ? State->TxLinkSpeed : 0;
+    LastRxSpeed = State ? State->RxLinkSpeed : 0;
 }
 static NTSTATUS QueueCreate(PNET_DRIVER_GLOBALS, PVOID Init, PWDF_OBJECT_ATTRIBUTES Attributes,
                             NET_PACKET_QUEUE_CONFIG *Config, NETPACKETQUEUE *Out, BOOLEAN Receive) {
@@ -912,6 +915,7 @@ extern "C" VOID OsBoot(void) {
     CreateAdapter = NULL;
     memset(&Datapath, 0, sizeof(Datapath));
     OpenKeys = WorkerRuns = LinkStates = LastLinkState = 0;
+    LastTxSpeed = LastRxSpeed = 0;
     RecordCount = RecordViolations = 0;
     RequestCount = CompleteSeq = IndicationCount = 0;
     TxToken = TxReturnCount = RxCount = 0;
@@ -1283,6 +1287,7 @@ extern "C" VOID OsTeardown(void) {
     OsAdapterDeleted();
     WifiRelease((WDFDEVICE)Device, NULL);
 }
+extern "C" VOID OsLinkSpeeds(ULONG64 *Tx, ULONG64 *Rx) { *Tx = LastTxSpeed; *Rx = LastRxSpeed; }
 extern "C" ULONG OsLinkStates(ULONG *Last) {
     if (Last) *Last = LastLinkState;
     return LinkStates;

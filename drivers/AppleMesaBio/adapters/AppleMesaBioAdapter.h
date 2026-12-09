@@ -29,6 +29,7 @@
 #define APPLE_MESA_BIO_ADAPTER_H
 
 #include <windows.h>
+#include <winioctl.h>
 #include <winbio_types.h>
 #include <winbio_ioctl.h>
 #include <winbio_adapter.h>

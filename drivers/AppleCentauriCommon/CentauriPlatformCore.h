@@ -29,6 +29,8 @@ struct cen_config {
     uint16_t rid[3]; /* verified 0x100, 0x101, 0x102 */
     uint16_t sid;    /* verified shared SID 0 */
     uint64_t iova_base;
+    /* The loaded image's own "Rev a.b.c" string as a << 16 | b << 8 | c; 0 = none found. */
+    uint32_t fw_rev;
 };
 
 /* Callbacks return zero on success. The caller serializes EVERY core call.

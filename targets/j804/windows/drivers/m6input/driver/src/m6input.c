@@ -48,6 +48,13 @@ typedef struct _M6_EXT {
 	ULONG features;
 	KDPC dpc;
 
+	/* dynamic HID report descriptor + PTP/haptics state */
+	UCHAR desc[M6IN_MAX_DESCRIPTOR];
+	USHORT descLen;
+	BOOLEAN ptpEnabled;
+	BOOLEAN hapticsEnabled;
+	UCHAR ptpMode;
+
 	/* pended IOCTL_HID_READ_REPORT IRPs */
 	IO_CSQ csq;
 	KSPIN_LOCK csqLock;
@@ -487,6 +494,23 @@ static NTSTATUS start_hw(PM6_EXT x, PHYSICAL_ADDRESS pa, SIZE_T len)
 		goto unmap;
 	}
 	x->features = rd32(x, M6IN_REG_FEATURES);
+	x->ptpEnabled = (BOOLEAN)((x->features & M6IN_FEAT_PTP) != 0);
+	x->hapticsEnabled = (BOOLEAN)(x->ptpEnabled && ((x->features & M6IN_FEAT_HAPTICS) != 0));
+	x->ptpMode = 0;
+	ULONG tpWidth = 0, tpHeight = 0;
+	if (x->ptpEnabled) {
+		tpWidth = rd32(x, M6IN_REG_TP_WIDTH_001MM);
+		tpHeight = rd32(x, M6IN_REG_TP_HEIGHT_001MM);
+	}
+	size_t dlen = m6in_build_descriptor(x->desc, sizeof(x->desc),
+					    x->ptpEnabled, x->hapticsEnabled,
+					    tpWidth, tpHeight);
+	if (!dlen || dlen > 0xFFFFu) {
+		LOG(DPFLTR_ERROR_LEVEL, "failed to build HID report descriptor");
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto unmap;
+	}
+	x->descLen = (USHORT)dlen;
 	x->ctrl = 0;
 	wr32(x, M6IN_REG_CTRL, 0);
 
@@ -506,7 +530,9 @@ static NTSTATUS start_hw(PM6_EXT x, PHYSICAL_ADDRESS pa, SIZE_T len)
 		goto unmap;
 	}
 	x->mode = M6_MODE_HW;
-	LOG(DPFLTR_INFO_LEVEL, "hardware page %llx, features %08lx", pa.QuadPart, x->features);
+	LOG(DPFLTR_INFO_LEVEL, "hardware page %llx, features %08lx (ptp=%u haptics=%u geom=%lux%lu desc=%u)",
+	    pa.QuadPart, x->features, (ULONG)x->ptpEnabled, (ULONG)x->hapticsEnabled,
+	    tpWidth, tpHeight, (ULONG)x->descLen);
 	return STATUS_SUCCESS;
 unmap:
 	MmUnmapIoSpace((PVOID)x->regs, x->regsLen);
@@ -524,6 +550,10 @@ static NTSTATUS start_selftest(PM6_EXT x)
 	m6in_selftest_init(&x->st, M6_SELFTEST_CYCLES);
 	x->stStopping = 0;
 	x->features = M6IN_FEAT_KBD | M6IN_FEAT_ABS | M6IN_FEAT_REL | M6IN_FEAT_CONSUMER;
+	x->ptpEnabled = FALSE;
+	x->hapticsEnabled = FALSE;
+	x->ptpMode = 0;
+	x->descLen = (USHORT)m6in_build_descriptor(x->desc, sizeof(x->desc), 0, 0, 0, 0);
 	x->mode = M6_MODE_SELFTEST;
 	KeInitializeTimer(&x->stTimer);
 	KeInitializeDpc(&x->stDpc, st_dpc, x);
@@ -671,11 +701,45 @@ static NTSTATUS m6_create_close(PDEVICE_OBJECT fdo, PIRP irp)
 	return complete(irp, STATUS_SUCCESS, 0);
 }
 
+static VOID send_out_locked(PM6_EXT x, UCHAR reportId, const UCHAR *buf, ULONG len, BOOLEAN isFeature)
+{
+	uint32_t words[M6IN_MAX_REPORT / 4];
+	unsigned n = m6in_pack_words(buf, len, words);
+	for (unsigned i = 0; i < n; i++)
+		wr32(x, M6IN_REG_OUT_DATA + 4 * i, words[i]);
+	wr32(x, M6IN_REG_OUT_LEN,
+	     (len & 0xFFu) | ((ULONG)reportId << 8) | (isFeature ? M6IN_OUT_FEATURE : 0u));
+}
+
 static NTSTATUS write_output(PM6_EXT x, PIRP irp)
 {
 	PHID_XFER_PACKET p = (PHID_XFER_PACKET)irp->UserBuffer;
 	if (!p || !p->reportBuffer || !p->reportBufferLen || p->reportBufferLen > M6IN_MAX_REPORT)
 		return complete(irp, STATUS_INVALID_PARAMETER, 0);
+
+	if (p->reportId == M6IN_RID_HAPTIC_TRIGGER) {
+		UCHAR frame[M6IN_HAPTIC_TRIGGER_LEN];
+		if (!x->hapticsEnabled)
+			return complete(irp, STATUS_NOT_SUPPORTED, 0);
+		if (p->reportBufferLen >= M6IN_HAPTIC_TRIGGER_LEN &&
+		    p->reportBuffer[0] == M6IN_RID_HAPTIC_TRIGGER) {
+			memcpy(frame, p->reportBuffer, M6IN_HAPTIC_TRIGGER_LEN);
+		} else if (p->reportBufferLen == M6IN_HAPTIC_TRIGGER_LEN - 1) {
+			frame[0] = M6IN_RID_HAPTIC_TRIGGER;
+			memcpy(frame + 1, p->reportBuffer, M6IN_HAPTIC_TRIGGER_LEN - 1);
+		} else {
+			return complete(irp, STATUS_INVALID_PARAMETER, 0);
+		}
+		if (x->mode == M6_MODE_HW) {
+			KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+			if (x->started && x->regs)
+				send_out_locked(x, M6IN_RID_HAPTIC_TRIGGER, frame,
+						M6IN_HAPTIC_TRIGGER_LEN, FALSE);
+			KeReleaseSpinLock(&x->pumpLock, old);
+		}
+		return complete(irp, STATUS_SUCCESS, p->reportBufferLen);
+	}
+
 	int led = m6in_led_from_output(p->reportId, p->reportBuffer, p->reportBufferLen);
 	if (led >= 0) {
 		LONG prev = InterlockedExchangeM6(&x->lastLed, led);
@@ -684,17 +748,292 @@ static NTSTATUS write_output(PM6_EXT x, PIRP irp)
 			InterlockedIncrementM6(&x->capsToggles);
 	}
 	if (x->mode == M6_MODE_HW) {
-		uint32_t words[M6IN_MAX_REPORT / 4];
-		unsigned n = m6in_pack_words(p->reportBuffer, p->reportBufferLen, words);
 		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
-		if (x->started) {
-			for (unsigned i = 0; i < n; i++)
-				wr32(x, M6IN_REG_OUT_DATA + 4 * i, words[i]);
-			wr32(x, M6IN_REG_OUT_LEN, p->reportBufferLen | ((ULONG)p->reportId << 8));
-		}
+		if (x->started && x->regs)
+			send_out_locked(x, p->reportId, p->reportBuffer, p->reportBufferLen, FALSE);
 		KeReleaseSpinLock(&x->pumpLock, old);
 	}
 	return complete(irp, STATUS_SUCCESS, p->reportBufferLen);
+}
+
+static NTSTATUS get_feature(PM6_EXT x, PIRP irp)
+{
+	PHID_XFER_PACKET p = (PHID_XFER_PACKET)irp->UserBuffer;
+	if (!p || !p->reportBuffer)
+		return complete(irp, STATUS_INVALID_PARAMETER, 0);
+	if (!x->ptpEnabled)
+		return complete(irp, STATUS_NOT_SUPPORTED, 0);
+
+	switch (p->reportId) {
+	case M6IN_RID_PTP_CAPS:
+		if (p->reportBufferLen < M6IN_PTP_CAPS_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		p->reportBuffer[0] = M6IN_RID_PTP_CAPS;
+		p->reportBuffer[1] = M6IN_PTP_MAX_CONTACTS;
+		p->reportBuffer[2] = x->hapticsEnabled ? 1u : 0u;
+		return complete(irp, STATUS_SUCCESS, M6IN_PTP_CAPS_LEN);
+	case M6IN_RID_PTP_CERT:
+		if (p->reportBufferLen < M6IN_PTP_CERT_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		p->reportBuffer[0] = M6IN_RID_PTP_CERT;
+		memcpy(p->reportBuffer + 1, m6in_ptp_cert_blob(), M6IN_PTP_CERT_BLOB_LEN);
+		return complete(irp, STATUS_SUCCESS, M6IN_PTP_CERT_LEN);
+	case M6IN_RID_PTP_MODE:
+		if (p->reportBufferLen < M6IN_PTP_MODE_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		p->reportBuffer[0] = M6IN_RID_PTP_MODE;
+		p->reportBuffer[1] = x->ptpMode;
+		return complete(irp, STATUS_SUCCESS, M6IN_PTP_MODE_LEN);
+	case M6IN_RID_PTP_SELECT: {
+		ULONG cfgFlags = 0;
+		if (p->reportBufferLen < M6IN_PTP_SELECT_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		cfgFlags = rd32(x, M6IN_REG_CFG_FLAGS);
+		KeReleaseSpinLock(&x->pumpLock, old);
+		p->reportBuffer[0] = M6IN_RID_PTP_SELECT;
+		p->reportBuffer[1] = (UCHAR)((cfgFlags >> 5) & 0x03u);
+		return complete(irp, STATUS_SUCCESS, M6IN_PTP_SELECT_LEN);
+	}
+	case M6IN_RID_PTP_THRESHOLD: {
+		ULONG cfgHaptic = 0;
+		if (!x->hapticsEnabled)
+			return complete(irp, STATUS_NOT_SUPPORTED, 0);
+		if (p->reportBufferLen < M6IN_PTP_THRESHOLD_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		cfgHaptic = rd32(x, M6IN_REG_CFG_HAPTIC);
+		KeReleaseSpinLock(&x->pumpLock, old);
+		UCHAR lvl = (UCHAR)((cfgHaptic >> 8) & 0xFFu);
+		if (lvl < 1u || lvl > 3u)
+			lvl = 2u;
+		p->reportBuffer[0] = M6IN_RID_PTP_THRESHOLD;
+		p->reportBuffer[1] = lvl;
+		return complete(irp, STATUS_SUCCESS, M6IN_PTP_THRESHOLD_LEN);
+	}
+	case M6IN_RID_HAPTIC_INTENSITY: {
+		ULONG cfgHaptic = 0;
+		if (!x->hapticsEnabled)
+			return complete(irp, STATUS_NOT_SUPPORTED, 0);
+		if (p->reportBufferLen < M6IN_HAPTIC_INTENSITY_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		cfgHaptic = rd32(x, M6IN_REG_CFG_HAPTIC);
+		KeReleaseSpinLock(&x->pumpLock, old);
+		UCHAR inten = (UCHAR)(cfgHaptic & 0xFFu);
+		if (inten > 100u)
+			inten = 100u;
+		p->reportBuffer[0] = M6IN_RID_HAPTIC_INTENSITY;
+		p->reportBuffer[1] = inten;
+		return complete(irp, STATUS_SUCCESS, M6IN_HAPTIC_INTENSITY_LEN);
+	}
+	case M6IN_RID_HAPTIC_WAVEFORMS:
+		if (!x->hapticsEnabled)
+			return complete(irp, STATUS_NOT_SUPPORTED, 0);
+		if (p->reportBufferLen < M6IN_HAPTIC_WAVEFORMS_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		m6in_build_haptic_waveforms(p->reportBuffer);
+		return complete(irp, STATUS_SUCCESS, M6IN_HAPTIC_WAVEFORMS_LEN);
+	case M6IN_RID_MTP_SETTINGS: {
+		struct m6in_mtp_settings s;
+		ULONG tpWidth, tpHeight, tpCaps, cfgFlags, cfgHaptic, cfgDwt;
+		ULONG statPalm, statClicks, statDeep;
+		if (p->reportBufferLen < M6IN_MTP_SETTINGS_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		tpWidth = rd32(x, M6IN_REG_TP_WIDTH_001MM);
+		tpHeight = rd32(x, M6IN_REG_TP_HEIGHT_001MM);
+		tpCaps = rd32(x, M6IN_REG_TP_CAPS_FLAGS);
+		cfgFlags = rd32(x, M6IN_REG_CFG_FLAGS);
+		cfgHaptic = rd32(x, M6IN_REG_CFG_HAPTIC);
+		cfgDwt = rd32(x, M6IN_REG_CFG_DWT_MS);
+		statPalm = rd32(x, M6IN_REG_STAT_PALM_REJECTS);
+		statClicks = rd32(x, M6IN_REG_STAT_HAPTIC_CLICKS);
+		statDeep = rd32(x, M6IN_REG_STAT_DEEP_CLICKS);
+		KeReleaseSpinLock(&x->pumpLock, old);
+
+		memset(&s, 0, sizeof(s));
+		s.Version = M6IN_MTP_SETTINGS_VERSION;
+		s.Flags = 0u;
+		s.HapticEnabled = (cfgFlags & M6IN_CFG_HAPTIC_ENABLED) ? 1u : 0u;
+		s.HapticIntensity = cfgHaptic & 0xFFu;
+		s.ClickLevel = (cfgHaptic >> 8) & 0xFFu;
+		s.SilentClick = (cfgFlags & M6IN_CFG_SILENT_CLICK) ? 1u : 0u;
+		s.ForceClickEnabled = (cfgFlags & M6IN_CFG_FORCE_CLICK_ENABLED) ? 1u : 0u;
+		s.TapToClick = (cfgFlags & M6IN_CFG_TAP_TO_CLICK) ? 1u : 0u;
+		s.PalmRejectionEnabled = (cfgFlags & M6IN_CFG_PALM_REJECTION) ? 1u : 0u;
+		s.PalmTypingDelayMs = cfgDwt;
+		s.PalmEdgeZonePercent = (cfgHaptic >> 24) & 0xFFu;
+		s.FnMode = (cfgHaptic >> 16) & 0xFFu;
+		s.ActuatorReady = (tpCaps & M6IN_TPCAPS_ACT_READY) ? 1u : 0u;
+		s.HostHapticActive = (tpCaps & M6IN_TPCAPS_HOST_HAPTIC) ? 1u : 0u;
+		s.FactoryPressStrength = (tpCaps >> 8) & 0xFFu;
+		s.FactoryReleaseStrength = (tpCaps >> 16) & 0xFFu;
+		s.SensorWidthHundredthsMm = tpWidth;
+		s.SensorHeightHundredthsMm = tpHeight;
+		s.PalmRejectionsTotal = statPalm;
+		s.HapticClicksPlayed = statClicks;
+		s.DeepClicksPlayed = statDeep;
+
+		p->reportBuffer[0] = M6IN_RID_MTP_SETTINGS;
+		memcpy(p->reportBuffer + 1, &s, sizeof(s));
+		return complete(irp, STATUS_SUCCESS, M6IN_MTP_SETTINGS_LEN);
+	}
+	default:
+		return complete(irp, STATUS_NOT_SUPPORTED, 0);
+	}
+}
+
+static NTSTATUS set_feature(PM6_EXT x, PIRP irp)
+{
+	PHID_XFER_PACKET p = (PHID_XFER_PACKET)irp->UserBuffer;
+	if (!p || !p->reportBuffer || p->reportBufferLen < 1)
+		return complete(irp, STATUS_INVALID_PARAMETER, 0);
+	if (!x->ptpEnabled)
+		return complete(irp, STATUS_NOT_SUPPORTED, 0);
+	if (p->reportBuffer[0] != p->reportId)
+		return complete(irp, STATUS_INVALID_PARAMETER, 0);
+
+	switch (p->reportId) {
+	case M6IN_RID_PTP_MODE: {
+		if (p->reportBufferLen < M6IN_PTP_MODE_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		UCHAR mode = (p->reportBuffer[1] == 3u) ? 3u : 0u;
+		UCHAR out[M6IN_PTP_MODE_LEN] = { M6IN_RID_PTP_MODE, mode };
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		x->ptpMode = mode;
+		if (mode == 3u)
+			ctrl_update(x, M6IN_CTRL_PTP_MODE, 0);
+		else
+			ctrl_update(x, 0, M6IN_CTRL_PTP_MODE);
+		send_out_locked(x, M6IN_RID_PTP_MODE, out, sizeof(out), TRUE);
+		KeReleaseSpinLock(&x->pumpLock, old);
+		return complete(irp, STATUS_SUCCESS, M6IN_PTP_MODE_LEN);
+	}
+	case M6IN_RID_PTP_SELECT: {
+		if (p->reportBufferLen < M6IN_PTP_SELECT_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		UCHAR mask = p->reportBuffer[1] & 0x03u;
+		UCHAR out[M6IN_PTP_SELECT_LEN] = { M6IN_RID_PTP_SELECT, mask };
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		send_out_locked(x, M6IN_RID_PTP_SELECT, out, sizeof(out), TRUE);
+		KeReleaseSpinLock(&x->pumpLock, old);
+		return complete(irp, STATUS_SUCCESS, M6IN_PTP_SELECT_LEN);
+	}
+	case M6IN_RID_PTP_THRESHOLD: {
+		if (!x->hapticsEnabled)
+			return complete(irp, STATUS_NOT_SUPPORTED, 0);
+		if (p->reportBufferLen < M6IN_PTP_THRESHOLD_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		UCHAR lvl = p->reportBuffer[1];
+		if (lvl < 1u || lvl > 3u)
+			return complete(irp, STATUS_INVALID_PARAMETER, 0);
+		UCHAR out[M6IN_PTP_THRESHOLD_LEN] = { M6IN_RID_PTP_THRESHOLD, lvl };
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		send_out_locked(x, M6IN_RID_PTP_THRESHOLD, out, sizeof(out), TRUE);
+		KeReleaseSpinLock(&x->pumpLock, old);
+		return complete(irp, STATUS_SUCCESS, M6IN_PTP_THRESHOLD_LEN);
+	}
+	case M6IN_RID_HAPTIC_INTENSITY: {
+		if (!x->hapticsEnabled)
+			return complete(irp, STATUS_NOT_SUPPORTED, 0);
+		if (p->reportBufferLen < M6IN_HAPTIC_INTENSITY_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		UCHAR inten = p->reportBuffer[1];
+		if (inten > 100u)
+			return complete(irp, STATUS_INVALID_PARAMETER, 0);
+		UCHAR out[M6IN_HAPTIC_INTENSITY_LEN] = { M6IN_RID_HAPTIC_INTENSITY, inten };
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		send_out_locked(x, M6IN_RID_HAPTIC_INTENSITY, out, sizeof(out), TRUE);
+		KeReleaseSpinLock(&x->pumpLock, old);
+		return complete(irp, STATUS_SUCCESS, M6IN_HAPTIC_INTENSITY_LEN);
+	}
+	case M6IN_RID_MTP_SETTINGS: {
+		struct m6in_mtp_settings s;
+		if (p->reportBufferLen < M6IN_MTP_SETTINGS_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		memcpy(&s, p->reportBuffer + 1, sizeof(s));
+		ULONG inten = s.HapticIntensity > 100u ? 100u : s.HapticIntensity;
+		ULONG lvl = (s.ClickLevel >= 1u && s.ClickLevel <= 3u) ? s.ClickLevel : 2u;
+		ULONG fnMode = s.FnMode <= 2u ? s.FnMode : 1u;
+		ULONG edgePct = s.PalmEdgeZonePercent > 35u ? 35u : s.PalmEdgeZonePercent;
+		ULONG dwtMs = s.PalmTypingDelayMs > 2000u ? 2000u : s.PalmTypingDelayMs;
+		ULONG newHaptic = (inten & 0xFFu) | ((lvl & 0xFFu) << 8) |
+				  ((fnMode & 0xFFu) << 16) | ((edgePct & 0xFFu) << 24);
+		ULONG commit = M6IN_CFG_COMMIT_APPLY |
+			       ((s.Flags & M6IN_MTP_SET_FLAG_PREVIEW_CLICK) ? M6IN_CFG_COMMIT_PREVIEW : 0u);
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		ULONG curFlags = rd32(x, M6IN_REG_CFG_FLAGS);
+		ULONG newFlags = (curFlags & ~0x1Fu) |
+				 (s.HapticEnabled ? M6IN_CFG_HAPTIC_ENABLED : 0u) |
+				 (s.SilentClick ? M6IN_CFG_SILENT_CLICK : 0u) |
+				 (s.ForceClickEnabled ? M6IN_CFG_FORCE_CLICK_ENABLED : 0u) |
+				 (s.TapToClick ? M6IN_CFG_TAP_TO_CLICK : 0u) |
+				 (s.PalmRejectionEnabled ? M6IN_CFG_PALM_REJECTION : 0u);
+		wr32(x, M6IN_REG_CFG_FLAGS, newFlags);
+		wr32(x, M6IN_REG_CFG_HAPTIC, newHaptic);
+		wr32(x, M6IN_REG_CFG_DWT_MS, dwtMs);
+		wr32(x, M6IN_REG_CFG_COMMIT, commit);
+		KeReleaseSpinLock(&x->pumpLock, old);
+		return complete(irp, STATUS_SUCCESS, M6IN_MTP_SETTINGS_LEN);
+	}
+	case M6IN_RID_MTP_TEST_HAPTIC: {
+		struct m6in_mtp_test_haptic_req req;
+		if (p->reportBufferLen < M6IN_MTP_TEST_HAPTIC_LEN)
+			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		memcpy(&req, p->reportBuffer + 1, sizeof(req));
+		if (req.Kind < 1u || req.Kind > 3u)
+			return complete(irp, STATUS_INVALID_PARAMETER, 0);
+		ULONG inten = (req.Intensity > 100u) ? 0xFFu : req.Intensity;
+		ULONG val = (req.Kind & 0xFFu) | (inten << 8);
+		KIRQL old = KeAcquireSpinLockRaiseToDpc(&x->pumpLock);
+		if (!x->started || x->mode != M6_MODE_HW || !x->regs) {
+			KeReleaseSpinLock(&x->pumpLock, old);
+			return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+		}
+		wr32(x, M6IN_REG_HAPTIC_TEST, val);
+		KeReleaseSpinLock(&x->pumpLock, old);
+		return complete(irp, STATUS_SUCCESS, M6IN_MTP_TEST_HAPTIC_LEN);
+	}
+	default:
+		return complete(irp, STATUS_NOT_SUPPORTED, 0);
+	}
 }
 
 static NTSTATUS get_string(PIRP irp, PIO_STACK_LOCATION sl)
@@ -743,14 +1082,14 @@ static NTSTATUS m6_internal_ioctl(PDEVICE_OBJECT fdo, PIRP irp)
 		d->bCountry = 0;
 		d->bNumDescriptors = 1;
 		d->DescriptorList[0].bReportType = HID_REPORT_DESCRIPTOR_TYPE;
-		d->DescriptorList[0].wReportLength = m6in_report_descriptor_len;
+		d->DescriptorList[0].wReportLength = x->descLen;
 		return complete(irp, STATUS_SUCCESS, sizeof(HID_DESCRIPTOR));
 	}
 	case IOCTL_HID_GET_REPORT_DESCRIPTOR:
-		if (!irp->UserBuffer || outLen < m6in_report_descriptor_len)
+		if (!irp->UserBuffer || outLen < x->descLen)
 			return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
-		memcpy(irp->UserBuffer, m6in_report_descriptor, m6in_report_descriptor_len);
-		return complete(irp, STATUS_SUCCESS, m6in_report_descriptor_len);
+		memcpy(irp->UserBuffer, x->desc, x->descLen);
+		return complete(irp, STATUS_SUCCESS, x->descLen);
 	case IOCTL_HID_GET_DEVICE_ATTRIBUTES: {
 		PHID_DEVICE_ATTRIBUTES a = (PHID_DEVICE_ATTRIBUTES)irp->UserBuffer;
 		if (!a || outLen < sizeof(HID_DEVICE_ATTRIBUTES))
@@ -781,8 +1120,10 @@ static NTSTATUS m6_internal_ioctl(PDEVICE_OBJECT fdo, PIRP irp)
 	case IOCTL_HID_ACTIVATE_DEVICE:
 	case IOCTL_HID_DEACTIVATE_DEVICE:
 		return complete(irp, STATUS_SUCCESS, 0);
-	case IOCTL_HID_GET_FEATURE: /* PTP features: not implemented yet */
+	case IOCTL_HID_GET_FEATURE:
+		return get_feature(x, irp);
 	case IOCTL_HID_SET_FEATURE:
+		return set_feature(x, irp);
 	case IOCTL_HID_GET_INPUT_REPORT:
 	case IOCTL_HID_SEND_IDLE_NOTIFICATION_REQUEST:
 	default:
@@ -803,6 +1144,7 @@ static NTSTATUS m6_add_device(PDRIVER_OBJECT drv, PDEVICE_OBJECT fdo)
 	x->fdo = fdo;
 	x->pdo = hx->PhysicalDeviceObject;
 	x->lower = hx->NextDeviceObject;
+	x->descLen = (USHORT)m6in_build_descriptor(x->desc, sizeof(x->desc), 0, 0, 0, 0);
 	x->csqLock = 0;
 	x->pumpLock = 0;
 	InitializeListHead(&x->readList);

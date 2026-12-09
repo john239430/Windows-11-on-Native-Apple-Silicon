@@ -56,7 +56,12 @@ typedef struct _CEN_PLATFORM_INTERFACE {
      * ever staged in this firmware session: the owner then records no
      * firmware memory, so no crash record can contain key material. */
     VOID (*RequestRecovery)(PVOID Lease, ULONG Reason, BOOLEAN CaptureCrash);
+    /* Appended; present only when Header.Size covers it. The loaded image's own
+     * "Rev a.b.c" as a << 16 | b << 8 | c (0 = not found). */
+    ULONG FirmwareRevision;
 } CEN_PLATFORM_INTERFACE;
+#define CEN_PLATFORM_FIRMWARE_REVISION(I) \
+    ((I)->Header.Size >= RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, FirmwareRevision) ? (I)->FirmwareRevision : 0u)
 #define CEN_PLATFORM_HAS_RECOVERY(I) \
     ((I)->Header.Size >= RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, RequestRecovery) && (I)->RequestRecovery)
 #define CEN_RECOVERY_FAULT 1u /* session fault seen by the consumer's poll */

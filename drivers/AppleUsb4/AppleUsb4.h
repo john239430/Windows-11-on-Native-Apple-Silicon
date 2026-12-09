@@ -9,6 +9,7 @@
 #include "AppleUsb4Ioctl.h"
 #include "AppleUsb4RouterCore.h"
 #include "AppleUsb4TunnelCore.h"
+#include "AppleUsb4PcieCore.h"
 
 #define APPLE_USB4_TAG '4BsU'
 
@@ -42,6 +43,22 @@ typedef struct _APPLE_USB4_DART_TABLES {
     BOOLEAN          Allocated;
     BOOLEAN          FourLevel;
 } APPLE_USB4_DART_TABLES;
+
+#define APPLE_USB4_DART_MAX_SLABS   128u
+#define APPLE_USB4_DART_SLAB_TABLES 64u   /* 64 * 16 KiB = 1 MiB per contiguous slab */
+
+typedef struct _APPLE_USB4_DART_SLAB {
+    void     *RawAlloc;
+    uint8_t  *AlignedVa;
+    uint64_t  AlignedPa;
+    uint32_t  TotalTables;
+    uint32_t  UsedTables;
+} APPLE_USB4_DART_SLAB;
+
+typedef struct _APPLE_USB4_DART_SLAB_POOL {
+    APPLE_USB4_DART_SLAB Slabs[APPLE_USB4_DART_MAX_SLABS];
+    uint32_t             SlabCount;
+} APPLE_USB4_DART_SLAB_POOL;
 
 typedef struct _APPLE_USB4_PORT_STATE {
     BOOLEAN         Present;
@@ -137,6 +154,12 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint32_t        PcieRootId;
     uint32_t        PcieDownstreamId;
 
+    /* Thunderbolt PCIe IOMMU (dart-apciec) & eGPU Resizable BAR state */
+    APPLE_USB4_DART_DOMAIN       DartApciecStrictDomain;
+    BOOLEAN                      DartApciecStrictReady;
+    APPLE_USB4_DART_APCIEC_STATE DartApciecState;
+    APPLE_USB4_PCIE_ENUM_RESULT  PcieEnum;
+
     uint32_t        TxPackets;
     uint32_t        RxPackets;
     volatile LONG   IrqCount;
@@ -194,6 +217,13 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     uint32_t          GuestPortMask;
     uint32_t          HandoffSections;
     uint32_t          PollTicks;
+
+    /* UEFI-configured Thunderbolt PCIe IOMMU & Resizable BAR policy + shared DART tables */
+    AURA_USB4_PCIE_POLICY      PciePolicy;
+    uint8_t                    PciePolicyFromHandoff;
+    APPLE_USB4_DART_SLAB_POOL  DartPool;
+    APPLE_USB4_DART_DOMAIN     SharedIdentityDomain;
+    BOOLEAN                    SharedIdentityReady;
 
     WDFINTERRUPT      Interrupts[APPLE_USB4_MAX_PORTS * 7u];
     ULONG             InterruptCount;
