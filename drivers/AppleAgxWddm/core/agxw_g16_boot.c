@@ -94,6 +94,9 @@ int agxw_g16_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     status = config->g16->run(b);
     if (status != 0) {
         b->faulted = 1u;
+        /* the backend sets cpu_started_mask when it starts the ASC: stop it again */
+        if (b->trace.cpu_started_mask != 0u)
+            config->g16->stop(b);
         return fail(b, status, b->trace.detail);
     }
     b->running = 1u;
@@ -166,6 +169,20 @@ static int write_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0, u
 
     if (ttb0 == 0u && ttb1 == 0u && (b->job_contexts & (UINT64_C(1) << ctx)) != 0u)
         return AGXW_G17_BOOT_ERR_BUSY;
+    /* A stopped firmware takes no part in the handoff lock: write directly. */
+    if (!b->running || b->faulted || b->powered_off) {
+        if (require_empty && (slot[0] != 0u || slot[1] != 0u))
+            return AGXW_G17_BOOT_ERR_BUSY;
+        slot[0] = ttb0;
+        slot[1] = ttb1;
+        clean_poc(b, (const void *)slot, 16u);
+        barrier(b);
+        if (b->ops.tlbi_asid != NULL)
+            b->ops.tlbi_asid(b->ops.context, ctx);
+        else
+            b->ops.tlbi_all(b->ops.context);
+        return 0;
+    }
     if ((st = handoff_lock(b)) != 0)
         return st;
     if (require_empty && (slot[0] != 0u || slot[1] != 0u)) {
@@ -207,7 +224,9 @@ int agxw_g16_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
 int agxw_g16_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
                                    uint64_t ttb1)
 {
-    if (b == NULL || !b->running || b->faulted)
+    /* as G15C's: also after a fault or a stop, so a context can be pointed away from a
+     * root Windows is about to free */
+    if (b == NULL || !b->attempted || b->config.regions[AGXW_G17_REGION_TTBS].cpu == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
     if (!valid_context(ctx, ttb0, ttb1, 0))
         return AGXW_G17_BOOT_ERR_ARGUMENT;
@@ -215,6 +234,49 @@ int agxw_g16_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64
 }
 
 /* ---- fault and stop ------------------------------------------------------------------- */
+
+/* The GPU off as far as G16G is proven: the ASC stopped and its RUN bit read back clear (G15C's
+ * stop_asc_confirm). The GFX power domain stays on: gating it on T8132 is not yet tested, and an
+ * unconfirmed off ends in a bugcheck. With the firmware stopped no work is dispatched. */
+int agxw_g16_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_result *out)
+{
+    uint32_t control = 0, status = 0, power = 0;
+    uint64_t start, iters = 0;
+
+    if (out != NULL)
+        memset(out, 0, sizeof(*out));
+    if (b == NULL || b->config.g16 == NULL || b->config.g16->stop == NULL ||
+        b->config.g16->read_asc == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    if (b->powered_off)
+        return 0;
+    b->running = 0u;
+    b->config.g16->stop(b);
+    start = ticks(b);
+    for (;;) {
+        b->config.g16->read_asc(b, &control, &status, &power);
+        if ((control & 0x10u) == 0u)
+            break;
+        if ((b->ticks_per_us != 0u && ticks(b) - start >= (uint64_t)100000u * b->ticks_per_us) ||
+            iters++ >= 1000000u) {
+            if (out != NULL) {
+                out->step = AGXW_G17_GPU_OFF_STEP_FW_STOP;
+                out->control[0] = control;
+                out->status[0] = status;
+                out->power_gfx = power;
+            }
+            return AGXW_G17_BOOT_ERR_TIMEOUT;
+        }
+        b->ops.stall_us(b->ops.context, 10u);
+    }
+    if (out != NULL) {
+        out->control[0] = control;
+        out->status[0] = status;
+        out->power_gfx = power;
+    }
+    b->powered_off = 1u;
+    return 0;
+}
 
 void agxw_g16_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
 {

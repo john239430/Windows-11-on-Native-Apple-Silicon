@@ -715,6 +715,9 @@ struct agxw_g17_job {
     /* Opaque G15C 26B123 job/queue/pool runtime state (allocated via ops->allocate
      * when boot->config.is_g15c != 0; NULL on J813 G17). */
     void *g15;
+    /* Opaque J715 G16G job state (core/agxw_g16_job.c; allocated via ops->allocate
+     * when boot->config.g16 != NULL). */
+    void *g16;
     /* G17G on GPU firmware 26B123 (AGXW_G17_PROFILE_26B123): where the firmware's
      * queue registration table was found in its DATA, persisted as AgxwC26Locator. */
     struct agxw_g17_job_c26 c26;
@@ -1019,6 +1022,12 @@ int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *job, const void *payload
  * reports retirement (*tag) or a failure (faulted, terminal). A compute: the
  * install (1 s) then the dispatch (10 s), each from its doorbell; a timeout
  * or a firmware error faults (device lost). */
+/* J715 (G16G): the asahi attachment lists (24-byte drm_asahi_attachment records, at most 16
+ * each) of the next submit or submit_compute only. The G16G backend hands them to the agx16
+ * encoders; every other backend ignores them (0). */
+int agxw_g17_job_set_attachments(struct agxw_g17_job *job, const void *vertex, uint32_t vertex_count,
+                                 const void *fragment, uint32_t fragment_count,
+                                 const void *compute, uint32_t compute_count);
 int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag);
 /* Lockless read-only split-TA readiness peek for completion-thread fast polling:
  * inspects only immutable job/boot rings (outer pointers and TA end timestamp). */

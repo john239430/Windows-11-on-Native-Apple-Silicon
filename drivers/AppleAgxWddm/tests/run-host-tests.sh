@@ -789,6 +789,7 @@ build_and_run agxw-g17-pipeline \
     "$root/core/agxw_agx3_compute.c" \
     "$root/core/agxw_kernel_uat.c" \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/tests/AgxwG16JobStubs.c" \
     "$root/tests/AgxwAgx3PipelineTests.c"
 
 build_and_run agxw-agx3-boot-regionc \
@@ -1073,6 +1074,7 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_agx3_compute.c" \
         "$root/core/agxw_kernel_uat.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/tests/AgxwG16JobStubs.c" \
         "$root/tests/AgxwAgx3PipelineTests.c"
 
     sanitize_and_run agxw-agx3-boot-regionc \

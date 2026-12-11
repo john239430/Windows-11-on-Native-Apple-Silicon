@@ -420,6 +420,8 @@ static int J715Run(struct agxw_g17_boot *b)
     if (rc == 0) {
         pr->stage = 2;
         b->trace.stage = AGXW_G17_STAGE_RTKIT_GFX;
+        /* the ASC starts here: from now on a failure or a loss stops it again */
+        b->trace.cpu_started_mask = 1u;
         rc = agx16_session_ready(s);
     }
     if (rc == 0) {
@@ -459,8 +461,14 @@ static void J715ReadAsc(struct agxw_g17_boot *b, uint32_t *control, uint32_t *st
     *power = J715Rd32(NULL, J715_PMGR_GFX);
 }
 
+static struct agx16_session *J715Session(struct agxw_g17_boot *b)
+{
+    struct j715_state *st = b != NULL ? (struct j715_state *)b->g16 : NULL;
+    return st != NULL ? &st->session : NULL;
+}
+
 static const struct agxw_g16_backend g_j715_backend = {
-    J715Run, J715Poll, J715Stop, J715ReadAsc,
+    J715Run, J715Poll, J715Stop, J715ReadAsc, J715Session,
 };
 
 static const struct agxw_g17_boot_ops g_j715_boot_ops = {
@@ -479,6 +487,103 @@ static const struct agxw_g17_boot_ops g_j715_boot_ops = {
 };
 
 static struct j715_state *g_j715; /* the one session: kept until reboot */
+
+/* The agx3 boot config of the fixed J715 regions (the TTBAT and the handoff
+ * CPU-mapped for the locked context writes) on the agx16 backend. */
+static void J715FillConfig(struct agxw_g17_boot_config *c)
+{
+    c->regions[AGXW_G17_REGION_HANDOFF].physical = J715_HANDOFF;
+    c->regions[AGXW_G17_REGION_HANDOFF].size = 0x4000u;
+    c->regions[AGXW_G17_REGION_HANDOFF].cpu = J715MapPhys(J715_HANDOFF, 0x4000, FALSE);
+    c->regions[AGXW_G17_REGION_TTBS].physical = J715_TTBAT;
+    c->regions[AGXW_G17_REGION_TTBS].size = 0x4000u;
+    c->regions[AGXW_G17_REGION_TTBS].cpu = J715MapPhys(J715_TTBAT, 0x4000, FALSE);
+    c->regions[AGXW_G17_REGION_PAGETABLES].physical = J715_TABLES;
+    c->regions[AGXW_G17_REGION_PAGETABLES].size = 0x40000u;
+    c->regions[AGXW_G17_REGION_SHARED_L2].physical = J715_SHARED_L2;
+    c->regions[AGXW_G17_REGION_SHARED_L2].size = 0x4000u;
+    c->regions[AGXW_G17_REGION_DATA_GFX].physical = J715_DATA;
+    c->regions[AGXW_G17_REGION_DATA_GFX].size = J715_DATA_SIZE;
+    c->counter_hz = __builtin_arm_rsr64("cntfrq_el0");
+    c->g16 = &g_j715_backend;
+}
+
+static void J715Report(struct agxw_j715_probe *out, struct j715_state *st, uint64_t t0)
+{
+    out->events = st->session.events;
+    out->fwlog_lines = st->session.fwlog_lines;
+    out->ring_service = st->session.ring_service;
+    out->root_va = st->session.root_va;
+    out->rtkit_version = st->session.rtkit.version;
+    out->rtkit_endpoints[0] = st->session.rtkit.endpoints[0];
+    out->rtkit_endpoints[1] = st->session.rtkit.endpoints[1];
+    out->crash_buffer = st->session.rtkit.crash_buffer;
+    /* GPU registers only with the GFX domain powered (an access otherwise faults the CPU) */
+    if (((out->power_after >> 4) & 0xfu) == 0xfu) {
+        out->gmmu_fault_info = J715Rd64(NULL, J715_SGX + 0xd8c0u);
+        out->gmmu_fault_addr = J715Rd64(NULL, J715_SGX + 0xd8c8u) << 6;
+    }
+    out->elapsed_us = J715NowUs(NULL) - t0;
+}
+
+int AgxwJ715BootRender(struct agxw_g17_boot *boot, struct agxw_g17_boot_config *config,
+                       struct agxw_j715_probe *out, const uint8_t **data_view)
+{
+    struct j715_state *st;
+    uint64_t t0 = J715NowUs(NULL);
+    uint32_t ticks = 0;
+    int status;
+
+    if (boot == NULL || config == NULL || out == NULL || data_view == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    *data_view = NULL;
+    RtlZeroMemory(out, sizeof(*out));
+    out->magic = AGXW_J715_PROBE_MAGIC;
+    out->version = AGXW_J715_PROBE_VERSION;
+    out->size = (uint32_t)sizeof(*out);
+    if (g_j715 != NULL)
+        return AGXW_G17_BOOT_ERR_STATE; /* one GPU session per boot */
+    st = (struct j715_state *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*st), J715_STATE_TAG);
+    if (st == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    g_j715 = st;
+    st->probe = out;
+    J715FillConfig(config);
+    if (config->regions[AGXW_G17_REGION_HANDOFF].cpu == NULL ||
+        config->regions[AGXW_G17_REGION_TTBS].cpu == NULL)
+        return AGXW_G17_BOOT_ERR_UAT;
+    boot->g16 = st;
+
+    status = agxw_g17_boot_run(boot, &g_j715_boot_ops, config);
+    if (status == 0) {
+        /* The no-launch compute job (the timestamp carrier): the pipe proven end to
+         * end before an adapter exists, and the first job's long settle taken. */
+        int rc = agx16_session_compute(&st->session, AGX16_USC_WINDOW, &ticks);
+        if (rc == 0) {
+            out->stage = 5;
+            out->compute_ticks = ticks;
+        } else {
+            out->agx16_rc = rc;
+            J715Why(out, &st->session);
+            status = AGXW_G17_BOOT_ERR_PROTOCOL;
+            /* no adapter will exist: stop the firmware, keep its memory */
+            agxw_g17_boot_fault(boot, status, (uint64_t)(uint32_t)rc);
+        }
+    }
+    if (status == 0) {
+        /* Later jobs: every completion sign must hold 100 us (agx16kmd's value). agx16
+         * keeps its own client context 5, as under agx16kmd: AppleAgxWddm's shared
+         * context on J715 is 6 (AgxwG17RenderInitialize). */
+        st->session.settle_us = 100;
+        st->session.poll_us = 20;
+    }
+    out->boot_status = status;
+    J715Report(out, st, t0);
+    if (status == 0)
+        *data_view = J715MapPhys(J715_DATA, J715_DATA_SIZE, FALSE);
+    return status;
+}
 
 int AgxwJ715Probe(struct agxw_j715_probe *out, struct agxw_g17_boot_trace *trace)
 {
@@ -501,20 +606,7 @@ int AgxwJ715Probe(struct agxw_j715_probe *out, struct agxw_g17_boot_trace *trace
     g_j715 = st;
     st->probe = out;
 
-    st->config.regions[AGXW_G17_REGION_HANDOFF].physical = J715_HANDOFF;
-    st->config.regions[AGXW_G17_REGION_HANDOFF].size = 0x4000u;
-    st->config.regions[AGXW_G17_REGION_HANDOFF].cpu = J715MapPhys(J715_HANDOFF, 0x4000, FALSE);
-    st->config.regions[AGXW_G17_REGION_TTBS].physical = J715_TTBAT;
-    st->config.regions[AGXW_G17_REGION_TTBS].size = 0x4000u;
-    st->config.regions[AGXW_G17_REGION_TTBS].cpu = J715MapPhys(J715_TTBAT, 0x4000, FALSE);
-    st->config.regions[AGXW_G17_REGION_PAGETABLES].physical = J715_TABLES;
-    st->config.regions[AGXW_G17_REGION_PAGETABLES].size = 0x40000u;
-    st->config.regions[AGXW_G17_REGION_SHARED_L2].physical = J715_SHARED_L2;
-    st->config.regions[AGXW_G17_REGION_SHARED_L2].size = 0x4000u;
-    st->config.regions[AGXW_G17_REGION_DATA_GFX].physical = J715_DATA;
-    st->config.regions[AGXW_G17_REGION_DATA_GFX].size = J715_DATA_SIZE;
-    st->config.counter_hz = __builtin_arm_rsr64("cntfrq_el0");
-    st->config.g16 = &g_j715_backend;
+    J715FillConfig(&st->config);
     st->boot.g16 = st;
 
     status = agxw_g17_boot_run(&st->boot, &g_j715_boot_ops, &st->config);
@@ -531,17 +623,7 @@ int AgxwJ715Probe(struct agxw_j715_probe *out, struct agxw_g17_boot_trace *trace
         }
     }
     out->boot_status = status;
-    out->events = st->session.events;
-    out->fwlog_lines = st->session.fwlog_lines;
-    out->ring_service = st->session.ring_service;
-    out->root_va = st->session.root_va;
-    out->rtkit_version = st->session.rtkit.version;
-    out->rtkit_endpoints[0] = st->session.rtkit.endpoints[0];
-    out->rtkit_endpoints[1] = st->session.rtkit.endpoints[1];
-    out->crash_buffer = st->session.rtkit.crash_buffer;
-    out->gmmu_fault_info = J715Rd64(NULL, J715_SGX + 0xd8c0u);
-    out->gmmu_fault_addr = J715Rd64(NULL, J715_SGX + 0xd8c8u) << 6;
-    out->elapsed_us = J715NowUs(NULL) - t0;
+    J715Report(out, st, t0);
     RtlCopyMemory(trace, &st->boot.trace, sizeof(*trace));
     return status;
 }

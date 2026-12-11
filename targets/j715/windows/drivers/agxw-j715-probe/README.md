@@ -15,4 +15,4 @@ profile. Installed like that it touches no hardware. One boot runs the probe:
    fails its start on purpose: no adapter is published and the display driver already on the panel keeps it.
 4. Read the values, remove the device, and turn the other driver's GPU boot back on.
 
-Status: built, staged for the J715; not yet run.
+Status: ran on the Air on 2026-12-11 (session 182): the firmware booted, a context was registered, the render objects were allocated and one compute job retired in 467 ms, with no GPU MMU fault. Phase B's render-only start ([`agxw-j715-render`](../agxw-j715-render/README.md)) boots the GPU the same way.

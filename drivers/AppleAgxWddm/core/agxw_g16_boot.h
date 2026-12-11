@@ -25,6 +25,7 @@ struct agxw_g17_boot;
 struct agxw_g17_boot_ops;
 struct agxw_g17_boot_config;
 struct agxw_g17_stopped_regs;
+struct agx16_session;
 
 /* KMD-supplied G16G firmware session. Every call runs at PASSIVE level. */
 struct agxw_g16_backend {
@@ -41,6 +42,9 @@ struct agxw_g16_backend {
      * readback (no write). */
     void (*read_asc)(struct agxw_g17_boot *b, uint32_t *control, uint32_t *status,
                      uint32_t *power);
+    /* The running agx16 session the job backend (core/agxw_g16_job.c) drives,
+     * or NULL. Every agx16 call is serialized by the KMD (Adapter->DeviceLock). */
+    struct agx16_session *(*session)(struct agxw_g17_boot *b);
 };
 
 int agxw_g16_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
@@ -58,6 +62,9 @@ int agxw_g16_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
 int agxw_g16_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
                                    uint64_t ttb1);
 void agxw_g16_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail);
+struct agxw_g17_gpu_off_result;
+/* The ASC stopped and confirmed (no GFX power gating yet); 0, or the unconfirmed step. */
+int agxw_g16_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_result *out);
 int agxw_g16_boot_stop_retained(struct agxw_g17_boot *b);
 void agxw_g16_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);
 

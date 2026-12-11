@@ -5107,6 +5107,15 @@ BOOLEAN AgxwClaimStartDeviceMarker(VOID);
 /* AGXW_START_MODE_G17_RENDER: admit, map and boot the G17 firmware and keep
  * the session in Adapter->G17Session. PASSIVE_LEVEL. */
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface);
+/* J715 (M4, G16G): the same for the agx16 firmware session on fixed T8132
+ * addresses (AppleAgxWddmUnifiedGpu.c over AppleAgxWddmJ715Gpu.c). */
+NTSTATUS AgxwJ715BootSession(PAGXW_ADAPTER Adapter);
+struct agxw_j715_probe;
+struct agxw_g17_boot_trace;
+/* The J715 records (AgxwJ715Probe, AgxwBootTrace, AgxwBootOutcome) in the
+ * driver key (AppleAgxWddmJ715.c). PASSIVE_LEVEL. */
+VOID AgxwJ715PersistRecord(PAGXW_ADAPTER Adapter, const struct agxw_j715_probe *Probe,
+                           const struct agxw_g17_boot_trace *Trace, NTSTATUS Outcome);
 /* After a successful AgxwG17BootSession: build GET_PARAMS from the measured
  * identity and publish the matching adapter identity. A refusal leaves
  * GET_PARAMS answering ENODEV (the winsys then enumerates no device). */

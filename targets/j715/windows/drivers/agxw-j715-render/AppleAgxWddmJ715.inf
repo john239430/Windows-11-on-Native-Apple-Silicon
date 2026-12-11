@@ -1,0 +1,68 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleAgxWddm (Glass, M4 port) on the MacBook Air 15" M4 (J715, G16G) as a root-enumerated render-only WDDM 2.1
+; adapter, ROOT\AGXWJ715R: phase B of the port. Start mode G17R (render-only, GpuMmu, no display) on the J715 profile.
+; Installed like this it touches no hardware: every start needs the one-shot driver-key value AgxwRenderArm = G17R,
+; which it deletes before its first register access; an un-armed start fails (STATUS_DEVICE_NOT_READY). The M4 GPU
+; firmware boots once per power-on: arm it only for a boot in which no other driver boots the GPU (agx16kmd GpuBoot 0).
+; No user-mode driver yet: g16cc.exe drives the adapter through D3DKMT.
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/11/2026,0.2.715.1
+CatalogFile = AppleAgxWddmJ715.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAgxWddm.sys = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NTarm64.10.0...26100
+
+[Standard.NTarm64.10.0...26100]
+%J715.DeviceDesc% = AgxwJ715, ROOT\AGXWJ715R
+
+[AgxwJ715.NT]
+FeatureScore = D6
+CopyFiles    = AgxwJ715_Driver
+AddReg       = AgxwJ715_Settings
+
+[AgxwJ715_Driver]
+AppleAgxWddm.sys
+
+; One memory segment: no local pool and no reporting-only segment (FAILURE-MODEL S1).
+[AgxwJ715_Settings]
+HKR,, AgxwStartMode, %REG_DWORD%, 0x47313752
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 3
+HKR,, AgxwUmaDedicatedVramMb, %REG_DWORD%, 0
+; No user-mode driver: a placeholder in every D3D slot, so no runtime opens the adapter (AppleAgxWddmG17Render.inx).
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AgxwNoUmd,AgxwNoUmd,AgxwNoUmd
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,AgxwNoUmd.dll,AgxwNoUmd.dll,AgxwNoUmd.dll
+
+[AgxwJ715.NT.Services]
+AddService = AppleAgxWddmJ715, 0x00000002, AgxwJ715_Service
+
+[AgxwJ715_Service]
+DisplayName   = %SvcDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleAgxWddm.sys
+
+[Strings]
+ProviderString  = "M4 port of Glass (test)"
+StdMfg          = "M4 port of Glass (test)"
+DiskName        = "AppleAgxWddm J715"
+J715.DeviceDesc = "Apple M4 GPU (AppleAgxWddm WDDM 2, J715, test)"
+SvcDesc         = "AppleAgxWddm J715 (M4)"
+REG_DWORD       = 0x00010001
+REG_MULTI_SZ    = 0x00010000

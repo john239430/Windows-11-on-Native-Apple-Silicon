@@ -39,4 +39,18 @@ struct agxw_j715_probe {
  * whatever happens: the firmware may hold any of it. */
 int AgxwJ715Probe(struct agxw_j715_probe *out, struct agxw_g17_boot_trace *trace);
 
+/* The render start (AGXW_START_MODE_G17_RENDER on the J715 profile): the same
+ * firmware boot into the caller's boot record and config (the adapter's
+ * agxw_g17_platform keeps both until reboot) and the same no-launch compute
+ * job (it also takes the first job's 50 ms settle) on agx16's own client
+ * context 5, which stays agx16's; the KMD's shared context is 6. *data_view:
+ * the firmware's DATA region (the KMD's render state requires a view; the G16
+ * job backend never reads it). Returns the agxw_g17_boot_run status, or
+ * AGXW_G17_BOOT_ERR_PROTOCOL when the job failed (`out` says why).
+ * PASSIVE_LEVEL, once per boot, exclusive with AgxwJ715Probe. */
+struct agxw_g17_boot;
+struct agxw_g17_boot_config;
+int AgxwJ715BootRender(struct agxw_g17_boot *boot, struct agxw_g17_boot_config *config,
+                       struct agxw_j715_probe *out, const uint8_t **data_view);
+
 #endif

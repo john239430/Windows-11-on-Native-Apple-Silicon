@@ -1,0 +1,19 @@
+LIBRARY kernel32.dll
+EXPORTS
+CloseHandle
+CreateEventW
+CreateFileW
+ExitProcess
+FlushProcessWriteBuffers
+GetCommandLineW
+GetLastError
+GetModuleFileNameW
+GetProcAddress
+GetStdHandle
+LoadLibraryW
+QueryPerformanceCounter
+QueryPerformanceFrequency
+ReadFile
+ResetEvent
+WaitForSingleObject
+WriteFile

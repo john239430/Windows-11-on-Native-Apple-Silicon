@@ -25,6 +25,7 @@
 #include "agxw_agx3_bundle.h"
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_pmc.h"
+#include "AppleAgxWddmJ715.h"
 #if APPLE_DISPLAY_DIRECT_SESSION
 #include "AppleDisplayDirectSessionPlatform.h"
 #endif
@@ -2132,6 +2133,55 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     return STATUS_SUCCESS;
 }
 
+/* J715 (M4, G16G): the render start's firmware session. The agx16 session
+ * runs on fixed T8132 addresses (AppleAgxWddmJ715Gpu.c), so there is no _CRS
+ * admission, no register window, no PMC floor and no interrupt: completion is
+ * the poll timer's, and the platform carries only the boot, its config and the
+ * firmware DATA view. Kept until reboot whatever happens. PASSIVE_LEVEL. */
+NTSTATUS AgxwJ715BootSession(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p;
+    struct agxw_j715_probe *probe;
+    const uint8_t *data = NULL;
+    NTSTATUS status;
+    int result;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    if (Adapter->G17Session != NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J715)
+        return STATUS_NOT_SUPPORTED;
+    p = (struct agxw_g17_platform *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p),
+                                                    AGXW_G17_TAG);
+    probe = (struct agxw_j715_probe *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*probe),
+                                                      AGXW_G17_TAG);
+    if (p == NULL || probe == NULL)
+    {
+        if (p != NULL)
+            ExFreePoolWithTag(p, AGXW_G17_TAG);
+        if (probe != NULL)
+            ExFreePoolWithTag(probe, AGXW_G17_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    p->adapter = Adapter;
+    p->resources.magic = 0x52373147u; /* 'G17R' */
+    p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
+    p->boot.trace.version = AGXW_G17_TRACE_VERSION;
+    p->boot.trace.size = (uint32_t)sizeof(p->boot.trace);
+    /* The G17 job knobs mean nothing to the G16 backend: one job at a time. */
+    p->render_pb_blocks = AGXW_G17_JOB_PB_BLOCKS_DEFAULT;
+    p->render_pipeline_depth = 1u;
+    result = AgxwJ715BootRender(&p->boot, &p->config, probe, &data);
+    p->gfx_data_view = (PUCHAR)data;
+    status = (result == 0 && data != NULL) ? AGXW_G17_STATUS_RUNNING : AGXW_G17_STATUS_FAILED;
+    AgxwJ715PersistRecord(Adapter, probe, &p->boot.trace, status);
+    if (status != AGXW_G17_STATUS_RUNNING)
+        return STATUS_DEVICE_HARDWARE_ERROR; /* `p` and `probe` retained: firmware-visible */
+    Adapter->G17Session = p;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface)
 {
     static const struct agxw_g17_boot_ops ops = {
@@ -2528,7 +2578,8 @@ VOID AgxwG17SessionStartPrewarm(PAGXW_ADAPTER Adapter)
         return;
     KeInitializeSpinLock(&w->lock);
     w->adapter = Adapter;
-    if (p->config.is_g15c != 0u)
+    /* G15C and J715 (G16G): no job pool; every job allocation is live. */
+    if (p->config.is_g15c != 0u || p->config.g16 != NULL)
     {
         w->status = STATUS_SUCCESS;
         KeMemoryBarrier();

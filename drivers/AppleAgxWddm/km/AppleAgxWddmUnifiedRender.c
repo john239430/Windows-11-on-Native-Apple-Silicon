@@ -81,6 +81,15 @@
  * device VM is mapped through user_object() with that protection. */
 static const struct ntasi_agx_uat_prot AgxwG17rObjectProt = {1, 2, 1, 0, 2, 0, 1};
 
+/* J715 (G16G): the asahi attachment lists in force for one command (SET_*_ATTACHMENTS),
+ * carried with it to its publication: vertex then fragment for a render, compute for a
+ * compute; at most 16 per stage (GET_PARAMS max_attachments). */
+#define AGXW_G17R_ATTACH_MAX 16u
+typedef struct _AGXW_G17R_CMD_ATTACH {
+    uint8_t Vertex, Fragment, Compute;
+    struct ntasi_kmd_uapi_attachment List[2u * AGXW_G17R_ATTACH_MAX];
+} AGXW_G17R_CMD_ATTACH;
+
 typedef struct _AGXW_G17R_PENDING_SUBMIT {
     ULONG Slot; /* Item 50: submitting VM slot (global FIFO pending queue) */
     UINT Fence;
@@ -99,6 +108,7 @@ typedef struct _AGXW_G17R_PENDING_SUBMIT {
     ULONG ContextId;
     struct agxw_g17_compute_resource_plan ComputeResourcePlan;
     struct agxw_g17_render_resource_plan RenderResourcePlan;
+    AGXW_G17R_CMD_ATTACH Attach; /* J715 */
     uint8_t Payload[AGXW_G17R_PAYLOAD_MAX];
 } AGXW_G17R_PENDING_SUBMIT;
 
@@ -108,6 +118,7 @@ typedef struct _AGXW_G17R_PARSED_CMD {
     BOOLEAN Compute;
     struct agxw_g17_compute_resource_plan ComputeResourcePlan;
     struct agxw_g17_render_resource_plan RenderResourcePlan;
+    AGXW_G17R_CMD_ATTACH Attach; /* J715 */
 } AGXW_G17R_PARSED_CMD;
 
 /* C1: every command that reaches a job (header.size <= AGXW_G17R_PAYLOAD_MAX,
@@ -391,6 +402,10 @@ typedef struct _AGXW_G17R_STATE {
     /* Item 50 (per-submit multi-process hand-off, DeviceLock): one shared
      * TTBAT context slot (slot 5) and one shared render/compute job handed
      * between live client VMs on submit using hardware-proven TLBI ASIDE1OS. */
+    /* J715: the SET_*_ATTACHMENTS lists in force while one DMA buffer is parsed
+     * (vertex, fragment, compute), DeviceLock held. */
+    struct ntasi_kmd_uapi_attachment CurAttach[3][AGXW_G17R_ATTACH_MAX];
+    uint8_t CurAttachCount[3];
     uint32_t SharedContext;  /* TTBAT slot 5 (0 in legacy stand-ins) */
     ULONG ActiveSlot;        /* VM slot currently published in hardware TTBAT, 0 = retracted */
     uint64_t ActiveRoot;     /* root PA currently in hardware TTBAT[SharedContext] */
@@ -2512,6 +2527,15 @@ static VOID AgxwG17rRecordBinding(AGXW_G17R_STATE *St, USHORT Ddi, const AGXW_G1
  * client VM from hardware TTBAT[SharedContext] by writing (EmptyRoot, EmptyRoot)
  * and issuing TLBI ASIDE1OS(SharedContext). Must be called only when no work
  * is in flight (or after a fault/stop). */
+
+/* The upper-half TTBR a user context gets. J715 (G16G, 25G83): none (ttb1 = 0), the
+ * configuration agx16 proved on the M4; the other chips: the per-adapter empty root. */
+static uint64_t AgxwG17rTtb1(const AGXW_G17R_STATE *St, uint64_t EmptyRoot, uint32_t Ctx)
+{
+    if (St != NULL && St->Boot != NULL && St->Boot->config.g16 != NULL)
+        return 0u;
+    return EmptyRoot | 1u | ((uint64_t)Ctx << 48);
+}
 static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Where)
 {
     uint32_t ctx;
@@ -2531,7 +2555,8 @@ static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Wh
     if (ctx == 0u || St->EmptyRootCpu == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
     empty = St->EmptyRoot | 1u | ((uint64_t)ctx << 48);
-    result = agxw_g17_boot_redirect_context(St->Boot, ctx, empty, empty);
+    result = agxw_g17_boot_redirect_context(St->Boot, ctx, empty,
+                                            AgxwG17rTtb1(St, St->EmptyRoot, ctx));
     if (result != 0)
     {
         AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PUBLISH_FAILED, result, Where, empty);
@@ -2888,7 +2913,9 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->IdleEffortHoldMs = 1000u;
     st->ThermalEffortCap = (LONG)AGXW_G17_EFFORT_MAX;
     st->RequireReservation = TRUE;
-    st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
+    /* J715 (G16G): context 6, the first client context of agx16kmd's hardware-proven setup;
+     * agx16 keeps its own client context 5 (the boot's carrier job). */
+    st->SharedContext = boot->config.g16 != NULL ? 6u : AGXW_VM_G17_FIRST_CONTEXT;
     st->Tables = (AGXW_G17R_TABLE *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
         (SIZE_T)AGXW_G17R_TABLES * sizeof(AGXW_G17R_TABLE),
@@ -3035,7 +3062,7 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
         return STATUS_INVALID_PARAMETER;
     }
     ttb0 = Root | 1u | ((uint64_t)vm->Context << 48);
-    ttb1 = vm->EmptyRoot | 1u | ((uint64_t)vm->Context << 48);
+    ttb1 = AgxwG17rTtb1(st, vm->EmptyRoot, vm->Context);
     if (vm->Published && vm->Ttb[0] == ttb0 && vm->Ttb[1] == ttb1)
         return STATUS_SUCCESS;
     if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0)
@@ -3076,7 +3103,8 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
                  * the empty root and reset the VM's mapper so its next submit
                  * hand-off cleanly configures over the new root and aliases pools. */
                 uint64_t empty = vm->EmptyRoot | 1u | ((uint64_t)vm->Context << 48);
-                result = agxw_g17_boot_replace_context(st->Boot, vm->Context, empty, empty);
+                result = agxw_g17_boot_replace_context(
+                    st->Boot, vm->Context, empty, AgxwG17rTtb1(st, vm->EmptyRoot, vm->Context));
                 if (result != 0)
                 {
                     AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PUBLISH_FAILED,
@@ -4725,6 +4753,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
  * `ContextId` are the command's, for routing and refusal evidence. */
 static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
                                 const struct ntasi_kmd_uapi_cmd_header *Header,
+                                const AGXW_G17R_CMD_ATTACH *Attach,
                                 const void *Payload, uint32_t Bytes,
                                 const struct agxw_g17_compute_resource_plan *ComputeResourcePlan,
                                 const struct agxw_g17_render_resource_plan *RenderResourcePlan,
@@ -4868,6 +4897,18 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     }
     (VOID)InterlockedExchange64(&St->LastWorkTime, (LONG64)KeQueryInterruptTime());
     prepStart = KeQueryPerformanceCounter(&prepFreq);
+    /* J715: the command's attachment lists, for this submit only. */
+    if (Attach != NULL)
+    {
+        const struct ntasi_kmd_uapi_attachment *list = Attach->List;
+        result = compute ? agxw_g17_job_set_attachments(Vm->Job, NULL, 0u, NULL, 0u, list,
+                                                        Attach->Compute)
+                         : agxw_g17_job_set_attachments(Vm->Job, list, Attach->Vertex,
+                                                        list + Attach->Vertex,
+                                                        Attach->Fragment, NULL, 0u);
+        if (result != 0)
+            goto completed;
+    }
     result = compute ? agxw_g17_job_submit_compute_ex(Vm->Job, Payload, Bytes,
                                                       ComputeResourcePlan, Fence)
                      : agxw_g17_job_submit_ex(Vm->Job, Payload, Bytes, RenderResourcePlan,
@@ -5247,6 +5288,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        STATUS_INVALID_PARAMETER, where, CmdbufSize);
         return STATUS_INVALID_PARAMETER;
     }
+    RtlZeroMemory(st->CurAttachCount, sizeof(st->CurAttachCount));
     while (cmdOffset < CmdbufSize)
     {
         struct ntasi_kmd_uapi_cmd_header header;
@@ -5316,6 +5358,34 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             cmdOffset += (uint32_t)sizeof(header) + resBytes;
             continue;
         }
+        /* J715 (G16G): asahi attachment lists, kept until replaced (an empty list clears
+         * one); the next render takes vertex and fragment, the next compute takes compute.
+         * Not hardware commands: no barrier, no command count. */
+        if (st->Boot != NULL && st->Boot->config.g16 != NULL &&
+            (header.cmd_type == NTASI_KMD_UAPI_SET_VERTEX_ATTACHMENTS ||
+             header.cmd_type == NTASI_KMD_UAPI_SET_FRAGMENT_ATTACHMENTS ||
+             header.cmd_type == NTASI_KMD_UAPI_SET_COMPUTE_ATTACHMENTS))
+        {
+            const uint32_t stage = (uint32_t)header.cmd_type - NTASI_KMD_UAPI_SET_VERTEX_ATTACHMENTS;
+            const uint32_t count = header.size / (uint32_t)sizeof(struct ntasi_kmd_uapi_attachment);
+            if (header.size % sizeof(struct ntasi_kmd_uapi_attachment) != 0u ||
+                count > AGXW_G17R_ATTACH_MAX ||
+                (uint64_t)cmdOffset + (uint64_t)sizeof(header) + (uint64_t)header.size >
+                    (uint64_t)CmdbufSize)
+            {
+                AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_HEADER,
+                               STATUS_INVALID_PARAMETER, where,
+                               header.cmd_type | ((ULONGLONG)header.size << 16) |
+                                   ((ULONGLONG)CmdbufSize << 32));
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (count != 0u)
+                RtlCopyMemory(st->CurAttach[stage], Cmdbuf + cmdOffset + sizeof(header),
+                              header.size);
+            st->CurAttachCount[stage] = (uint8_t)count;
+            cmdOffset += (uint32_t)sizeof(header) + header.size;
+            continue;
+        }
         if (header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER &&
             header.cmd_type != NTASI_KMD_UAPI_CMD_COMPUTE)
         {
@@ -5365,6 +5435,21 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 pc->Header = header;
                 pc->Payload = Cmdbuf + cmdOffset + sizeof(header);
                 pc->Compute = isCompute;
+                if (isCompute)
+                {
+                    pc->Attach.Compute = st->CurAttachCount[2];
+                    RtlCopyMemory(pc->Attach.List, st->CurAttach[2],
+                                  (SIZE_T)pc->Attach.Compute * sizeof(pc->Attach.List[0]));
+                }
+                else
+                {
+                    pc->Attach.Vertex = st->CurAttachCount[0];
+                    pc->Attach.Fragment = st->CurAttachCount[1];
+                    RtlCopyMemory(pc->Attach.List, st->CurAttach[0],
+                                  (SIZE_T)pc->Attach.Vertex * sizeof(pc->Attach.List[0]));
+                    RtlCopyMemory(pc->Attach.List + pc->Attach.Vertex, st->CurAttach[1],
+                                  (SIZE_T)pc->Attach.Fragment * sizeof(pc->Attach.List[0]));
+                }
                 if (isCompute)
                 {
                     if (haveComputePlan)
@@ -5672,7 +5757,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 }
             }
             status = AgxwG17rPublish(
-                st, vm, VmId, &pc->Header,
+                st, vm, VmId, &pc->Header, &pc->Attach,
                 replayFirst ? NULL : pc->Payload,
                 replayFirst ? 0u : pc->Header.size,
                 pc->Compute ? &pc->ComputeResourcePlan : NULL,
@@ -5722,6 +5807,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             p->ContextId = Context->ContextId;
             p->ComputeResourcePlan = pc->ComputeResourcePlan;
             p->RenderResourcePlan = pc->RenderResourcePlan;
+            p->Attach = pc->Attach;
             p->PrimaryWrites = cmdPrimary;
             p->PrepPrimaryWrites =
                 (i == 0u && !isFinal && AgxwPrimaryWritesHasStandardPrimary(primaryWrites))
@@ -6249,7 +6335,7 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         if (vm->PendingCount != 0u)
             vm->PendingCount--;
         f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, Slot);
-        status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
+        status = AgxwG17rPublish(St, vm, Slot, &p->Header, &p->Attach, p->Payload, p->Bytes,
                                  pCompute ? &p->ComputeResourcePlan : NULL,
                                  pCompute ? NULL : &p->RenderResourcePlan,
                                  p->Fence, p->ContextId, primaryWrites, FALSE, pFinal, &lost);
@@ -6315,7 +6401,7 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
                 status = AgxwPrimaryWritesValidateLocked(St->Adapter, prepPrimary, TRUE);
             if (NT_SUCCESS(status))
                 status = AgxwG17rPublish(
-                    St, nextVm, nextSlot, &p->Header, p->Payload, p->Bytes,
+                    St, nextVm, nextSlot, &p->Header, &p->Attach, p->Payload, p->Bytes,
                     p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE ? &p->ComputeResourcePlan
                                                                      : NULL,
                     p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE ? NULL
@@ -6612,7 +6698,7 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
         if (prepPrimary != NULL)
             status = AgxwPrimaryWritesValidateLocked(St->Adapter, prepPrimary, TRUE);
         if (NT_SUCCESS(status))
-            status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
+            status = AgxwG17rPublish(St, vm, Slot, &p->Header, &p->Attach, p->Payload, p->Bytes,
                                      pCompute ? &p->ComputeResourcePlan : NULL,
                                      pCompute ? NULL : &p->RenderResourcePlan, p->Fence,
                                      p->ContextId, primaryWrites, FALSE, pFinal, &lost);

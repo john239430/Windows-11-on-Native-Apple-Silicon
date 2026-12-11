@@ -204,6 +204,7 @@ sources=(
     "$driver_dir/core/agxw_agx3_bundle.c"
     "$driver_dir/core/agxw_agx3_job.c"
     "$driver_dir/core/agxw_g15_job.c"
+    "$driver_dir/core/agxw_g16_job.c"
     "$driver_dir/core/agxw_agx3_mc.c"
     "$driver_dir/core/agxw_agx3_translate.c"
     "$driver_dir/core/agxw_agx3_compute.c"
@@ -327,7 +328,8 @@ for src in $sources; do
     fi
     # J715 (M4): the agx16 G16G core (g16/, our MIT copy, written for /W3) and
     # the KMD file that runs it, which needs the core's headers.
-    if [[ $src == "$driver_dir/km/AppleAgxWddmJ715Gpu.c" ]]; then
+    if [[ $src == "$driver_dir/km/AppleAgxWddmJ715Gpu.c" ||
+          $src == "$driver_dir/core/agxw_g16_job.c" ]]; then
         extra_flags=(/I "$driver_dir/g16")
     fi
     if [[ $src == "$driver_dir"/g16/*.c ]]; then

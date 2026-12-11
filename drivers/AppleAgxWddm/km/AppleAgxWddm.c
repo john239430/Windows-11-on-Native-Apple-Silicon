@@ -792,6 +792,9 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
     } else if (profileId == AGXW_PROFILE_J516C) {
         adapterString = L"Apple M3 Max GPU";
         chipType = L"Apple M3 Max (G15C)";
+    } else if (profileId == AGXW_PROFILE_J715) {
+        adapterString = L"Apple M4 GPU";
+        chipType = L"Apple M4 (G16G)";
     }
 
     if (AgxwG17LocalPoolReady(Adapter)) {
@@ -1697,7 +1700,11 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         }
 #endif
     }
-    status = AgxwG17BootSession(adapter, DxgkInterface);
+    /* J715 (M4, G16G): the agx16 firmware session on fixed T8132 addresses,
+     * no _CRS, no register windows, no IRQ (AgxwJ715BootSession). */
+    status = (!Unified && AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_J715)
+                 ? AgxwJ715BootSession(adapter)
+                 : AgxwG17BootSession(adapter, DxgkInterface);
     if (!NT_SUCCESS(status)) {
         AgxwLifecycleRecordStartFailure(adapter, status);
         AgxwUnifiedStartFailedAfterArm(adapter, Unified);

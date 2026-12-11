@@ -2324,16 +2324,7 @@ int agxw_g17_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
     int status;
 
     if (b != NULL && b->config.g16 != NULL)
-    {
-        /* No G16G power-off sequence yet: the firmware keeps the GPU; report
-         * the firmware stop as the unconfirmed step. */
-        if (out != NULL)
-        {
-            memset(out, 0, sizeof(*out));
-            out->step = AGXW_G17_GPU_OFF_STEP_FW_STOP;
-        }
-        return AGXW_G17_BOOT_ERR_STATE;
-    }
+        return agxw_g16_boot_gpu_off(b, out);
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_gpu_off(b, out);
     if (out != NULL)

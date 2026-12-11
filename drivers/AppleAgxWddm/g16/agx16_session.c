@@ -413,6 +413,19 @@ int agx16_session_publish(struct agx16_session *s)
    return 0;
 }
 
+int agx16_session_set_context(struct agx16_session *s, uint32_t ctx, uint64_t ttb0, uint64_t ttb1)
+{
+   if (ctx == 0 || ctx > 63)
+      return -22;
+   uint8_t *ttbat = s->ops->ram(s->ctx, s->r.ttbat, PAGE);
+   if (!ttbat)
+      return -20;
+   agx16_put64(ttbat, ctx * 16, ttb0 ? (ttb0 | 1 | ((uint64_t)ctx << 48)) : 0);
+   agx16_put64(ttbat, ctx * 16 + 8, ttb1);
+   s->ops->clean(s->ctx, ttbat + ctx * 16, 16);
+   return 0;
+}
+
 /* ---- rings -------------------------------------------------------------------------------- */
 
 static void drain_simple(struct agx16_session *s, const struct agx16_obj *st, const struct agx16_obj *ring,
@@ -724,6 +737,8 @@ int agx16_session_map(struct agx16_session *s, uint64_t gva, uint64_t pa, uint64
 int agx16_session_load_job(struct agx16_session *s, const struct agx16_job_blobs *job)
 {
    static const int obj[4] = {G_USC_BASE_PAGE, G_IOTO_PROGRAM, G_CODE_CONTAINER, G_CDM_STREAM};
+   if (s->job.kind)
+      return fail(s, "agx16: a job is already in flight", -88);
    const uint8_t *src[4] = {job->usc_base_page, job->ioto_program, job->code_container, job->cdm_stream};
    const uint32_t len[4] = {job->usc_base_page_len, job->ioto_program_len, job->code_container_len,
                             job->cdm_stream_len};
@@ -770,11 +785,14 @@ int agx16_session_compute_cmd(struct agx16_session *s, uint64_t cdm_base, uint64
    return compute_submit(s, cdm_base, cdm_end, att, n_att, usc_base, ctx ? ctx : AGX16_CLIENT_CTX, its_ticks);
 }
 
-/* One compute job on pipe 0 (aurora engine.rs rules for job n), retired before returning. */
-static int compute_submit(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end, const uint64_t (*att)[2],
-                          unsigned n_att, uint64_t usc_base, uint32_t ctx, uint32_t *its_ticks)
+/* One compute job on pipe 0 (aurora engine.rs rules for job n), published; agx16_session_poll
+ * retires it. */
+static int compute_post(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end, const uint64_t (*att)[2],
+                        unsigned n_att, uint64_t usc_base, uint32_t ctx)
 {
    struct agx16_obj *g = s->g;
+   if (s->job.kind)
+      return fail(s, "agx16: a job is already in flight", -88);
    if (!g[G_CU_WORK].cpu || !g[G_CU_SEQ].cpu || !g[G_CU_UMA_PAGE].cpu)
       return fail(s, "agx16: session prepared without compute objects", -80);
    const uint32_t n = s->c_jobs + 1;            /* this job's ordinal on compute pipe 0 */
@@ -800,7 +818,8 @@ static int compute_submit(struct agx16_session *s, uint64_t cdm_base, uint64_t c
       .auxiliary_gva = g[G_CU_AUX].client, .context_store_gva = g[G_CU_CONTEXT_STORE].client,
       .counter_fw = counter_va, .pool_state_gva = g[G_CU_POOL_STATE].client,
       .page_list_gva = g[G_CU_PAGE_LIST].client, .usc_base = usc_base,
-      .record_fw = g[G_C_NOTIFIER].va + 0x400, .binding_generation = 1,
+      .record_fw = g[G_C_NOTIFIER].va + 0x400,
+      .binding_generation = s->binding_generation ? s->binding_generation : 1,
       .uma_slot = AGX16_COMPUTE_UMA_SLOT, .event = AGX16_COMPUTE_EVENT,
       .command_id = ((uint64_t)(n - 1) << 32) | 1, .compute_index = n - 1, .work_818 = 0,
       .target_stamp = agx16_stamp(n), .submitted = n,
@@ -830,36 +849,125 @@ static int compute_submit(struct agx16_session *s, uint64_t cdm_base, uint64_t c
    w32(s, &g[G_C_THRESHOLD], 0, n);
    w32(s, &g[G_C_QSTATE], AGX16_QSTATE_WRITE, head);
    post_channel(s, AGX16_CH_COMPUTE, g[G_C_QINFO].va, head, AGX16_COMPUTE_EVENT, n == 1, s->ops->now_us(s->ctx));
-   const uint32_t target = agx16_stamp(n);
-   uint64_t start = s->ops->now_us(s->ctx), stable = 0;
-   for (;;) {
-      if (agx16_session_service(s))
-         return -30;
-      bool ok = o32(s, &g[G_C_USER_STAMP], 0) == target && o32(s, &g[G_C_FW_STAMP], 0) == target &&
-                o32(s, &g[G_C_QSTATE], AGX16_QSTATE_READ) == head &&
-                o32(s, &s->chan_state[AGX16_CH_COMPUTE], AGX16_STATE_COMPLETION) == s->producer[AGX16_CH_COMPUTE];
-      uint64_t now = s->ops->now_us(s->ctx);
-      if (ok) {
-         if (!stable)
-            stable = now;
-         /* the first job proves the pipe with a long settle; later jobs only need the stamps */
-         if (now - stable >= (n == 1 ? 50000u : s->settle_us ? s->settle_us : 1000u)) {
-            s->ops->invalidate(s->ctx, g[G_CU_ITS].cpu, 16);
-            *its_ticks = agx16_get32(g[G_CU_ITS].cpu, 8) - agx16_get32(g[G_CU_ITS].cpu, 0);
-            s->c_jobs = n;
-            say(s, "agx16: compute job retired");
-            return 0;
-         }
-      } else {
-         stable = 0;
-      }
-      uint32_t phase = o32(s, &s->obj[AGX16_FIRMWARE_DATA], AGX16_FD_PHASE);
-      if (phase == 1 || phase == 3)
-         return fail(s, "agx16: firmware halted for recovery during the compute job", -63);
-      if (now - start > 3000000)
-         return fail(s, "agx16: compute job not retired", -64);
-      s->ops->udelay(s->ctx, n > 1 && s->poll_us ? s->poll_us : 1000);
+   agx16_memset(&s->job, 0, sizeof(s->job));
+   s->job.kind = AGX16_JOB_COMPUTE;
+   s->job.first = n == 1;
+   s->job.n = n;
+   s->job.target = agx16_stamp(n);
+   s->job.head = head;
+   s->job.start_us = s->ops->now_us(s->ctx);
+   return 0;
+}
+
+int agx16_session_compute_post(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end,
+                               const uint64_t (*att)[2], unsigned n_att, uint64_t usc_base, uint32_t ctx)
+{
+   return compute_post(s, cdm_base, cdm_end, att, n_att, usc_base, ctx ? ctx : AGX16_CLIENT_CTX);
+}
+
+static void render_status(struct agx16_session *s, struct agx16_render_status *st, uint32_t target);
+
+/* The job in flight: retired (1, after its settle), running (0) or failed (negative). Its
+ * completion signs: the service and firmware stamps at the target, the queue consumed and the
+ * channel's completion caught up with its producer (both TA and FS for a render). */
+int agx16_session_poll(struct agx16_session *s, struct agx16_job_result *res)
+{
+   struct agx16_obj *g = s->g;
+   struct agx16_job_result local;
+   if (!res)
+      res = &local;
+   const uint32_t kind = s->job.kind;
+   if (!kind)
+      return 0;
+   if (agx16_session_service(s)) {
+      s->job.kind = 0;
+      return -30;
    }
+   const uint32_t target = s->job.target;
+   bool ok;
+   uint32_t phase;
+   uint64_t now, since;
+   if (kind == AGX16_JOB_COMPUTE) {
+      ok = o32(s, &g[G_C_USER_STAMP], 0) == target && o32(s, &g[G_C_FW_STAMP], 0) == target &&
+           o32(s, &g[G_C_QSTATE], AGX16_QSTATE_READ) == s->job.head &&
+           o32(s, &s->chan_state[AGX16_CH_COMPUTE], AGX16_STATE_COMPLETION) == s->producer[AGX16_CH_COMPUTE];
+      now = s->ops->now_us(s->ctx);
+      /* the post may have read another CPU's clock (a guest's virtual counters can disagree by
+       * a little): never let a difference wrap */
+      since = now > s->job.start_us ? now - s->job.start_us : 0;
+      phase = o32(s, &s->obj[AGX16_FIRMWARE_DATA], AGX16_FD_PHASE);
+   } else {
+      struct agx16_render_status *st = &res->st;
+      render_status(s, st, target);
+      now = s->ops->now_us(s->ctx);
+      since = now > s->job.start_us ? now - s->job.start_us : 0;
+      st->elapsed_us = (uint32_t)since;
+      ok = st->ta_stamp == target && st->fs_stamp == target && st->ta_fw_stamp == target &&
+           st->fs_fw_stamp == target && st->ta_read == s->job.ta_head && st->fs_read == s->job.fs_head &&
+           o32(s, &s->chan_state[AGX16_CH_TA], AGX16_STATE_COMPLETION) == s->producer[AGX16_CH_TA] &&
+           o32(s, &s->chan_state[AGX16_CH_FS], AGX16_STATE_COMPLETION) == s->producer[AGX16_CH_FS];
+      phase = st->phase;
+   }
+   if (ok) {
+      if (!s->job.stable_us || now < s->job.stable_us)
+         s->job.stable_us = now;
+      /* the first job of a pipe proves it with a long settle; later jobs only need the stamps */
+      if (now - s->job.stable_us >= (s->job.first ? 50000u : s->settle_us ? s->settle_us : 1000u)) {
+         res->kind = kind;
+         if (kind == AGX16_JOB_COMPUTE) {
+            s->ops->invalidate(s->ctx, g[G_CU_ITS].cpu, 16);
+            res->its_ticks = agx16_get32(g[G_CU_ITS].cpu, 8) - agx16_get32(g[G_CU_ITS].cpu, 0);
+            s->c_jobs = s->job.n;
+            say(s, "agx16: compute job retired");
+         } else {
+            s->r_draws = s->job.n;
+            s->r_submitted = s->job.submitted;
+            s->r_tilemap_dirty = s->job.tilemap_dirty;
+            s->r_heap_dirty = s->job.heap_dirty;
+            say(s, "agx16: render retired");
+         }
+         s->job.kind = 0;
+         return 1;
+      }
+   } else {
+      s->job.stable_us = 0;
+   }
+   if (phase == 1 || phase == 3) {
+      s->job.kind = 0;
+      return kind == AGX16_JOB_COMPUTE ? fail(s, "agx16: firmware halted for recovery during the compute job", -63)
+                                       : fail(s, "agx16: firmware halted for recovery during the render", -85);
+   }
+   if (!ok && since > 3000000) {
+      s->job.kind = 0;
+      return kind == AGX16_JOB_COMPUTE ? fail(s, "agx16: compute job not retired", -64)
+                                       : fail(s, "agx16: render not retired", -86);
+   }
+   return 0;
+}
+
+/* Post, then poll until the job retires: the synchronous calls. */
+static int wait_job(struct agx16_session *s, struct agx16_job_result *res)
+{
+   const uint32_t step = !s->job.first && s->poll_us ? s->poll_us : 1000;
+   for (;;) {
+      const int rc = agx16_session_poll(s, res);
+      if (rc)
+         return rc < 0 ? rc : 0;
+      s->ops->udelay(s->ctx, step);
+   }
+}
+
+static int compute_submit(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end, const uint64_t (*att)[2],
+                          unsigned n_att, uint64_t usc_base, uint32_t ctx, uint32_t *its_ticks)
+{
+   struct agx16_job_result res;
+   agx16_memset(&res, 0, sizeof(res));
+   int rc = compute_post(s, cdm_base, cdm_end, att, n_att, usc_base, ctx);
+   if (!rc)
+      rc = wait_job(s, &res);
+   if (!rc)
+      *its_ticks = res.its_ticks;
+   return rc;
 }
 
 /* ---- render ------------------------------------------------------------------------------- */
@@ -914,8 +1022,25 @@ int agx16_session_render(struct agx16_session *s, const struct agx16_cmd_render 
                          const struct agx16_attachment *fragment_att, unsigned n_fragment_att,
                          uint64_t usc_base, struct agx16_render_status *st)
 {
-   struct agx16_obj *g = s->g;
+   struct agx16_job_result res;
+   agx16_memset(&res, 0, sizeof(res));
    agx16_memset(st, 0, sizeof(*st));
+   int rc = agx16_session_render_post(s, cmd, vertex_att, n_vertex_att, fragment_att, n_fragment_att, usc_base,
+                                      s->client_ctx);
+   if (!rc)
+      rc = wait_job(s, &res);
+   *st = res.st;
+   return rc;
+}
+
+int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_render *cmd,
+                              const struct agx16_attachment *vertex_att, unsigned n_vertex_att,
+                              const struct agx16_attachment *fragment_att, unsigned n_fragment_att,
+                              uint64_t usc_base, uint32_t ctx_in)
+{
+   struct agx16_obj *g = s->g;
+   if (s->job.kind)
+      return fail(s, "agx16: a job is already in flight", -88);
    if (!s->render || !g[G_PS_TA_WORK].cpu)
       return fail(s, "agx16: session prepared without render objects", -80);
    /* A first render installs the allocator unit and a fresh PB epoch (InitBM). A later one, after
@@ -929,7 +1054,7 @@ int agx16_session_render(struct agx16_session *s, const struct agx16_cmd_render 
    /* aurora prefix_render, member 0, render pair 0, no prior render, fresh PB epoch */
    const uint32_t pair_draw = s->r_draws + 1, draw = pair_draw;
    const uint32_t target = agx16_stamp(pair_draw), k = 0;
-   const uint32_t ctx = s->client_ctx ? s->client_ctx : AGX16_CLIENT_CTX;
+   const uint32_t ctx = ctx_in ? ctx_in : AGX16_CLIENT_CTX;
    const uint32_t heap_blocks = pb_blocks(s);
    const uint64_t heap = g[G_PB_HEAP].client;
 
@@ -987,7 +1112,7 @@ int agx16_session_render(struct agx16_session *s, const struct agx16_cmd_render 
       .mgr_misc = g[G_PB_NC].va + 0x200,
       .pb_init_blocks = heap_blocks,
       .parameter_id = k,
-      .generation = 1,
+      .generation = s->binding_generation ? s->binding_generation : 1,
       .activity = {s->obj[AGX16_ACTIVITY_TILER].va + 4, s->obj[AGX16_ACTIVITY_FRAGMENT].va + 8},
       .counter = {2ull * draw, 2ull * draw - 1},
       .uma_submitted = s->r_submitted + 2,
@@ -1102,39 +1227,20 @@ int agx16_session_render(struct agx16_session *s, const struct agx16_cmd_render 
    fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_CHANNEL(AGX16_CH_FS));
    fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_CHANNEL(AGX16_CH_TA));
 
-   /* completion: both service stamps and firmware stamps at target, both queues consumed */
-   const uint64_t start = s->ops->now_us(s->ctx);
-   uint64_t stable = 0;
-   for (;;) {
-      if (agx16_session_service(s))
-         return -30;
-      render_status(s, st, target);
-      const uint64_t t = s->ops->now_us(s->ctx);
-      st->elapsed_us = (uint32_t)(t - start);
-      const bool ok = st->ta_stamp == target && st->fs_stamp == target && st->ta_fw_stamp == target &&
-                      st->fs_fw_stamp == target && st->ta_read == ta_head && st->fs_read == fs_head &&
-                      o32(s, &s->chan_state[AGX16_CH_TA], AGX16_STATE_COMPLETION) == s->producer[AGX16_CH_TA] &&
-                      o32(s, &s->chan_state[AGX16_CH_FS], AGX16_STATE_COMPLETION) == s->producer[AGX16_CH_FS];
-      if (ok) {
-         if (!stable)
-            stable = t;
-         if (t - stable >= (first ? 50000u : s->settle_us ? s->settle_us : 1000u)) {
-            s->r_draws = pair_draw;
-            s->r_submitted = r.uma_submitted;
-            s->r_tilemap_dirty = geo.tilemap_bytes;
-            s->r_heap_dirty = cmd->layers > 1 ? 0x1000 : 0x200;
-            say(s, "agx16: render retired");
-            return 0;
-         }
-      } else {
-         stable = 0;
-      }
-      if (st->phase == 1 || st->phase == 3)
-         return fail(s, "agx16: firmware halted for recovery during the render", -85);
-      if (t - start > 3000000)
-         return fail(s, "agx16: render not retired", -86);
-      s->ops->udelay(s->ctx, !first && s->poll_us ? s->poll_us : 1000);
-   }
+   /* completion (agx16_session_poll): both service stamps and firmware stamps at target, both
+    * queues consumed; retirement commits the pair's draw count and what this render dirtied */
+   agx16_memset(&s->job, 0, sizeof(s->job));
+   s->job.kind = AGX16_JOB_RENDER;
+   s->job.first = first;
+   s->job.n = pair_draw;
+   s->job.target = target;
+   s->job.ta_head = ta_head;
+   s->job.fs_head = fs_head;
+   s->job.submitted = r.uma_submitted;
+   s->job.tilemap_dirty = geo.tilemap_bytes;
+   s->job.heap_dirty = cmd->layers > 1 ? 0x1000 : 0x200;
+   s->job.start_us = s->ops->now_us(s->ctx);
+   return 0;
 }
 
 /* ---- a captured render as one package (see agx16_session.h) --------------------------------- */
@@ -1151,6 +1257,8 @@ int agx16_session_run_package(struct agx16_session *s, const uint8_t *pkg, uint6
    enum { HDR = 6 * 8 + 320, ATT = 24, MAP = 32, BACK = 16, MAX_MAPS = 64, MAX_BACKS = 64 };
    *target = 0;
    *target_bytes = 0;
+   if (s->job.kind)
+      return fail(s, "agx16: a job is already in flight", -88);
    if (len < HDR || g64(pkg, 0) != AGX16_RPKG_MAGIC)
       return fail(s, "agx16: not a render package", -95);
    const uint64_t n_maps = g64(pkg, 8), n_backs = g64(pkg, 16), n_vatt = g64(pkg, 24);

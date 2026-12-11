@@ -44,6 +44,12 @@ struct agx16_platform_ops {
    int (*alloc_pages)(void *ctx, uint64_t bytes, void **token, uint8_t **cpu);
    uint64_t (*page_pa)(void *ctx, void *token, uint64_t offset);
    void (*free_pages)(void *ctx, void *token);
+   /* Optional: alloc for client buffer objects (GEM_CREATE), which a platform maps write-combined for the CPU as
+    * asahi's kernel maps them: the GPU reaches client memory non-snooping (UAT AttrIndex 2), so through a cached
+    * CPU view a client's writes could stay in the CPU's caches where the GPU never sees them (Windows, session
+    * 140: textures uploaded by the CPU showed old memory). free gives them back. NULL: alloc. alloc_pages, used
+    * for client objects only, should follow the same rule. */
+   int (*alloc_client)(void *ctx, uint64_t bytes, uint64_t *pa, uint8_t **cpu);
 };
 
 struct agx16_regions {
@@ -126,6 +132,11 @@ struct agx16_session {
    uint32_t settle_us, poll_us;
    bool render;      /* set before prepare: allocate the render objects too */
    uint32_t client_ctx; /* GPU context of render work (0: AGX16_CLIENT_CTX); agx16_uapi sets it */
+   /* The VM binding epoch every TA, FS and compute work carries (one byte on 25G83, at the offset
+    * where G15C's 26B123 work keeps its 8-byte binding generation). 0 means 1, the value agx16 has
+    * always used. A client that changes a context's page-table roots between jobs bumps it, as
+    * Glass's G15C backend does per VM switch (1..255, never 0). */
+   uint8_t binding_generation;
    uint32_t pb_heap_blocks; /* PB heap in 128 KiB blocks (0: aurora's 512 = 64 MiB) */
    uint32_t r_draws; /* renders retired on render pair 0 */
    uint8_t *rscratch; /* 32 KiB of render encoding scratch (heap) */
@@ -135,6 +146,15 @@ struct agx16_session {
    uint32_t pkg_backings;
    uint64_t pkg_size[64];
    uint8_t *pkg_cpu[64];
+   /* The one job in flight, compute or render (agx16_session_*_post .. agx16_session_poll). */
+   struct {
+      uint32_t kind;                 /* 0 none, AGX16_JOB_COMPUTE, AGX16_JOB_RENDER */
+      bool first;                    /* its pipe's first job: the 50 ms settle */
+      uint32_t n, target;            /* compute job ordinal or render pair draw; its stamp */
+      uint32_t head, ta_head, fs_head;
+      uint64_t submitted, tilemap_dirty, heap_dirty; /* render state committed at retirement */
+      uint64_t start_us, stable_us;
+   } job;
    char why[96];
 };
 
@@ -143,6 +163,10 @@ int agx16_session_prepare(struct agx16_session *s, const struct agx16_job_blobs 
 /* The stopped-epoch publication: PPL handoff words, shared L2, root[2], TTBAT 0 and the client
  * context. Call with the firmware cold (RUN clear). */
 int agx16_session_publish(struct agx16_session *s);
+/* After publish: GPU context ctx (1..63) translates through ttb0 (and ttb1; 0 for none), or nothing (ttb0 == 0),
+ * for a VM another driver builds (AppleAgxWddm's G16G backend: Windows' page tables). The caller invalidates the
+ * context's TLB entries when it replaces or clears a root. */
+int agx16_session_set_context(struct agx16_session *s, uint32_t ctx, uint64_t ttb0, uint64_t ttb1);
 /* fw_boot, then InitData to READY (boot controls 1-3). */
 int agx16_session_ready(struct agx16_session *s);
 /* Register the scheduling context through render pair 0's TA queue. */
@@ -202,6 +226,30 @@ int agx16_session_run_package(struct agx16_session *s, const uint8_t *pkg, uint6
 /* Client GVA of the render PB page list (inside aurora's DYNAMIC window, clear of the CDM,
  * output and data windows). */
 #define AGX16_PB_PAGES_GVA 0x7050000000ull
+
+/* Asynchronous jobs. One job is in flight at a time, compute or render, on the same pipe and
+ * objects as the calls above (which are post, then poll until it retires). A post encodes and
+ * publishes one job and returns at once: 0, or negative with nothing published (-88 while a job
+ * is in flight). ctx 0 means AGX16_CLIENT_CTX. agx16_session_poll never blocks: 1 once the job has
+ * retired (and settled), 0 while it runs or there is none, negative when it failed (halt -63/-85,
+ * the completion signs still not all holding 3 s after the post -64/-86, mailbox -30); the job is then dropped, and the firmware's
+ * state is unknown. */
+#define AGX16_JOB_COMPUTE 1
+#define AGX16_JOB_RENDER  2
+struct agx16_job_result {
+   uint32_t kind;                  /* the retired job: AGX16_JOB_COMPUTE or AGX16_JOB_RENDER */
+   uint32_t its_ticks;             /* compute: the dispatch's ITS ticks */
+   struct agx16_render_status st;  /* render: the stamps and cursors at the last poll */
+};
+int agx16_session_compute_post(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end,
+                               const uint64_t (*att)[2], unsigned n_att, uint64_t usc_base, uint32_t ctx);
+int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_render *cmd,
+                              const struct agx16_attachment *vertex_att, unsigned n_vertex_att,
+                              const struct agx16_attachment *fragment_att, unsigned n_fragment_att,
+                              uint64_t usc_base, uint32_t ctx);
+int agx16_session_poll(struct agx16_session *s, struct agx16_job_result *res);
+/* The job in flight, if any: AGX16_JOB_COMPUTE, AGX16_JOB_RENDER or 0. */
+static inline uint32_t agx16_session_busy(const struct agx16_session *s) { return s->job.kind; }
 
 /* Service the mailbox and drain the receive rings once. */
 int agx16_session_service(struct agx16_session *s);

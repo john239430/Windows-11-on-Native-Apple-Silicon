@@ -159,6 +159,10 @@ int agxw_profile_context_private_validate(const struct agxw_hardware_profile *pr
         ctx->usc_exec_base < profile->driver_base ||
         (agxw_profile_is_42bit(profile) && (ctx->usc_exec_base & (usc_window - 1u)) != 0u))
         return -1;
+    /* J715 (G16G): the job backend (agxw_g16_job.c) runs every job with the USC
+     * window at 2^40, Mesa's G16G shader base, so a queue may name only that. */
+    if (profile->id == AGXW_PROFILE_J715 && ctx->usc_exec_base != (UINT64_C(1) << 40))
+        return -1;
     return agxw_profile_user_range(profile, ctx->usc_exec_base, usc_window) ? 0 : -1;
 }
 

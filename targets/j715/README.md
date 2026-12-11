@@ -81,7 +81,7 @@ flowchart LR
 | Phase | State |
 | :--- | :--- |
 | A · Boot | ✅ On 2026-12-11 the one-shot boot probe ([`agxw-j715-probe`](windows/drivers/agxw-j715-probe/README.md)) booted the M4's GPU firmware through `AppleAgxWddm` on the Air: power on, firmware READY, a context registered, the render objects allocated and one compute job retired, in 467 ms, with no GPU MMU fault (RTKit 12). The probe then fails its start on purpose, so the GPU stays with the everyday driver. |
-| B · Compute | 🟡 The probe's compute job retired; the job API for applications (`agxw_g16_job.c`) is next |
+| B · Compute | 🟡 Built, not yet run on the Air. `AppleAgxWddm` starts on J715 as a WDDM 2.1 render-only adapter (`ROOT\AGXWJ715R`, start mode `G17R`), and its new G16G job backend ([`core/agxw_g16_job.c`](../../drivers/AppleAgxWddm/core/agxw_g16_job.c)) runs compute jobs from Windows' own page tables on the agx16 core, one at a time, polled. A D3DKMT test client ([`gpu/g16-compute-client`](../../gpu/g16-compute-client)) is ready for the first hardware run. |
 | C · Render | ❌ |
 | D · Display | ❌ |
 | E · Mesa UMDs | ❌ (Glass's Mesa already treats G16G as a native AGX3 chip) |

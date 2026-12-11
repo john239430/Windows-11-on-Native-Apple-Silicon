@@ -56,6 +56,27 @@ static VOID AgxwJ715Persist(PAGXW_ADAPTER Adapter, const struct agxw_j715_record
     ZwClose(key);
 }
 
+/* The render start's records (AgxwJ715BootSession): the same values the probe
+ * writes. PASSIVE_LEVEL. */
+VOID AgxwJ715PersistRecord(PAGXW_ADAPTER Adapter, const struct agxw_j715_probe *Probe,
+                           const struct agxw_g17_boot_trace *Trace, NTSTATUS Outcome)
+{
+    struct agxw_j715_record *record;
+
+    if (Adapter == NULL || Probe == NULL || Trace == NULL)
+        return;
+    record = (struct agxw_j715_record *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*record),
+                                                       AGXW_J715_TAG);
+    if (record == NULL) {
+        AgxwJ715Persist(Adapter, NULL, Outcome);
+        return;
+    }
+    RtlCopyMemory(&record->probe, Probe, sizeof(record->probe));
+    RtlCopyMemory(&record->trace, Trace, sizeof(record->trace));
+    AgxwJ715Persist(Adapter, record, Outcome);
+    ExFreePoolWithTag(record, AGXW_J715_TAG);
+}
+
 /* One-shot: the arm is gone (and flushed) before any register access, so a
  * probe that takes the machine down never repeats on the next boot. */
 static NTSTATUS AgxwJ715ConsumeArm(PAGXW_ADAPTER Adapter)
