@@ -235,9 +235,10 @@ int agxw_g16_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64
 
 /* ---- fault and stop ------------------------------------------------------------------- */
 
-/* The GPU off as far as G16G is proven: the ASC stopped and its RUN bit read back clear (G15C's
- * stop_asc_confirm). The GFX power domain stays on: gating it on T8132 is not yet tested, and an
- * unconfirmed off ends in a bugcheck. With the firmware stopped no work is dispatched. */
+/* The GPU off as far as G16G is proven: the ASC stopped, confirmed by its CPU_STATUS (not running;
+ * stopped or idle). The GFX power domain stays on: gating it on T8132 is not yet tested, and an
+ * unconfirmed off ends in a bugcheck. With the firmware stopped no work is dispatched; a shader
+ * already running on the GPU still finishes. */
 int agxw_g16_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_result *out)
 {
     uint32_t control = 0, status = 0, power = 0;
@@ -255,10 +256,19 @@ int agxw_g16_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
     start = ticks(b);
     for (;;) {
         b->config.g16->read_asc(b, &control, &status, &power);
-        if ((control & 0x10u) == 0u)
+        /* the CPU's own report, not the RUN bit just cleared: RUNNING (bit 0) clear and STOPPED
+         * (bit 1) or IDLE (bit 5) set, as the agx3 stop confirmation reads it */
+        if ((control & 0x10u) == 0u && (status & 1u) == 0u && (status & 0x22u) != 0u)
             break;
         if ((b->ticks_per_us != 0u && ticks(b) - start >= (uint64_t)100000u * b->ticks_per_us) ||
             iters++ >= 1000000u) {
+            /* T8132's CPU_STATUS is not yet proven to report the stop: with RUN clear the
+             * off stands, marked unconfirmed in the trace (a refused off is a bugcheck, and a
+             * crash dump hangs this machine) */
+            if ((control & 0x10u) == 0u) {
+                b->trace.detail = ((uint64_t)0x47313653u << 32) | status; /* 'G16S' */
+                break;
+            }
             if (out != NULL) {
                 out->step = AGXW_G17_GPU_OFF_STEP_FW_STOP;
                 out->control[0] = control;
@@ -285,7 +295,8 @@ void agxw_g16_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
     b->faulted = 1u;
     b->running = 0u;
     (void)fail(b, status, detail);
-    if (b->config.g16 != NULL && b->config.g16->stop != NULL)
+    /* after a GPU-off the ASC is already stopped: no register access */
+    if (!b->powered_off && b->config.g16 != NULL && b->config.g16->stop != NULL)
         b->config.g16->stop(b);
 }
 

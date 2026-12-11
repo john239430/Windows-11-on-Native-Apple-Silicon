@@ -2544,7 +2544,9 @@ static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Wh
 
     if (St == NULL || St->ActiveSlot == 0u)
         return 0;
-    if (St->Adapter != NULL &&
+    /* A GPU that is off walks no TTBAT. J715's GPU-off stops the firmware but leaves the GFX
+     * domain powered, so there the context is still pointed away (and its TLB flushed). */
+    if (St->Adapter != NULL && (St->Boot == NULL || St->Boot->config.g16 == NULL) &&
         InterlockedCompareExchange(&St->Adapter->G17GpuOff, 0, 0) != 0)
     {
         St->ActiveSlot = 0u;
