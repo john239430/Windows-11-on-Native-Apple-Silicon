@@ -45,7 +45,7 @@ flowchart TB
         dod["Display-only driver (framebuffer)"]
         kmd["Render-only M4 GPU adapter + Mesa Vulkan/OpenGL"]
         wl["BCM4388 Wi-Fi + Bluetooth"]
-        agxw["AppleAgxWddm J715 (this repo): boot probe built, queued"]
+        agxw["AppleAgxWddm J715 (this repo): boots the GPU firmware (probe)"]
     end
 
     iboot --> stage2
@@ -80,8 +80,8 @@ flowchart LR
 
 | Phase | State |
 | :--- | :--- |
-| A · Boot | 🟡 Profile, identity, KMD ranges, the agx3 boot glue and the KMD backend (`km/AppleAgxWddmJ715*.c`, a one-shot boot probe) build; the probe is packaged as a test device ([`agxw-j715-probe`](windows/drivers/agxw-j715-probe/README.md)) and queued for its first run |
-| B · Compute | ❌ |
+| A · Boot | ✅ On 2026-12-11 the one-shot boot probe ([`agxw-j715-probe`](windows/drivers/agxw-j715-probe/README.md)) booted the M4's GPU firmware through `AppleAgxWddm` on the Air: power on, firmware READY, a context registered, the render objects allocated and one compute job retired, in 467 ms, with no GPU MMU fault (RTKit 12). The probe then fails its start on purpose, so the GPU stays with the everyday driver. |
+| B · Compute | 🟡 The probe's compute job retired; the job API for applications (`agxw_g16_job.c`) is next |
 | C · Render | ❌ |
 | D · Display | ❌ |
 | E · Mesa UMDs | ❌ (Glass's Mesa already treats G16G as a native AGX3 chip) |
