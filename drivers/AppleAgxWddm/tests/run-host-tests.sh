@@ -792,6 +792,35 @@ build_and_run agxw-g17-pipeline \
     "$root/tests/AgxwG16JobStubs.c" \
     "$root/tests/AgxwAgx3PipelineTests.c"
 
+# J715 (G16G): the job backend end to end with the agx16 core (g16/ is written for /W3, so this
+# suite leaves out -Wconversion; everything else as strict as the rest).
+run_suite plain agxw-g16-job "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Werror \
+    -I "$root/core" -I "$root/g16" \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
+    "$root/tests/AgxwG16JobTests.c" \
+    "$root/core/agxw_agx3_job.c" \
+    "$root/core/agxw_g16_job.c" \
+    "$root/core/agxw_g15_job.c" \
+    "$root/core/agxw_g15_boot.c" \
+    "$root/core/agxw_g16_boot.c" \
+    "$root/core/agxw_agx3_boot.c" \
+    "$root/core/agxw_agx3_bundle.c" \
+    "$root/core/agxw_agx3_sksm.c" \
+    "$root/core/agxw_agx3_render.c" \
+    "$root/core/agxw_agx3_translate.c" \
+    "$root/core/agxw_agx3_compute.c" \
+    "$root/core/agxw_kernel_uat.c" \
+    "$root/core/agxw_profile.c" \
+    "$root/core/agxw_contract.c" \
+    "$root/core/agxw_agx3_graph.c" \
+    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/g16/agx16_session.c" \
+    "$root/g16/agx16_initdata.c" \
+    "$root/g16/agx16_render.c" \
+    "$root/g16/agx16_graph_compute.c" \
+    "$root/g16/agx16_rtkit.c"
+
 build_and_run agxw-agx3-boot-regionc \
     -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
     "$root/core/agxw_agx3_boot.c" \
@@ -1076,6 +1105,34 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
         "$root/tests/AgxwG16JobStubs.c" \
         "$root/tests/AgxwAgx3PipelineTests.c"
+
+    run_suite asan-ubsan agxw-g16-job-sanitize "$clang_bin" -std=c11 -Wall -Wextra -Wpedantic -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" -I "$root/g16" \
+        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
+        "$root/tests/AgxwG16JobTests.c" \
+        "$root/core/agxw_agx3_job.c" \
+        "$root/core/agxw_g16_job.c" \
+        "$root/core/agxw_g15_job.c" \
+        "$root/core/agxw_g15_boot.c" \
+        "$root/core/agxw_g16_boot.c" \
+        "$root/core/agxw_agx3_boot.c" \
+        "$root/core/agxw_agx3_bundle.c" \
+        "$root/core/agxw_agx3_sksm.c" \
+        "$root/core/agxw_agx3_render.c" \
+        "$root/core/agxw_agx3_translate.c" \
+        "$root/core/agxw_agx3_compute.c" \
+        "$root/core/agxw_kernel_uat.c" \
+        "$root/core/agxw_profile.c" \
+        "$root/core/agxw_contract.c" \
+        "$root/core/agxw_agx3_graph.c" \
+        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/g16/agx16_session.c" \
+        "$root/g16/agx16_initdata.c" \
+        "$root/g16/agx16_render.c" \
+        "$root/g16/agx16_graph_compute.c" \
+        "$root/g16/agx16_rtkit.c"
 
     sanitize_and_run agxw-agx3-boot-regionc \
         -I "$root/core" \
