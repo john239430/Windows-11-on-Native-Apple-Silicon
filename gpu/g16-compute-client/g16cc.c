@@ -134,7 +134,8 @@ static struct {
 } G;
 
 static uint8_t g_job[JOB_MAX];
-static uint64_t g_private[(sizeof(struct agxw_submit_private_v5) + 6u * sizeof(struct agxw_submit_read_range)) / 8u + 1u];
+/* room for the render mode's ranges: up to 65 read and 65 clean */
+static uint64_t g_private[(sizeof(struct agxw_submit_private_v5) + 2u * 80u * sizeof(struct agxw_submit_read_range)) / 8u + 1u];
 static uint32_t g_private_bytes;
 static char g_line[512];
 static WCHAR g_dir[512], g_path[600];
@@ -347,10 +348,9 @@ static int wait_paging(uint64_t value, const char *what)
     return r == WAIT_OBJECT_0 ? 0 : -1;
 }
 
-static int setup(void)
+static int setup_device(void)
 {
     kmt_status st;
-    uint64_t fence = 0;
     struct kmt_createdevice cd;
     memset(&cd, 0, sizeof(cd));
     cd.u.hAdapter = G.adapter;
@@ -371,6 +371,15 @@ static int setup(void)
     G.queue_fence_cpu = (const volatile uint64_t *)pq.FenceValueCPUVirtualAddress;
     G.event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (G.event == NULL)
+        return -1;
+    return 0;
+}
+
+static int setup(void)
+{
+    kmt_status st;
+    uint64_t fence = 0;
+    if (setup_device())
         return -1;
 
     /* reservations at exact bases: the USC window, OUT+CDM, the DMA buffer */
@@ -751,6 +760,485 @@ static int shader_gen(uint64_t g, uint64_t *total)
     return 0;
 }
 
+/* ---- render mode (--render PACKAGE) ------------------------------------------------- */
+
+#define RPKG_MAGIC UINT64_C(0x31524E4452584741) /* "AGXRNDR1" */
+#define R_MAX 64u
+#define R_RENDERS 10u
+#define R_W 32u
+#define R_H 32u
+
+static struct {
+    uint8_t *pkg;
+    uint64_t len;
+    uint32_t n_maps, n_back, n_vatt, n_fatt;
+    uint64_t usc;
+    const uint8_t *cmd, *att;
+    struct { uint64_t va, size, back, off; } map[R_MAX];
+    struct { uint64_t size, data, alloc; kmt_handle h; uint8_t *cpu; } back[R_MAX];
+    struct { uint64_t base, size; } res[R_MAX + 1];
+    uint32_t n_res;
+    kmt_handle dma;
+    uint8_t *dma_cpu;
+    uint32_t dma_bytes;
+    uint8_t *target;
+} R;
+
+static uint64_t rd64(const uint8_t *b)
+{
+    uint64_t v;
+    memcpy(&v, b, 8);
+    return v;
+}
+
+static int load_package(const WCHAR *path)
+{
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    LARGE_INTEGER size;
+    if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &size) || size.QuadPart < 368 ||
+        size.QuadPart > (64ll << 20)) {
+        SAY1("FAIL the render package did not open (%u)", GetLastError());
+        if (f != INVALID_HANDLE_VALUE)
+            CloseHandle(f);
+        return -1;
+    }
+    R.len = (uint64_t)size.QuadPart;
+    R.pkg = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)R.len);
+    uint64_t got = 0;
+    while (R.pkg != NULL && got < R.len) {
+        DWORD n = 0, want = (DWORD)(R.len - got > 0x100000u ? 0x100000u : R.len - got);
+        if (!ReadFile(f, R.pkg + got, want, &n, NULL) || n == 0)
+            break;
+        got += n;
+    }
+    CloseHandle(f);
+    if (R.pkg == NULL || got != R.len || rd64(R.pkg) != RPKG_MAGIC) {
+        SAY1("FAIL not a render package (%u bytes read)", got);
+        return -1;
+    }
+    const uint64_t nm = rd64(R.pkg + 8), nb = rd64(R.pkg + 16), nv = rd64(R.pkg + 24), nf = rd64(R.pkg + 32);
+    R.usc = rd64(R.pkg + 40);
+    if (nm == 0 || nm > R_MAX || nb == 0 || nb > R_MAX || nv > 16 || nf == 0 || nf > 16) {
+        SAY2("FAIL render package counts: %u maps, %u backings", nm, nb);
+        return -1;
+    }
+    R.n_maps = (uint32_t)nm, R.n_back = (uint32_t)nb, R.n_vatt = (uint32_t)nv, R.n_fatt = (uint32_t)nf;
+    R.cmd = R.pkg + 48;
+    R.att = R.cmd + 320;
+    const uint8_t *m = R.att + (nv + nf) * 24u, *b = m + nm * 32u;
+    if ((uint64_t)(b + nb * 16u - R.pkg) > R.len)
+        return -1;
+    for (uint32_t i = 0; i < R.n_maps; i++) {
+        R.map[i].va = rd64(m + 32u * i), R.map[i].size = rd64(m + 32u * i + 8);
+        R.map[i].back = rd64(m + 32u * i + 16), R.map[i].off = rd64(m + 32u * i + 24);
+        if (R.map[i].back >= nb || (R.map[i].va | R.map[i].size | R.map[i].off) & 0xfffu)
+            return -1;
+    }
+    for (uint32_t i = 0; i < R.n_back; i++) {
+        R.back[i].size = rd64(b + 16u * i), R.back[i].data = rd64(b + 16u * i + 8);
+        if (R.back[i].size == 0 || R.back[i].data + R.back[i].size > R.len)
+            return -1;
+        R.back[i].alloc = (R.back[i].size + GRANULE - 1u) & ~(GRANULE - 1u);
+    }
+    for (uint32_t i = 0; i < R.n_maps; i++)
+        if (R.map[i].off + R.map[i].size > R.back[R.map[i].back].alloc)
+            return -1;
+    say("render package: %u maps, %u backings, %u vertex + %u fragment attachments", nm, nb, nv, nf, NULL);
+    return 0;
+}
+
+/* 64 KiB envelopes over every map (merged), and the DMA buffer's own */
+static int render_reserve(void)
+{
+    uint64_t base[R_MAX], end[R_MAX];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < R.n_maps; i++) {
+        uint64_t b0 = R.map[i].va & ~(GRANULE - 1u), e0 = (R.map[i].va + R.map[i].size + GRANULE - 1u) & ~(GRANULE - 1u);
+        uint32_t k = n++;
+        while (k > 0 && base[k - 1] > b0) {
+            base[k] = base[k - 1], end[k] = end[k - 1];
+            k--;
+        }
+        base[k] = b0, end[k] = e0;
+    }
+    R.n_res = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (R.n_res > 0 && base[i] <= R.res[R.n_res - 1].base + R.res[R.n_res - 1].size) {
+            uint64_t e = R.res[R.n_res - 1].base + R.res[R.n_res - 1].size;
+            if (end[i] > e)
+                R.res[R.n_res - 1].size = end[i] - R.res[R.n_res - 1].base;
+            continue;
+        }
+        R.res[R.n_res].base = base[i], R.res[R.n_res].size = end[i] - base[i];
+        R.n_res++;
+    }
+    for (uint32_t i = 0; i < R.n_res; i++)
+        if (DMA_VA < R.res[i].base + R.res[i].size && DMA_VA + GRANULE > R.res[i].base) {
+            SAY1("FAIL the package maps over the DMA buffer's VA %x", DMA_VA);
+            return -1;
+        }
+    R.res[R.n_res].base = DMA_VA, R.res[R.n_res].size = GRANULE;
+    R.n_res++;
+    uint64_t fence = 0;
+    for (uint32_t i = 0; i < R.n_res; i++) {
+        struct kmt_reservegpuva r;
+        memset(&r, 0, sizeof(r));
+        r.u0.hPagingQueue = G.queue;
+        r.BaseAddress = R.res[i].base;
+        r.MinimumAddress = R.res[i].base;
+        r.MaximumAddress = R.res[i].base + R.res[i].size;
+        r.Size = R.res[i].size;
+        r.u1.ReservationType = KMT_GPUVA_RESERVE_NO_ACCESS;
+        kmt_status st = K.ReserveGpuVirtualAddress(&r);
+        say("ReserveGpuVirtualAddress %x..+%x: %x, at %x", R.res[i].base, R.res[i].size, (uint32_t)st,
+            r.VirtualAddress, NULL);
+        if (KMT_SUCCESS(st))
+            G.reservations = i + 1u;
+        if (!KMT_SUCCESS(st) || r.VirtualAddress != R.res[i].base)
+            return -1;
+        if (r.u3.PagingFenceValue > fence)
+            fence = r.u3.PagingFenceValue;
+    }
+    return wait_paging(fence, "render reservations");
+}
+
+static int render_alloc(kmt_handle *h, uint64_t bytes, uint8_t **cpu)
+{
+    struct agxw_alloc_private priv;
+    struct kmt_allocationinfo2 info;
+    struct kmt_createallocation c;
+    memset(&priv, 0, sizeof(priv));
+    priv.version = AGXW_ALLOC_PRIVATE_VERSION;
+    priv.struct_size = (uint32_t)sizeof(priv);
+    priv.size = bytes;
+    priv.align_log2 = 16;
+    memset(&info, 0, sizeof(info));
+    info.pPrivateDriverData = &priv;
+    info.PrivateDriverDataSize = sizeof(priv);
+    memset(&c, 0, sizeof(c));
+    c.hDevice = G.device;
+    c.NumAllocations = 1;
+    c.u1.pAllocationInfo2 = &info;
+    kmt_status st = K.CreateAllocation2(&c);
+    if (!KMT_SUCCESS(st)) {
+        SAY2("FAIL CreateAllocation2 %x bytes: %x", bytes, (uint32_t)st);
+        return -1;
+    }
+    *h = info.hAllocation;
+    (void)cpu;
+    return 0;
+}
+
+static int render_lock(kmt_handle h, uint8_t **cpu)
+{
+    struct kmt_lock2 l;
+    memset(&l, 0, sizeof(l));
+    l.hDevice = G.device;
+    l.hAllocation = h;
+    kmt_status st = K.Lock2(&l);
+    if (!KMT_SUCCESS(st) || l.pData == NULL) {
+        SAY1("FAIL Lock2: %x", (uint32_t)st);
+        return -1;
+    }
+    *cpu = (uint8_t *)l.pData;
+    return 0;
+}
+
+static int render_map(uint64_t va, kmt_handle h, uint64_t off, uint64_t size, uint64_t prot, uint64_t drv,
+                      uint64_t *fence)
+{
+    struct kmt_mapgpuva mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.hPagingQueue = G.queue;
+    mp.BaseAddress = va;
+    mp.MinimumAddress = va;
+    mp.MaximumAddress = va + size;
+    mp.hAllocation = h;
+    mp.OffsetInPages = off / WDDM_4K;
+    mp.SizeInPages = size / WDDM_4K;
+    mp.Protection = prot;
+    mp.DriverProtection = drv;
+    kmt_status st = K.MapGpuVirtualAddress(&mp);
+    if (!KMT_SUCCESS(st) || mp.VirtualAddress != va) {
+        say("FAIL MapGpuVirtualAddress %x..+%x: %x, at %x", va, size, (uint32_t)st, mp.VirtualAddress, NULL);
+        return -1;
+    }
+    if (mp.PagingFenceValue > *fence)
+        *fence = mp.PagingFenceValue;
+    return 0;
+}
+
+static int render_setup(void)
+{
+    kmt_handle handles[R_MAX + 1];
+    uint64_t fence = 0;
+    for (uint32_t i = 0; i < R.n_back; i++) {
+        if (render_alloc(&R.back[i].h, R.back[i].alloc, NULL))
+            return -1;
+        handles[i] = R.back[i].h;
+    }
+    if (render_alloc(&R.dma, GRANULE, NULL))
+        return -1;
+    handles[R.n_back] = R.dma;
+    struct kmt_makeresident mr;
+    memset(&mr, 0, sizeof(mr));
+    mr.hPagingQueue = G.queue;
+    mr.NumAllocations = R.n_back + 1u;
+    mr.AllocationList = handles;
+    kmt_status st = K.MakeResident(&mr);
+    SAY2("MakeResident %x: paging fence %u", (uint32_t)st, mr.PagingFenceValue);
+    if (!KMT_SUCCESS(st) || wait_paging(mr.PagingFenceValue, "render residency"))
+        return -1;
+    for (uint32_t i = 0; i < R.n_back; i++) {
+        if (render_lock(R.back[i].h, &R.back[i].cpu))
+            return -1;
+        memcpy(R.back[i].cpu, R.pkg + R.back[i].data, (size_t)R.back[i].size);
+        if (R.back[i].alloc > R.back[i].size)
+            memset(R.back[i].cpu + R.back[i].size, 0, (size_t)(R.back[i].alloc - R.back[i].size));
+    }
+    if (render_lock(R.dma, &R.dma_cpu))
+        return -1;
+    memset(R.dma_cpu, 0, (size_t)GRANULE);
+    /* the target: the first fragment attachment, through the map that holds it */
+    const uint64_t tp = rd64(R.att + 24u * R.n_vatt), tsz = rd64(R.att + 24u * R.n_vatt + 8);
+    for (uint32_t i = 0; i < R.n_maps && R.target == NULL; i++)
+        if (tp >= R.map[i].va && tp + R_W * R_H * 4u <= R.map[i].va + R.map[i].size)
+            R.target = R.back[R.map[i].back].cpu + R.map[i].off + (tp - R.map[i].va);
+    if (R.target == NULL || tsz < R_W * R_H * 4u) {
+        SAY2("FAIL the render target %x (%u bytes) is not mapped whole", tp, tsz);
+        return -1;
+    }
+    FlushProcessWriteBuffers();
+    for (uint32_t i = 0; i < R.n_maps; i++) {
+        const int usc = R.map[i].va >= R.usc && R.map[i].va < R.usc + (UINT64_C(1) << 32);
+        if (render_map(R.map[i].va, R.back[R.map[i].back].h, R.map[i].off, R.map[i].size,
+                       KMT_GPUVA_PROT_WRITE | (usc ? KMT_GPUVA_PROT_EXECUTE : 0u),
+                       usc ? AGXW_VAPROT_USC : 0u, &fence))
+            return -1;
+    }
+    if (render_map(DMA_VA, R.dma, 0, GRANULE, 0, 0, &fence))
+        return -1;
+    SAY1("%u maps in place", R.n_maps + 1u);
+    return wait_paging(fence, "render mappings");
+}
+
+/* ADM1: SET_VERTEX_ATTACHMENTS (when any), SET_FRAGMENT_ATTACHMENTS, then the RENDER; and the v5
+ * record: every map (merged) and the DMA buffer read and cleaned whole. */
+static int render_commands(void)
+{
+    uint8_t *o = R.dma_cpu + sizeof(struct agxw_dma_header);
+    struct ntasi_kmd_uapi_cmd_header ch;
+    ch.vdm_barrier = NTASI_KMD_UAPI_BARRIER_NONE;
+    ch.cdm_barrier = NTASI_KMD_UAPI_BARRIER_NONE;
+    if (R.n_vatt) {
+        ch.cmd_type = NTASI_KMD_UAPI_SET_VERTEX_ATTACHMENTS;
+        ch.size = (uint16_t)(24u * R.n_vatt);
+        memcpy(o, &ch, sizeof(ch)), o += sizeof(ch);
+        memcpy(o, R.att, ch.size), o += ch.size;
+    }
+    ch.cmd_type = NTASI_KMD_UAPI_SET_FRAGMENT_ATTACHMENTS;
+    ch.size = (uint16_t)(24u * R.n_fatt);
+    memcpy(o, &ch, sizeof(ch)), o += sizeof(ch);
+    memcpy(o, R.att + 24u * R.n_vatt, ch.size), o += ch.size;
+    ch.cmd_type = NTASI_KMD_UAPI_CMD_RENDER;
+    ch.size = 320u;
+    memcpy(o, &ch, sizeof(ch)), o += sizeof(ch);
+    memcpy(o, R.cmd, 320u), o += 320u;
+    struct agxw_dma_header dh;
+    dh.magic = AGXW_DMA_MAGIC;
+    dh.header_size = (uint32_t)sizeof(dh);
+    dh.cmdbuf_size = (uint32_t)(o - R.dma_cpu - sizeof(dh));
+    dh.reserved = 0;
+    memcpy(R.dma_cpu, &dh, sizeof(dh));
+    G.dma_bytes = (uint32_t)(o - R.dma_cpu);
+
+    /* read ranges: the maps sorted and merged, then the DMA buffer in order */
+    struct agxw_submit_read_range rr[R_MAX + 1];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < R.n_maps; i++) {
+        uint32_t k = n++;
+        while (k > 0 && rr[k - 1].gpu_va > R.map[i].va) {
+            rr[k] = rr[k - 1];
+            k--;
+        }
+        rr[k].gpu_va = R.map[i].va, rr[k].length = R.map[i].size;
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (m > 0 && rr[i].gpu_va <= rr[m - 1].gpu_va + rr[m - 1].length) {
+            uint64_t e = rr[i].gpu_va + rr[i].length;
+            if (e > rr[m - 1].gpu_va + rr[m - 1].length)
+                rr[m - 1].length = e - rr[m - 1].gpu_va;
+            continue;
+        }
+        rr[m++] = rr[i];
+    }
+    /* the DMA buffer at its place in the order */
+    uint32_t k = m++;
+    while (k > 0 && rr[k - 1].gpu_va > DMA_VA) {
+        rr[k] = rr[k - 1];
+        k--;
+    }
+    rr[k].gpu_va = DMA_VA, rr[k].length = GRANULE;
+    if ((sizeof(struct agxw_submit_private_v5) + 2u * m * sizeof(rr[0])) > sizeof(g_private))
+        return -1;
+    struct agxw_submit_private_v5 v5;
+    memset(&v5, 0, sizeof(v5));
+    v5.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
+    v5.base.struct_size = (uint32_t)sizeof(v5);
+    v5.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE | AGXW_SUBMIT_CLEAN_SET_COMPLETE |
+                    AGXW_SUBMIT_HOST_WRITES_RELEASED;
+    v5.read_range_count = m;
+    v5.clean_range_count = m;
+    uint8_t *p = (uint8_t *)g_private;
+    memcpy(p, &v5, sizeof(v5));
+    memcpy(p + sizeof(v5), rr, m * sizeof(rr[0]));
+    memcpy(p + sizeof(v5) + m * sizeof(rr[0]), rr, m * sizeof(rr[0]));
+    g_private_bytes = (uint32_t)(sizeof(v5) + 2u * m * sizeof(rr[0]));
+    say("render packet: %u bytes, %u read ranges", G.dma_bytes, m, 0, 0, NULL);
+    return 0;
+}
+
+/* The expected triangle (tools/agx16_render_run.py expected_image) in half-pixel units: vertices
+ * (8,56), (56,56), (32,8); a pixel (x,y) is inside when its centre (2x+1, 2y+1) is strictly
+ * inside every edge; inside (255,71,13,255), outside (0,0,255,255); a channel may be off by 1. */
+static uint32_t render_check(void)
+{
+    static const int32_t vx[3] = {8, 56, 32}, vy[3] = {56, 56, 8};
+    const volatile uint8_t *img = R.target;
+    uint32_t good = 0;
+    for (int32_t y = 0; y < (int32_t)R_H; y++)
+        for (int32_t x = 0; x < (int32_t)R_W; x++) {
+            const int32_t px = 2 * x + 1, py = 2 * y + 1;
+            int inside = 1;
+            for (int e = 0; e < 3; e++) {
+                const int32_t ax = vx[e], ay = vy[e], bx = vx[(e + 1) % 3], by = vy[(e + 1) % 3];
+                /* the triangle winds negatively: the inside has negative edge values */
+                if (-((bx - ax) * (py - ay) - (by - ay) * (px - ax)) <= 0)
+                    inside = 0;
+            }
+            const uint8_t want[4] = {(uint8_t)(inside ? 255 : 0), (uint8_t)(inside ? 71 : 0),
+                                     (uint8_t)(inside ? 13 : 255), 255};
+            const volatile uint8_t *q = img + 4u * ((uint32_t)y * R_W + (uint32_t)x);
+            int ok = 1;
+            for (int c = 0; c < 4; c++) {
+                const int d = (int)q[c] - (int)want[c];
+                if (d > 1 || d < -1)
+                    ok = 0;
+            }
+            good += (uint32_t)ok;
+        }
+    return good;
+}
+
+static int run_render(const WCHAR *pkg)
+{
+    uint64_t took;
+    if (load_d3dkmt() || find_adapter() || setup_device() || load_package(pkg) || render_reserve() ||
+        render_setup() || render_commands())
+        return 2;
+    struct agxw_context_private cp;
+    struct kmt_createcontextvirtual cc;
+    memset(&cp, 0, sizeof(cp));
+    cp.version = AGXW_CONTEXT_PRIVATE_VERSION;
+    cp.struct_size = (uint32_t)sizeof(cp);
+    cp.priority = AGXW_PRIORITY_MEDIUM;
+    cp.usc_exec_base = R.usc;
+    memset(&cc, 0, sizeof(cc));
+    cc.hDevice = G.device;
+    cc.NodeOrdinal = AGXW_NODE_3D;
+    cc.EngineAffinity = 1;
+    cc.pPrivateDriverData = &cp;
+    cc.PrivateDriverDataSize = sizeof(cp);
+    kmt_status st = K.CreateContextVirtual(&cc);
+    SAY2("CreateContextVirtual %x: context %x", (uint32_t)st, cc.hContext);
+    if (!KMT_SUCCESS(st))
+        return 2;
+    G.context = cc.hContext;
+    struct kmt_createsyncobj2 so;
+    memset(&so, 0, sizeof(so));
+    so.hDevice = G.device;
+    so.Info.Type = KMT_SYNC_MONITORED_FENCE;
+    st = K.CreateSynchronizationObject2(&so);
+    if (!KMT_SUCCESS(st))
+        return 2;
+    G.fence = so.hSyncObject;
+    G.fence_cpu = (const volatile uint64_t *)so.Info.u.MonitoredFence.FenceValueCPUVirtualAddress;
+    for (uint32_t g = 1; g <= R_RENDERS; g++) {
+        memset((void *)R.target, 0x5a, R_W * R_H * 4u); /* nothing left from the last render */
+        FlushProcessWriteBuffers();
+        if (submit(g, 0) || wait_fence(g, &took))
+            return 3;
+        const uint32_t good = render_check();
+        say("render %u: %u/1024 pixels match the expected triangle, %u ms", g, good, took, 0, NULL);
+        if (good != R_W * R_H) {
+            const volatile uint8_t *q = R.target;
+            say("  pixel 0 = %x, pixel 528 = %x", (uint64_t)q[0] | (uint64_t)q[1] << 8 | (uint64_t)q[2] << 16,
+                (uint64_t)q[2112] | (uint64_t)q[2113] << 8 | (uint64_t)q[2114] << 16, 0, 0, NULL);
+            return 4;
+        }
+    }
+    say("RESULT: PASS: %u renders, every pixel of the 32x32 triangle right", R_RENDERS, 0, 0, 0, NULL);
+    return 0;
+}
+
+static void render_teardown(void)
+{
+    if (G.timed_out) {
+        SAY0("teardown skipped: a fence timed out, the GPU may still use the memory");
+        return;
+    }
+    if (G.context) {
+        struct kmt_destroycontext d = {G.context};
+        K.DestroyContext(&d);
+    }
+    if (G.fence) {
+        struct kmt_destroysyncobj d = {G.fence};
+        K.DestroySynchronizationObject(&d);
+    }
+    kmt_handle handles[R_MAX + 1];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < R.n_back; i++)
+        if (R.back[i].h) {
+            if (R.back[i].cpu) {
+                struct kmt_unlock2 u = {G.device, R.back[i].h};
+                K.Unlock2(&u);
+            }
+            handles[n++] = R.back[i].h;
+        }
+    if (R.dma) {
+        if (R.dma_cpu) {
+            struct kmt_unlock2 u = {G.device, R.dma};
+            K.Unlock2(&u);
+        }
+        handles[n++] = R.dma;
+    }
+    for (uint32_t i = 0; i < G.reservations && K.FreeGpuVirtualAddress != NULL; i++) {
+        struct kmt_freegpuva f = {G.adapter, R.res[i].base, R.res[i].size};
+        K.FreeGpuVirtualAddress(&f);
+    }
+    if (n) {
+        struct kmt_destroyallocation2 d;
+        memset(&d, 0, sizeof(d));
+        d.hDevice = G.device;
+        d.phAllocationList = handles;
+        d.AllocationCount = n;
+        K.DestroyAllocation2(&d);
+    }
+    if (G.queue) {
+        struct kmt_destroypagingqueue d = {G.queue};
+        K.DestroyPagingQueue(&d);
+    }
+    if (G.device) {
+        struct kmt_destroydevice d = {G.device};
+        K.DestroyDevice(&d);
+    }
+    if (G.adapter) {
+        struct kmt_closeadapter c = {G.adapter};
+        K.CloseAdapter(&c);
+    }
+}
+
 static int run(const WCHAR *job)
 {
     uint64_t took, total = 0, g = 0;
@@ -833,18 +1321,30 @@ void g16cc_entry(void)
     }
     while (*p == L' ')
         p++;
+    int render = p[0] == L'-' && p[1] == L'-' && p[2] == L'r' && p[3] == L'e' && p[4] == L'n' &&
+                 p[5] == L'd' && p[6] == L'e' && p[7] == L'r' && (p[8] == L' ' || p[8] == 0);
+    if (render) {
+        p += 8;
+        while (*p == L' ')
+            p++;
+    }
     if (*p) {
         wcopy(g_path, p, 600);
         argc = 1;
     } else {
         wcopy(g_path, g_dir, 600);
-        wcat(g_path, L"tid3p7u.job", 600);
+        wcat(g_path, render ? L"triangle.rpkg" : L"tid3p7u.job", 600);
     }
     (void)argc;
-    int code = run(g_path);
+    if (render)
+        SAY0("mode: one captured render, 10 times");
+    int code = render ? run_render(g_path) : run(g_path);
     if (code != 0)
         SAY1("RESULT: FAIL (exit %u)", code);
-    teardown();
+    if (render)
+        render_teardown();
+    else
+        teardown();
     if (G.log != INVALID_HANDLE_VALUE)
         CloseHandle(G.log);
     ExitProcess((UINT)code);

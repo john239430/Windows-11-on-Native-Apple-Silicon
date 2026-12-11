@@ -19,9 +19,21 @@ It selects the one adapter whose AGXW identity names chip `0x8132`, generation 1
    then five more shader jobs.
 
 Every step is a line on stdout and in `g16cc.log` next to the program. Exit 0: every result
-exact.
+exact. A fence must read exactly the value signalled: all ones means the device was removed or
+reset (a TDR signals every fence to the maximum).
 
-The kernel binary in the `.job` file is not part of this repository.
+## Render mode
+
+    g16cc.exe --render triangle.rpkg
+
+One captured Borealis render (`windows-boot-air/tools/agx16_render_run.py` builds the package:
+its maps, the buffers behind them, the 320-byte `drm_asahi_cmd_render` and its attachments): every
+buffer becomes an allocation mapped at its captured GPU VA, and one ADM1 packet carries
+`SET_*_ATTACHMENTS` and the `RENDER`. Ten renders, each checked pixel by pixel against the expected
+32 x 32 triangle. It runs as its own process: the package maps the USC window's first page, which
+the compute run maps too, and a process has one GPU VA space.
+
+The kernel binary in the `.job` file and the render package are not part of this repository.
 
 ## Build (macOS host)
 

@@ -6,10 +6,13 @@ CreateFileW
 ExitProcess
 FlushProcessWriteBuffers
 GetCommandLineW
+GetFileSizeEx
 GetLastError
 GetModuleFileNameW
 GetProcAddress
+GetProcessHeap
 GetStdHandle
+HeapAlloc
 LoadLibraryW
 QueryPerformanceCounter
 QueryPerformanceFrequency
