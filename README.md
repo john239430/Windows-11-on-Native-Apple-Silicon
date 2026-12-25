@@ -16,6 +16,8 @@ Windows 11 drivers for Mac computers with Apple silicon.
 > **MacBook Air 15″ (M4)**, and test builds for the other M4 Macs. Everything else is upstream Glass.
 > Last synced with upstream on December 9, 2026: MacBook Air 15″ (M5) bring-up, Thunderbolt eGPU,
 > keyboard backlight with Windows Dynamic Lighting, NPU temperature in Task Manager, WPA2-Enterprise Wi‑Fi.
+>
+> What Aurora Silicon has for the M4 now (December 24, 2026): [targets/j715/upstream-2026-12-24.md](targets/j715/upstream-2026-12-24.md).
 
 > [!WARNING]
 > Experimental. Windows needs test signing (`bcdedit /set testsigning on`) and can

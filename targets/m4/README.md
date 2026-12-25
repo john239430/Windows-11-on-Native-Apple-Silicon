@@ -3,6 +3,7 @@
 Windows 11 runs on the MacBook Air 15″ (M4) in this fork ([targets/j715](../j715/README.md)). The other
 Macs with the M4 chip use the same chip, so most of that work carries over. Before anyone can say a
 Mac works, someone who owns it has to try it. This page is for you if you have one.
+What Aurora Silicon's projects have for the M4 as of December 24, 2026: [targets/j715/upstream-2026-12-24.md](../j715/upstream-2026-12-24.md).
 
 | Mac | Board | What you can do now |
 | :--- | :--- | :--- |

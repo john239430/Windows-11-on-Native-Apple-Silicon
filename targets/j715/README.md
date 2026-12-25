@@ -8,6 +8,8 @@ M4 changes: [john239430/aura](https://github.com/john239430/aura/tree/m4-windows
 Bluetooth drivers are in [windows/](windows/README.md). The display-only and render-only GPU drivers
 are still in a companion tree, **not yet in this repository**. The table says where each piece lives.
 The same stack has test builds for the other M4 Macs: [targets/m4](../m4/README.md).
+Linux now runs on this Mac too, with almost everything Windows still lacks: see
+[what Aurora Silicon has for the M4](upstream-2026-12-24.md) (December 24, 2026).
 
 ## Status
 
