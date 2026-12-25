@@ -144,6 +144,15 @@ static int fail(struct agx16_session *s, const char *why, int code)
    return code;
 }
 
+/* A failure after which the firmware's state is unknown (it crashed, halted for recovery, or let a job or a
+ * registration run out of time): nothing says the GPU is still on, so the session is no longer ready and
+ * agx16_session_read_pstate reads no register from here on. */
+static int lost(struct agx16_session *s, const char *why, int code)
+{
+   s->ready = false;
+   return fail(s, why, code);
+}
+
 static uint32_t o32(struct agx16_session *s, const struct agx16_obj *o, uint64_t off)
 {
    s->ops->invalidate(s->ctx, o->cpu + (off & ~63ull), 64);
@@ -486,7 +495,7 @@ int agx16_session_service(struct agx16_session *s)
       if (ep == AGX16_EP_FIRMWARE && msg == AGX16_MSG_RING_SERVICE)
          s->ring_service++;
    if (r < 0)
-      return fail(s, "agx16: firmware crashed", -30);
+      return lost(s, "agx16: firmware crashed", -30);
    drain_simple(s, &s->obj[AGX16_EVENT_STATE], &s->obj[AGX16_EVENT_DATA], AGX16_RING_SLOTS, true);
    drain_simple(s, &s->obj[AGX16_STATISTICS_STATE], &s->obj[AGX16_STATISTICS_DATA], AGX16_RING_SLOTS, false);
    drain_logs(s);
@@ -558,7 +567,7 @@ static int devctl_submit(struct agx16_session *s, uint32_t opcode, uint32_t arg0
          return 0;
       uint32_t phase = o32(s, &s->obj[AGX16_FIRMWARE_DATA], AGX16_FD_PHASE);
       if (phase == 1 || phase == 3)
-         return fail(s, "agx16: firmware halted awaiting a control", -35);
+         return lost(s, "agx16: firmware halted awaiting a control", -35);
       if (s->ops->now_us(s->ctx) - start > 2000000)
          return fail(s, "agx16: control not completed", -36);
       s->ops->udelay(s->ctx, 1000);
@@ -567,6 +576,7 @@ static int devctl_submit(struct agx16_session *s, uint32_t opcode, uint32_t arg0
 
 int agx16_session_ready(struct agx16_session *s)
 {
+   s->ready = false;
    int boot = s->ops->fw_boot ? s->ops->fw_boot(s->ctx) : agx16_rtkit_boot(s);
    if (boot)
       return fail(s, "agx16: firmware did not boot over RTKit", -40 * 100 + boot);
@@ -623,7 +633,54 @@ int agx16_session_ready(struct agx16_session *s)
    if (o32(s, d, AGX16_STATE_READ) != 3 || o32(s, d, AGX16_STATE_COMPLETION) != 3 ||
        o32(s, d, AGX16_STATE_WRITE) != 3 || o32(s, fd, AGX16_FD_SCHEDULER))
       return fail(s, "agx16: boot controls not settled", -48);
+   s->ready = true;
    say(s, "agx16: firmware READY");
+   return 0;
+}
+
+/* ---- performance state (aurora g16/power.rs) ----------------------------------------------- */
+
+static const uint32_t pstate_word[3] = {AGX16_GLOBALS_PSTATE0, AGX16_GLOBALS_PSTATE1, AGX16_GLOBALS_PSTATE2};
+
+int agx16_session_set_pstate(struct agx16_session *s, uint32_t state)
+{
+   const struct agx16_obj *g = &s->obj[AGX16_GLOBALS];
+   if (!g->cpu)
+      return -110;
+   if (!agx16_perf_valid(&s->perf) || state < 1 || state > s->perf.count - 1)
+      return -111;
+   for (int k = 0; k < 3; k++)
+      w32(s, g, pstate_word[k], 100 * state);
+   static const char what[] = "agx16: p-state selectors published: S";
+   char line[sizeof(what) + 2];
+   int n = 0;
+   for (; what[n]; n++)
+      line[n] = what[n];
+   if (state >= 10) /* at most AGX16_PERF_MAX - 1 */
+      line[n++] = (char)('0' + state / 10);
+   line[n++] = (char)('0' + state % 10);
+   line[n] = 0;
+   say(s, line);
+   return 0;
+}
+
+int agx16_session_read_pstate(struct agx16_session *s, uint32_t *live, uint32_t sel[3])
+{
+   const struct agx16_obj *g = &s->obj[AGX16_GLOBALS];
+   *live = AGX16_PSTATE_UNKNOWN;
+   sel[0] = sel[1] = sel[2] = 0;
+   if (!g->cpu)
+      return -110;
+   for (int k = 0; k < 3; k++)
+      sel[k] = o32(s, g, pstate_word[k]);
+   if (!s->ready)
+      return 1;
+   if (!agx16_perf_valid(&s->perf)) /* no table to name the live state by: leave the register alone */
+      return 2;
+   const uint32_t v = s->ops->rd32(s->ctx, s->r.sgx + AGX16_SGX_PSTATE_LIVE) & AGX16_PSTATE_LIVE_MASK;
+   if (v > s->perf.count - 1) /* not a row of the table (a GPU that is off may read all ones) */
+      return 2;
+   *live = v;
    return 0;
 }
 
@@ -711,7 +768,7 @@ int agx16_session_register(struct agx16_session *s, uint32_t *context_word)
       }
       if (now - start > 2000000) {
          *context_word = c0;
-         return fail(s, "agx16: scheduling context not registered", -51);
+         return lost(s, "agx16: scheduling context not registered", -51);
       }
       s->ops->udelay(s->ctx, 1000);
    }
@@ -934,13 +991,13 @@ int agx16_session_poll(struct agx16_session *s, struct agx16_job_result *res)
    }
    if (phase == 1 || phase == 3) {
       s->job.kind = 0;
-      return kind == AGX16_JOB_COMPUTE ? fail(s, "agx16: firmware halted for recovery during the compute job", -63)
-                                       : fail(s, "agx16: firmware halted for recovery during the render", -85);
+      return kind == AGX16_JOB_COMPUTE ? lost(s, "agx16: firmware halted for recovery during the compute job", -63)
+                                       : lost(s, "agx16: firmware halted for recovery during the render", -85);
    }
-   if (!ok && since > 3000000) {
+   if (!ok && since > AGX16_JOB_TIMEOUT_US) {
       s->job.kind = 0;
-      return kind == AGX16_JOB_COMPUTE ? fail(s, "agx16: compute job not retired", -64)
-                                       : fail(s, "agx16: render not retired", -86);
+      return kind == AGX16_JOB_COMPUTE ? lost(s, "agx16: compute job not retired", -64)
+                                       : lost(s, "agx16: render not retired", -86);
    }
    return 0;
 }

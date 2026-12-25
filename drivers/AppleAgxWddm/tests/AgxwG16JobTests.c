@@ -324,10 +324,10 @@ int main(void)
     CHECK(rc == AGXW_G17_JOB_ERR_STATE && sess.job.kind == 0 && sess.c_jobs == before, "TTBAT mismatch: STATE (%d)", rc);
     rc = agxw_g17_boot_replace_context(&boot, 5, ttbA, 0);
 
-    /* a job that never retires: agx16's 3 s timeout faults the job and the boot */
+    /* a job that never retires: agx16's host timeout (AGX16_JOB_TIMEOUT_US, 5 s) faults the job and the boot */
     rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x4000);
     CHECK(rc == 0, "submit (to time out) rc %d", rc);
-    now_us_v += 3100000;
+    now_us_v += AGX16_JOB_TIMEOUT_US + 100000u;
     rc = agxw_g17_job_service(&job, &tag);
     CHECK(rc == AGXW_G17_JOB_ERR_TIMEOUT && job.faulted && boot.faulted && stops == 1,
           "timeout -> %d faulted %u boot faulted %u stops %d", rc, job.faulted, boot.faulted, stops);

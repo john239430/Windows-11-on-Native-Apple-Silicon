@@ -156,6 +156,12 @@ struct agx16_session {
       uint64_t start_us, stable_us;
    } job;
    char why[96];
+   /* agx16_session_ready succeeded: the firmware holds the GPU on (IDLE_POWER_OFF 0), so the GPU's registers
+    * answer. agx16 clears it when the firmware's state becomes unknown: a firmware crash seen on the mailbox (-30,
+    * from any call), a halt for recovery (-35, -63, -85) or a registration or job that ran out of time (-51, -64,
+    * -86). A platform that powers the GPU off, or finds it off (Windows back from hibernation), clears it too:
+    * agx16 cannot see the GPU's power itself. */
+   bool ready;
 };
 
 /* Allocate and encode every host object and table (host-only; nothing published). */
@@ -232,10 +238,14 @@ int agx16_session_run_package(struct agx16_session *s, const uint8_t *pkg, uint6
  * publishes one job and returns at once: 0, or negative with nothing published (-88 while a job
  * is in flight). ctx 0 means AGX16_CLIENT_CTX. agx16_session_poll never blocks: 1 once the job has
  * retired (and settled), 0 while it runs or there is none, negative when it failed (halt -63/-85,
- * the completion signs still not all holding 3 s after the post -64/-86, mailbox -30); the job is then dropped, and the firmware's
- * state is unknown. */
+ * the completion signs still not all holding AGX16_JOB_TIMEOUT_US after the post -64/-86, mailbox -30); the job is
+ * then dropped, the firmware's state is unknown and the session is no longer ready (s->ready cleared).
+ * (Added 2026-12-11. Its first run on hardware is session 184; every synchronous call above goes through it.) */
 #define AGX16_JOB_COMPUTE 1
 #define AGX16_JOB_RENDER  2
+/* The host's job timeout: longer than the firmware's own kill of a pass that stops making progress (two of its
+ * 1500 ms progress checks, agx16_initdata.c), so a hung pass shows as the firmware's halt (-63/-85) first. */
+#define AGX16_JOB_TIMEOUT_US 5000000u
 struct agx16_job_result {
    uint32_t kind;                  /* the retired job: AGX16_JOB_COMPUTE or AGX16_JOB_RENDER */
    uint32_t its_ticks;             /* compute: the dispatch's ITS ticks */
@@ -253,6 +263,30 @@ static inline uint32_t agx16_session_busy(const struct agx16_session *s) { retur
 
 /* Service the mailbox and drain the receive rings once. */
 int agx16_session_service(struct agx16_session *s);
+
+/* Performance state (agx16.h: AGX16_GLOBALS_PSTATE0..2). After prepare, publish state (1 .. perf.count - 1, the
+ * session's perf table: 1..9 on the J715, 338..1470 MHz) as state * 100 in the three GLOBALS selectors, each
+ * written and cleaned as every other host word the firmware reads. No device control follows: the firmware reads
+ * the selectors itself (aurora service_power). Before agx16_session_ready it changes what InitData publishes (the
+ * firmware imports the globals at IMPORT_GLOBALS). Unverified on hardware: on a GPU booted without the PMP the
+ * firmware may follow a raise, ignore it or stall. The J715 is fanless and agx16 has no GPU temperature: keep raised
+ * states opt-in and short (agx16 itself never ends a raise: a platform that allows one should end it on its own
+ * clock). Host memory only: it does not look at ready, so S1 can still be published after a failure. Returns 0,
+ * -110 before prepare, -111 for state 0, above the top or with no valid perf table (nothing written then). */
+int agx16_session_set_pstate(struct agx16_session *s, uint32_t state);
+/* The published selectors (sel[3], hundredths of a state) and the state the GPU runs at (*live: sgx +
+ * AGX16_SGX_PSTATE_LIVE, low 4 bits, through ops->rd32). Returns
+ *    0     live read, a row of the perf table (0 .. perf.count - 1);
+ *    1     live not read: the session is not ready (never reached READY, or a failure since cleared ready);
+ *    2     live not a row of the table: the register read above the top (a GPU that is off may read all ones),
+ *          or there is no valid perf table to name it by (then the register is not read);
+ *    -110  before prepare (no selectors either).
+ * live is AGX16_PSTATE_UNKNOWN unless the call returns 0. The register is read only while ready is set, and ready
+ * only says that the firmware came up and has not failed since: whether the GPU is powered now is the caller's
+ * to check (a GPU MMIO read of a powered-down block can take the whole SoC down). Callers check their power domain
+ * first, or clear ready whenever they cannot vouch for it. */
+#define AGX16_PSTATE_UNKNOWN 0xffffffffu
+int agx16_session_read_pstate(struct agx16_session *s, uint32_t *live, uint32_t sel[3]);
 
 /* agx16's own RTKit client (used when the platform leaves fw_boot NULL). */
 int agx16_rtkit_boot(struct agx16_session *s);

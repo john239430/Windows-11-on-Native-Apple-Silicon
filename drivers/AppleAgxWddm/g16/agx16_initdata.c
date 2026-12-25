@@ -3,7 +3,8 @@
  * G16 25G83 InitData: object inventory, T8132 register map, DVFS rows, host-window layout and the
  * byte encoder. Port of aurora-silicon/linux g16/fw/initdata.rs encode_for(V25G83),
  * g16/initdata.rs build() and g16/board/data.rs (GPL-2.0-only OR MIT, used under MIT), matching
- * tools/g16_initdata.py byte for byte.
+ * tools/g16_initdata.py byte for byte except for the three firmware progress watchdogs in globals_fixed
+ * (agx16/tests/compare.py lists that departure).
  */
 #include "agx16.h"
 
@@ -48,13 +49,18 @@ const struct agx16_loader agx16_loaders[AGX16_LOADER_COUNT] = {
 #define PAGE AGX16_PAGE
 #define ROUND_PAGE(x) (((x) + PAGE - 1) & ~(PAGE - 1))
 
+/* 0x998, 0x99c and 0x9a0 are the firmware's progress-check intervals (ms) for 3D (DM1), TA (DM0) and compute; it
+ * kills a pass that makes no progress for two of them. aurora (and tools/g16_initdata.py) use 40/10/250, which kill
+ * passes after 80/20/500 ms; Glass #168 (5982de2d) measured real 3D passes of 81-87 ms and TA passes of 22 ms and
+ * raised G16G to 1500/1000/1500 at 26B123's 0x99c/0x9a0/0x9a4, which are 0x998/0x99c/0x9a0 on 25G83. 0x9c8/0x9cc
+ * stay aurora's 750/800. agx16_session_poll's host timeout (AGX16_JOB_TIMEOUT_US, 5 s) outlasts the 3 s kill. */
 static const struct {
    uint32_t at, value;
 } globals_fixed[] = {
-   {0x78, 1}, {0xe28, 3}, {0x24, 3000}, {0x998, 40}, {0x99c, 10}, {0x9a0, 250},
+   {0x78, 1}, {0xe28, 3}, {0x24, 3000}, {0x998, 1500}, {0x99c, 1000}, {0x9a0, 1500},
    {0x9b8, 2}, {0x9bc, 40}, {0x9c0, 5}, {0x9c8, 750}, {0x9cc, 800},
 };
-static const uint32_t pstate_selectors[] = {0x88, 0x8c, 0x98};
+static const uint32_t pstate_selectors[] = {AGX16_GLOBALS_PSTATE0, AGX16_GLOBALS_PSTATE1, AGX16_GLOBALS_PSTATE2};
 static const uint32_t power_fixed_u32[] = {4, 8, 0x10, 0x14, 0x2c, 0x30};
 static const uint32_t power_ceiling_u32[] = {
    0x9f0, 0x9f4, 0xa38, 0xaa8, 0xaac, 0xaf0, 0xb78, 0xb7c, 0xb80, 0xbc0, 0x22b0, 0x22b4, 0x22f8,
@@ -323,7 +329,7 @@ int agx16_initdata_encode(uint8_t *const o[AGX16_OBJECT_COUNT], const struct agx
 
    /* build(): start at S1; the tables carry the top row, the published selectors do not. */
    for (size_t k = 0; k < 3; k++)
-      agx16_put32(g, pstate_selectors[k], 100);
+      agx16_put32(g, pstate_selectors[k], 100 * AGX16_PSTATE_BOOT);
    return 0;
 }
 

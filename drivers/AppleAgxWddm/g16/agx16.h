@@ -80,6 +80,18 @@ extern const char *const agx16_object_name[AGX16_OBJECT_COUNT];
 #define AGX16_CONTROL_READY  0x14
 #define AGX16_GLOBALS_IDLE_POWER_OFF 0x30
 
+/* Performance states (aurora-silicon/linux g16/power.rs, 25G83 offsets). The firmware runs at the state the host
+ * publishes in three GLOBALS words, in hundredths of a state, busy or not. A state is a row of the perf table,
+ * 1 .. count - 1 (row 0 is off). InitData publishes AGX16_PSTATE_BOOT; agx16 changes it only when asked
+ * (agx16_session_set_pstate). The state the GPU runs at is the low 4 bits of sgx + AGX16_SGX_PSTATE_LIVE (aurora
+ * regs.rs: SGX_CORE 0xe00000, + 0x1000). */
+#define AGX16_GLOBALS_PSTATE0  0x88
+#define AGX16_GLOBALS_PSTATE1  0x8c
+#define AGX16_GLOBALS_PSTATE2  0x98
+#define AGX16_PSTATE_BOOT      1u
+#define AGX16_SGX_PSTATE_LIVE  0xe01000u
+#define AGX16_PSTATE_LIVE_MASK 0xfu
+
 /* Ring geometry. */
 #define AGX16_RING_SLOTS     256
 #define AGX16_STATE_READ     0x00
