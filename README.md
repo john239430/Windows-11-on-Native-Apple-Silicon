@@ -14,8 +14,9 @@ Windows 11 drivers for Mac computers with Apple silicon.
 > [!NOTE]
 > A fork of [aurora-silicon/Glass](https://github.com/aurora-silicon/Glass) that adds the
 > **MacBook Air 15″ (M4)**, and test builds for the other M4 Macs. Everything else is upstream Glass.
-> Last synced with upstream on December 9, 2026: MacBook Air 15″ (M5) bring-up, Thunderbolt eGPU,
-> keyboard backlight with Windows Dynamic Lighting, NPU temperature in Task Manager, WPA2-Enterprise Wi‑Fi.
+> The tables show upstream as of December 24, 2026: sleep (Modern Standby) on the MacBook Air (M5) and the 16″
+> MacBook Pro (M3 Max), external displays over USB‑C, Secure Boot with SEP attestation, the 14″ MacBook Pro (M3 Pro).
+> This fork's code last synced on December 9; the December 24 sync is being tested.
 >
 > What Aurora Silicon has for the M4 now (December 24, 2026): [targets/j715/upstream-2026-12-24.md](targets/j715/upstream-2026-12-24.md).
 
@@ -31,7 +32,7 @@ Windows 11 drivers for Mac computers with Apple silicon.
 | :--- | :-: | :-: | :-: | :-: | :-: | :-: |
 | Starts from the internal SSD | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/targets/j804/windows/README.md) | [●](targets/j715/windows/README.md) | ◐ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) |
 | All CPU cores | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AicHal) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AicHal) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/targets/j804/windows/README.md) | [●](targets/j715/windows/README.md) | ◐ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AicHal) |
-| Hyper‑V and WSL2 | [●](https://github.com/aurora-silicon/aura/tree/unified-windows) | [●](https://github.com/aurora-silicon/aura/tree/unified-windows) | ○ | ○ | ○ | ○ |
+| Hyper‑V and WSL2 | [●](https://github.com/aurora-silicon/aura/tree/unified-windows) | [●](https://github.com/aurora-silicon/aura/tree/unified-windows) | [●](https://github.com/aurora-silicon/aura/tree/unified-windows) | ○ | ○ | ○ |
 | Graphics: DirectX 12, DirectX 11, Vulkan | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/targets/j804/windows/README.md) | ◐ | ○ | ◐ |
 | Built-in display | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/targets/j804/windows/README.md) | ◐ | ◐ | ◐ |
 | Keyboard and trackpad | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/targets/j804/windows/drivers/m6input) | [●](targets/j715/windows/README.md) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) |
@@ -42,14 +43,14 @@ Windows 11 drivers for Mac computers with Apple silicon.
 | Neural Engine | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAne) | ◐ | ◐ | ○ | ○ | ○ |
 | Video encode and decode | ◐ | ◐ | ◐ | ○ | ○ | ○ |
 | Battery | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | ◐ | ◐ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) |
-| Keyboard backlight | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleKbdBacklight) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleKbdBacklight) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleKbdBacklight) | ○ | [◐](targets/j715/README.md) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleKbdBacklight) |
+| Keyboard backlight | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleKbdBacklight) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleKbdBacklight) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleKbdBacklight) | [◐](targets/j715/README.md) | ○ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleKbdBacklight) |
 | Sensors, fans and lid | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcSensors) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcSensors) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcGpio) | ○ | ○ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmc) |
 | CPU speed control | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCpuFreqPep) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCpuFreqPep) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCpuFreqPep) | ◐ | ◐ | ○ |
-| USB‑C | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
-| Thunderbolt and USB4 | ◐ | ◐ | ○ | ○ | ○ | ◐ |
+| USB‑C | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleTypeC) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleTypeC) | ◐ | ◐ | ◐ | ◐ |
+| Thunderbolt and USB4 | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleUsb4) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleUsb4) | ◐ | ○ | ○ | ◐ |
 | SD card slot | — | ◐ | ◐ | — | ○ | ◐ |
-| Speakers and microphones | ○ | ○ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAopAudio) | ○ | ○ | ○ |
-| Sleep | ○ | ○ | ○ | ○ | ○ | ○ |
+| Speakers and microphones | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAopAudio) | ○ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAopAudio) | ○ | ○ | ○ |
+| Sleep | ◐ | ◐ | ○ | ○ | ○ | ○ |
 | Starts without test signing | ○ | ○ | ○ | ○ | ○ | ○ |
 
 Click a ● to get that driver. On the MacBook Air 15″ (M4), Wi‑Fi and Bluetooth are downloads
@@ -76,15 +77,15 @@ Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac
 
 | Mac | Windows 11 | SSD | Graphics | Display | Keyboard and trackpad | Wi‑Fi | Bluetooth | Camera | Speakers and mics | Battery | Sleep |
 | :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| MacBook Air (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Air (M1, 2020) | In progress · upstream Glass | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSpi3Diag) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleBcmWifi) | ○ | ○ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMcaAudio) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | ○ |
 | MacBook Air 13″ (M2, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Air 15″ (M2, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
-| MacBook Air 13″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Air 13″ (M3, 2024) | In progress · upstream Glass | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | ○ | ◐ | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) |  |  |  |  |  |  |
 | MacBook Air 15″ (M3, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Air 13″ (M4, 2025) | Ready to test · [help test](targets/m4/README.md) |  |  |  |  |  |  |  |  |  |  |
 | MacBook Air 15″ (M4, 2025) | In progress · [this fork](targets/j715/README.md) | [●](targets/j715/windows/README.md) | ◐ | ◐ | [●](targets/j715/windows/README.md) | [●](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/releases/download/j715-drivers-2026.12.07/bcm4388wcx-j715-1.0.0.22.zip) | [●](https://github.com/john239430/Windows-11-on-Native-Apple-Silicon/releases/download/j715-drivers-2026.12.07/bcm4388bt-j715-1.0.0.6.zip) | ○ | ○ | ◐ | ○ |
-| MacBook Air 13″ (M5, 2026) | Works | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriWifi) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriBluetooth) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleIsp) | ○ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | ○ |
-| MacBook Air 15″ (M5, 2026) | In progress · upstream Glass |  |  | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriWifi) | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriBluetooth) |  |  |  |  |
+| MacBook Air 13″ (M5, 2026) | Works | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriWifi) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriBluetooth) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleIsp) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAopAudio) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | ◐ |
+| MacBook Air 15″ (M5, 2026) | Works | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriWifi) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleCentauriBluetooth) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleIsp) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAopAudio) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | ◐ |
 
 </details>
 
@@ -96,7 +97,7 @@ Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac
 | MacBook Pro 13″ (M1, 2020) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 14″ (M1 Pro, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 14″ (M1 Max, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
-| MacBook Pro 16″ (M1 Pro, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 16″ (M1 Pro, 2021) | In progress · upstream Glass | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleDisplay) | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSpi3Diag) | [◐](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleBcmWifi) |  |  |  |  |  |
 | MacBook Pro 16″ (M1 Max, 2021) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 13″ (M2, 2022) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 14″ (M2 Pro, 2023) | In progress | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | ◐ | ◐ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | ◐ | ◐ | ○ | ○ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) | ○ |
@@ -104,7 +105,7 @@ Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac
 | MacBook Pro 16″ (M2 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 16″ (M2 Max, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 14″ (M3, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
-| MacBook Pro 14″ (M3 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M3 Pro, 2023) | Works | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleAgxWddm) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleBcmWifi) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleBcmBluetooth) |  | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMcaAudio) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleSmcBattery) |  |
 | MacBook Pro 14″ (M3 Max, 14‑core CPU, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 14″ (M3 Max, 16‑core CPU, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 16″ (M3 Pro, 2023) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
@@ -115,7 +116,7 @@ Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac
 | MacBook Pro 14″ (M4 Max, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 16″ (M4 Pro, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 16″ (M4 Max, 2024) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
-| MacBook Pro 14″ (M5, 2025) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
+| MacBook Pro 14″ (M5, 2025) | In progress · upstream Glass | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleNvme) | ◐ | ◐ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleBcmWifi) | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleBcmBluetooth) |  |  |  |  |
 | MacBook Pro 14″ (M5 Pro) | In progress | ◐ | ○ | ◐ | [●](https://github.com/aurora-silicon/Glass/tree/unified-windows/drivers/AppleMtpHid) | ○ | ○ | ○ | ○ | ◐ | ○ |
 | MacBook Pro 14″ (M5 Max) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
 | MacBook Pro 16″ (M5 Pro) | <img src="docs/badges/not-tested.png" alt="Not tested yet" height="44"> |  |  |  |  |  |  |  |  |  |  |
@@ -180,21 +181,18 @@ Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac
 <summary><strong>Repositories and branches</strong></summary>
 
 > [!IMPORTANT]
-> **For contributors & coding agents:** All active Windows-on-Apple-Silicon work
-> across the Aurora Silicon organization lives on the **`unified-windows`**
-> branch. Legacy per-board branches (`j813-windows`, `j516c-windows`,
-> `j804-windows`) have been merged into `unified-windows` and retired.
->
-> Do **not** inspect `aura`'s `main` or `mesa`'s `aurora-wip` when working on
-> Windows — those branches track the Linux stack.
+> Windows work across Aurora Silicon lives on the **`unified-windows`** branch. The old per-board
+> branches (`j813-windows`, `j516c-windows`, `j804-windows`) are merged and retired. `aura`'s `main`,
+> `mesa`'s `aurora-wip` and `speakerguardd`'s `main` track the Linux stack.
 
 | Repository | Windows Branch | Role in the Stack |
 | :--- | :--- | :--- |
-| [`aurora-silicon/Glass`](https://github.com/aurora-silicon/Glass/tree/unified-windows) *(this repo)* | **`unified-windows`** *(default)* | Windows 11 ARM64 kernel drivers, `AicHal`, **Borealis Drivers** (GPU KMD/UMDs), companion apps, and host test suites |
-| [`aurora-silicon/aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) | **`unified-windows`** | EL2 bootloader, Windows hypervisor (NV2 / vGIC / handoff), and USB development proxy |
-| [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** | Project Mu UEFI firmware and per-Mac ACPI / CSRT / MADT / SMBIOS publication |
-| [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | **Borealis** user-mode GPU drivers: Vulkan 1.4 ICD (`vulkan_asahi.dll`), native ARM64X Direct3D 12 (`AuroraD3D12.dll`), `AuroraD3D11`, and OpenGL |
-| [`aurora-silicon/aurora-installer`](https://github.com/aurora-silicon/aurora-installer) | **`main`** | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\`) for Windows & Linux |
+| [`aurora-silicon/Glass`](https://github.com/aurora-silicon/Glass/tree/unified-windows) *(this repo)* | **`unified-windows`** | Windows 11 ARM64 kernel drivers, `AicHal`, Borealis GPU KMD/UMD, companion apps, and host test suites |
+| [`aurora-silicon/aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) | **`unified-windows`** | EL2 bootloader and Windows hypervisor (`FEAT_NV2`, M1 `SW-vEL2`, vGIC / GICv2m, hardware handoff, USB proxy) |
+| [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** | Project Mu UEFI firmware, AuroraBios setup/NVRAM/USB boot, AuroraCSM (x86/x86_64 CSM), and per-Mac ACPI tables |
+| [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | Borealis user-mode GPU drivers: Vulkan 1.4 (`vulkan_asahi.dll`), ARM64X D3D12 (`AuroraD3D12.dll`), D3D11, and OpenGL |
+| [`aurora-silicon/speakerguardd`](https://github.com/aurora-silicon/speakerguardd/tree/unified-windows) | **`unified-windows`** | Speaker protection & voicing engine (`sgv2-core`, `aurora-speaker-tuning`, Windows Audio APO `sgv2_apo.dll`, and `speakerguardd.exe` lease supervisor) |
+| [`aurora-silicon/aurora-installer`](https://github.com/aurora-silicon/aurora-installer) | **`main`** | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\`) for Windows and Linux |
 | [`john239430/aura`](https://github.com/john239430/aura/tree/m4-windows) *(this fork's)* | **`m4-windows`** | The M4 Macs' hypervisor: native launch from the SSD, emulated NVMe, USB keyboard and Precision Touchpad (fitted to each trackpad), Wi-Fi/BT handoff, CPU clocks, battery |
 | [`john239430/mu`](https://github.com/john239430/mu/tree/m4-windows) *(this fork's)* | **`m4-windows`** | Mu for the six M4 Macs (`MacBookAir15M4`, `MacBookAir13M4`, `MacBookPro14M4`, `iMac24M4`, `iMac24M4TwoPort`, `MacMini2024`) |
 
@@ -205,6 +203,7 @@ git clone -b unified-windows https://github.com/aurora-silicon/Glass.git
 git clone -b unified-windows https://github.com/aurora-silicon/aura.git
 git clone -b unified-windows https://github.com/aurora-silicon/mu.git
 git clone -b unified-windows https://github.com/aurora-silicon/mesa.git
+git clone -b unified-windows https://github.com/aurora-silicon/speakerguardd.git
 git clone -b main            https://github.com/aurora-silicon/aurora-installer.git
 ```
 
@@ -213,18 +212,21 @@ git clone -b main            https://github.com/aurora-silicon/aurora-installer.
 <details>
 <summary><strong>Highlights and benchmarks</strong></summary>
 
-- **Borealis GPU Drivers (Native D3D12 / D3D11 / Vulkan 1.4):** *Borealis* is the codename for our Apple Silicon GPU driver family — pairing the unified WDDM kernel driver (`AppleAgxWddm`) with Mesa's Borealis user-mode drivers (`AuroraD3D12.dll` ARM64X for both native ARM64 and x64/ARM64EC Prism apps, `AuroraD3D11`, and Vulkan 1.4 `vulkan_asahi.dll`), delivering hardware-accelerated DWM, AppContainer UWP/WinUI3 apps (Start Menu, Store, Settings), hardware cursor, and **120 Hz ProMotion HDR** on M3 Max and M6.
-- **Windows Hyper-V & WSL2 (`FEAT_NV2` + Emulated GICv3 / GICv2m):** Hardware-verified nested virtualization (`HypervisorPresent=True`) on M5 (`j813`), M3 Max (`j516c`), and M6 (`j804`) via Aura EL2 `FEAT_NV2` and emulated GICv3, with GICv2m PCIe MSI on `T6031`/`T8152` so PCIe Wi-Fi, Bluetooth, and GL9755 SDXC operate alongside Hyper-V, plus a persistent AuroraBios Virtualization toggle with EL1 `AicHal` fallback.
-- **Force Touch Haptic Trackpad, Palm Rejection & `AuroraControl`:** `AppleMtpHid` (`0.2.9.0`) on M3 Max / M5 and `m6input` (`0.2.0.0`) on M6 expose a native Windows 11 Haptic Precision Touchpad (`Pad Type = 1`, `feedbackSupported=1`, `clickForceSupported=1` in Windows Settings → Touchpad), host-driven Apple Taptic Engine Force Touch (Light/Medium/Firm click weight, Quiet Click, Stage 2 Force Click detent), and unified palm rejection + keyboard disable-while-typing (DWT). `AuroraControl` provides a native ARM64 control panel synced bidirectionally with Windows Settings (via `AppleMtpHid` IOCTL or `m6input` HID vendor TLC) alongside keyboard backlight, SMC thermals/power, CPU DVFS, fan control, and 80% battery charge limit.
-- **Daily-Driver Platform Stack:** Async internal NVMe (`AppleNvme`), Wi-Fi & Bluetooth (`AppleCentauri*` N1 and `AppleBcm*` Jura), FaceTime HD Camera (`AppleIsp` + Media Foundation), Audio (`AppleAopAudio` internal mics, 3.5mm jack, and thermally protected speakers on M6), Neural Engine (`AppleAne` MCDM/DXCore), Battery, Keyboard Backlight, SMC/AOP WinRT Sensors & Fan Control, Dynamic CPU DVFS + Thermal Ladder (`AppleCpuFreqPep` / ACPI CPPC v3), and Hardware TSO (`AppleTso`).
-- **MIT-Licensed & Testable Without a Mac or WDK:** All Glass drivers (including Borealis GPU drivers) are MIT-licensed. **47 portable C11 host test suites** build and run with `-Wall -Wextra -Wpedantic -Werror` and ASan/UBSan directly on Linux or macOS (`tools/driver test all`).
+- **Borealis GPU Stack & Universal PMP:** Unified WDDM driver (`AppleAgxWddm`), universal M1–M6 Power Management Processor (`ApplePmp` `1.0.8.0`), and Mesa Borealis (Vulkan 1.4, ARM64X D3D12, D3D11, OpenGL) — hardware DWM, AppContainer/UWP apps, **120 Hz ProMotion HDR**, Mesh Shaders + Ray Query, G15C hardware `SOFT_FAULTS` & Gen9 depth compression, WDDM 2.4 Task Manager GPU temperature, and USB-C DP Alt-Mode external displays (`AppleDisplayExt` + `AppleDisplayExtIdd`).
+- **Unified M-Series Deep Sleep (S0ix & S4):** Unified M1–M6 Modern Standby coordinator (`AppleCpuFreqPep` + Aura `HV_HVC_AURASLP` + SLC ways-off / retained-multicast + cluster power-gating + zero standby spin loops + HID lid/power buttons + keyboard backlight idle-off) and S4 hibernation — hardware-verified across consecutive S0ix cycles on `j813` (`10.63 W → 3.70 W`, `−65%`) and `j516c` (`26.46 W → 11.27 W`), plus S4 hibernate/resume on `j516c`.
+- **UEFI Secure Boot, Measured Boot & SEP Attestation:** Full Secure Boot (with AuroraBios toggle & CSM lockout policy) and Measured Boot across `aura`/`mu`, paired with Glass's universal read-only `AppleSepAttest` (`ACPI\AURASEC0`) driver and `aurora-attest` CLI collector.
+- **Hyper-V & WSL2:** Nested virtualization on M3/M5/M6 (`FEAT_NV2`) and **M1 (`SW-vEL2`)** with emulated GICv3 / GICv2m PCIe MSI and a persistent AuroraBios toggle.
+- **AuroraBios & AuroraCSM:** Native HiDPI UEFI setup with ESP NVRAM, USB/PXE boot, and an x86/x86_64 BIOS & UEFI CSM powered by an AArch64 hardware-TSO JIT.
+- **Haptic Force Touch & `AuroraControl`:** Native Windows 11 Haptic Precision Touchpad, Taptic Engine Force Touch, palm rejection, Fn/Globe HID TLC, and a companion control panel for trackpad, backlight, fans, thermals, DVFS, and 80% charge limit.
+- **Daily-Driver I/O:** Async NVMe (with per-partition LBA fence), Wi-Fi 6/7 (up to **400+ Mbps**) & Bluetooth, **40 Gbps USB4/TBIP Ethernet** & Thunderbolt eGPU ReBAR, protected speaker audio (`AppleAopAudio` / `AppleMcaAudio` + `speakerguardd` v2), GL9755 SD card reader (`AppleSdHost`), FaceTime camera, Neural Engine, ADT-capped DVFS, and hardware TSO.
+- **MIT-Licensed & Host-Testable:** All Glass drivers are MIT-licensed, with **47 portable C11 host test suites** (`tools/driver test all`) runnable on Linux or macOS without a Mac or WDK.
 
-#### Verified Windows 11 ARM64 Benchmarks (Geekbench 7)
+#### Verified Windows 11 ARM64 benchmarks
 
-| Mac Model | Board / SoC | Geekbench 7 CPU (SC / MC) | Geekbench 7 GPU (Vulkan) |
-| :--- | :--- | :--- | :--- |
-| **MacBook Pro 16" (M3 Max, 16C / G15C)** | `j516c` / `T6031` | **2,348 SC / 22,349 MC** (`90.5%` of macOS, `9.52×` scaling) — [result](https://browser.geekbench.com/v7/cpu/1038053) | **72,860** — [result](https://browser.geekbench.com/v7/gpu/475434) |
-| **MacBook Air 13" (M5, 10C / G17G)** | `j813` / `T8142` | **2,958 SC / 11,907 MC** — [result](https://browser.geekbench.com/v7/cpu/1038891) | **33,231** — [result](https://browser.geekbench.com/v7/gpu/475641) |
+| Mac Model | Board / SoC | Geekbench 7 CPU (SC / MC) | Geekbench 7 GPU (Vulkan) | GravityMark 1.89 Vulkan (`2560×1440`, 200k) |
+| :--- | :--- | :--- | :--- | :--- |
+| **MacBook Pro 16" (M3 Max, 16C / 40c G15C)** | `j516c` / `T6031` | **2,348 / 22,349** (`90.5%` of macOS, `9.52×` scaling) — [result](https://browser.geekbench.com/v7/cpu/1038053) | **109,188** (`108.6%` of macOS OpenCL, `109.2%` of RTX 4060) — [result](https://browser.geekbench.com/v7/gpu/515513) | **16,934** (**101.4 FPS**, Scene 3 `118.1 FPS`; `13.30 TFLOPS FP32` / `355.5 GB/s`) |
+| **MacBook Air 13" (M5, 10C / 10c G17G)** | `j813` / `T8142` | **2,958 / 11,907** — [result](https://browser.geekbench.com/v7/cpu/1038891) | **44,295** (`~110.7%` of macOS M5 Metal) — [result](https://browser.geekbench.com/v7/gpu/515521) | **9,242** (**55.3 FPS**, `90.2%` of macOS M5 Air Metal) |
 
 </details>
 
