@@ -135,11 +135,16 @@ static void asc_write64(void *opaque, uint32_t offset, uint64_t value)
 }
 
 static const struct ntasi_asc_ops asc_ops = {
-    .cpu_read32 = asc_read32,
-    .cpu_write32 = asc_write32,
-    .mailbox_read32 = asc_read32,
-    .mailbox_read64 = asc_read64,
-    .mailbox_write64 = asc_write64,
+    asc_read32,
+    asc_write32,
+    asc_read32,
+    asc_read64,
+    asc_write64,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
 };
 
 static int rtkit_allocate_pages(

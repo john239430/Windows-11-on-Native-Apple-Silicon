@@ -272,6 +272,50 @@ AppleDartRead32(
     return 0;
 }
 
+static int
+AppleDartWrite32(
+    void *Context,
+    uint32_t Offset,
+    uint32_t Value
+    )
+{
+    PAPPLE_DART_DEVICE_CONTEXT context =
+        (PAPPLE_DART_DEVICE_CONTEXT)Context;
+
+    if (context == NULL || context->Dart.Base == NULL ||
+        Offset > context->Dart.Length - sizeof(ULONG))
+        return -1;
+    WRITE_REGISTER_ULONG((PULONG)(context->Dart.Base + Offset), Value);
+    return 0;
+}
+
+static int
+AppleDartBarrier(
+    void *Context
+    )
+{
+    UNREFERENCED_PARAMETER(Context);
+    KeMemoryBarrier();
+    return 0;
+}
+
+static int
+AppleDartResumeT8110WriteIsPermitted(
+    uint32_t Offset,
+    uint32_t Value
+    )
+{
+    if (Offset == NTASI_DART_T8110_TLB_COMMAND_OFFSET)
+        return Value == NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1;
+    if (Offset == NTASI_DART_T8110_TTBR_SID1_OFFSET)
+        return (Value & ~NTASI_DART_T8110_TTBR_ADDRESS_MASK) == NTASI_DART_T8110_TTBR_VALID;
+    if (Offset == NTASI_DART_T8110_TCR_SID1_OFFSET)
+        return Value == NTASI_DART_T8110_TCR_TRANSLATE_ENABLE;
+    if (Offset == NTASI_DART_T8110_STREAM_ENABLE_OFFSET)
+        return Value == NTASI_DART_T8110_STREAM_SID1_MASK;
+    return 0;
+}
+
 /*
  * Register writes are intentionally absent from this inventory-only stage.
  * The domain sequencer owns the exact T8110 ordering, readback, timeout, and
@@ -840,6 +884,8 @@ DriverEntry(
                            &config, WDF_NO_HANDLE);
 }
 
+static VOID AppleDartEnsureHardwareRestored(PVOID Context);
+
 NTSTATUS
 AppleDartEvtDeviceAdd(
     WDFDRIVER Driver,
@@ -857,6 +903,7 @@ AppleDartEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = AppleDartEvtPrepareHardware;
     callbacks.EvtDeviceReleaseHardware = AppleDartEvtReleaseHardware;
+    callbacks.EvtDeviceD0Entry = AppleDartEvtD0Entry;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
@@ -890,6 +937,8 @@ AppleDartEvtDeviceAdd(
                  status);
         return status;
     }
+    AppleDartClientServerSetHardwareRestoreCallback(
+        &context->ClientServer, AppleDartEnsureHardwareRestored, context);
 
     return STATUS_SUCCESS;
 }
@@ -1222,6 +1271,78 @@ Exit:
     context->StartTelemetry.terminal_status = (int32_t)status;
     AppleDartPublishTelemetry(context, TRUE);
     return status;
+}
+
+static VOID
+AppleDartEnsureHardwareRestored(PVOID Context)
+{
+    PAPPLE_DART_DEVICE_CONTEXT context = (PAPPLE_DART_DEVICE_CONTEXT)Context;
+    struct ntasi_dart_t8110_io io = { 0 };
+    enum ntasi_dart_variant variant;
+    ntasi_dart_write_permitted_fn permit;
+    int restored = 0;
+    int rc;
+
+    if (context == NULL || !context->HardwareReady ||
+        context->Dart.Base == NULL ||
+        context->PageTables.PhysicalBase.QuadPart == 0) {
+        return;
+    }
+
+    variant = (context->DartParams == &ntasi_dart_params_t8020 ||
+               context->DartParams == &ntasi_dart_params_t6000)
+                  ? NTASI_DART_VARIANT_T8020
+                  : NTASI_DART_VARIANT_T8110;
+    permit = (variant == NTASI_DART_VARIANT_T8110)
+                 ? AppleDartResumeT8110WriteIsPermitted
+                 : NULL;
+
+    io.context = context;
+    io.read32 = AppleDartRead32;
+    io.write32 = AppleDartWrite32;
+    io.barrier = AppleDartBarrier;
+
+    rc = ntasi_dart_resume_restore(
+        variant,
+        &io,
+        NTASI_DART_WIRELESS_SID,
+        (uint64_t)context->PageTables.PhysicalBase.QuadPart,
+        1000u,
+        permit,
+        &restored);
+    if (rc != NTASI_DART_T8110_DOMAIN_OK) {
+        DART_LOG(DPFLTR_ERROR_LEVEL,
+                 "S4/D3 restore: variant=%u SID-%u failed rc=%d\n",
+                 (ULONG)variant, NTASI_DART_WIRELESS_SID, rc);
+    } else if (restored != 0) {
+        DART_LOG(DPFLTR_INFO_LEVEL,
+                 "S4/D3 restore: restored variant=%u SID-%u L1=0x%llx\n",
+                 (ULONG)variant, NTASI_DART_WIRELESS_SID,
+                 (unsigned long long)context->PageTables.PhysicalBase.QuadPart);
+    }
+}
+
+NTSTATUS
+AppleDartEvtD0Entry(
+    WDFDEVICE Device,
+    WDF_POWER_DEVICE_STATE PreviousState
+    )
+{
+    PAPPLE_DART_DEVICE_CONTEXT context = AppleDartGetContext(Device);
+
+    /* On S4 hibernate / cold D3 resume, hardware DART registers reset to 0 and
+     * m1n1 re-initializes the carved-out L1[16]/ClientL2 pages. Route through
+     * AppleDartClientServerRestoreL1 so DART MMIO and L1/L2 recovery are
+     * serialized under Server->Lock against concurrent PCIe client IOCTLs. */
+    if (PreviousState == WdfPowerDeviceD3 && context != NULL &&
+        context->HardwareReady) {
+        if (context->ClientServer.Ready) {
+            (VOID)AppleDartClientServerRestoreL1(&context->ClientServer);
+        } else {
+            AppleDartEnsureHardwareRestored(context);
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS

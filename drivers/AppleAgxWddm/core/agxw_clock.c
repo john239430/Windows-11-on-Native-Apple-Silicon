@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "agxw_clock.h"
+#include "agxw_contract.h"
 
 #include <stddef.h>
 
@@ -41,7 +42,7 @@ int agxw_clock_calibrate_t6020(
 
     if (calibration == NULL)
         return AGXW_CLOCK_ERR_ARGUMENT;
-    if (node_ordinal != 0u || engine_ordinal != 0u)
+    if (node_ordinal >= AGXW_NODE_COUNT || engine_ordinal != 0u)
         return AGXW_CLOCK_ERR_TOPOLOGY;
     if (qpc_after < qpc_before)
         return AGXW_CLOCK_ERR_CPU_COUNTER;

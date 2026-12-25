@@ -984,6 +984,7 @@ static HRESULT tritonCreateDeviceAllowed(D3D10DDI_HADAPTER hAdapter,
     p->hRTDevice    = pArgs->hRTDevice;
     p->uIfVersion   = pArgs->Interface;
     p->pAdapter     = pAdapter;
+    p->GpuGeneration = tritonAdapterGpuGeneration(pAdapter);
     if (!pArgs->pKTCallbacks) return E_INVALIDARG;
     p->KTCallbacks  = *pArgs->pKTCallbacks;
     p->pDev1          = NULL;
@@ -1195,6 +1196,13 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     gate = tritonFirstDrawGate();
     if (!gate)
         return DXGI_ERROR_UNSUPPORTED;
+    {
+        const unsigned generation = tritonAdapterGpuGeneration(
+            (PTRITON_ADAPTER)hAdapter.pDrvPrivate);
+
+        if (generation != 0u && generation < 13u)
+            tritonFdBridgeOff(generation);
+    }
     hr = tritonCreateDeviceAllowed(hAdapter, pArgs, gate == 2);
     tritonFdLog("CreateDevice: hr=0x%08lx interface=0x%08x", (unsigned long)hr,
                 pArgs ? (unsigned)pArgs->Interface : 0u);

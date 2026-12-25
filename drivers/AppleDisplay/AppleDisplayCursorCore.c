@@ -67,6 +67,218 @@ int asi_disp_cursor_copy_argb(
     return ASI_DISP_CURSOR_OK;
 }
 
+static void asi_disp_cursor_outline_inverted(
+    uint8_t *target,
+    const uint64_t invert_rows[ASI_DISP_CURSOR_MAX_HEIGHT],
+    uint32_t width, uint32_t height)
+{
+    uint32_t row;
+    uint32_t col;
+
+    for (row = 0; row < height; row++) {
+        uint64_t bits = invert_rows[row];
+        if (bits == 0u)
+            continue;
+        for (col = 0; col < width; col++) {
+            int dr;
+            int dc;
+
+            if ((bits & (1ULL << col)) == 0u)
+                continue;
+            for (dr = -1; dr <= 1; dr++) {
+                for (dc = -1; dc <= 1; dc++) {
+                    int nr = (int)row + dr;
+                    int nc = (int)col + dc;
+                    size_t off;
+                    uint32_t existing;
+
+                    if (nr < 0 || nc < 0 ||
+                        (uint32_t)nr >= height || (uint32_t)nc >= width)
+                        continue;
+                    off = (size_t)(ASI_DISP_CURSOR_SURFACE_PADDING + (uint32_t)nr) *
+                              ASI_DISP_CURSOR_SURFACE_STRIDE +
+                          (size_t)(ASI_DISP_CURSOR_SURFACE_PADDING + (uint32_t)nc) *
+                              ASI_DISP_CURSOR_BYTES_PER_PIXEL;
+                    memcpy(&existing, target + off, sizeof(existing));
+                    if (existing == 0u) {
+                        uint32_t white = 0xFFFFFFFFu;
+                        memcpy(target + off, &white, sizeof(white));
+                    }
+                }
+            }
+        }
+    }
+}
+
+int asi_disp_cursor_copy_monochrome(
+    const void *pixels, uint32_t width, uint32_t height, uint32_t pitch,
+    uint32_t x_hot, uint32_t y_hot, void *dst, size_t dst_capacity,
+    struct asi_disp_cursor_shape *out_shape)
+{
+    const uint8_t *and_plane = (const uint8_t *)pixels;
+    const uint8_t *xor_plane;
+    uint8_t *target = (uint8_t *)dst;
+    uint64_t invert_rows[ASI_DISP_CURSOR_MAX_HEIGHT];
+    uint32_t min_pitch;
+    uint32_t row;
+    uint32_t col;
+    bool has_invert = false;
+
+    if (pixels == NULL || dst == NULL || out_shape == NULL)
+        return ASI_DISP_CURSOR_ERR_ARGUMENT;
+    if (width == 0 || height == 0 ||
+        width > ASI_DISP_CURSOR_MAX_WIDTH ||
+        height > ASI_DISP_CURSOR_MAX_HEIGHT ||
+        x_hot >= width || y_hot >= height) {
+        return ASI_DISP_CURSOR_ERR_RANGE;
+    }
+    min_pitch = (width + 7u) / 8u;
+    if (pitch < min_pitch || dst_capacity < ASI_DISP_CURSOR_BUFFER_SIZE)
+        return ASI_DISP_CURSOR_ERR_RANGE;
+
+    xor_plane = and_plane + (size_t)height * pitch;
+    memset(target, 0, ASI_DISP_CURSOR_BUFFER_SIZE);
+    memset(invert_rows, 0, sizeof(invert_rows));
+
+    for (row = 0; row < height; row++) {
+        const uint8_t *and_row = and_plane + (size_t)row * pitch;
+        const uint8_t *xor_row = xor_plane + (size_t)row * pitch;
+        size_t dst_row_off =
+            (size_t)(ASI_DISP_CURSOR_SURFACE_PADDING + row) *
+                ASI_DISP_CURSOR_SURFACE_STRIDE +
+            (size_t)ASI_DISP_CURSOR_SURFACE_PADDING *
+                ASI_DISP_CURSOR_BYTES_PER_PIXEL;
+        for (col = 0; col < width; col++) {
+            uint8_t bit = (uint8_t)(0x80u >> (col & 7u));
+            uint8_t a = (and_row[col >> 3] & bit) != 0u ? 1u : 0u;
+            uint8_t x = (xor_row[col >> 3] & bit) != 0u ? 1u : 0u;
+            uint32_t px = 0u;
+
+            if (a == 0u && x == 0u) {
+                px = 0xFF000000u;
+            } else if (a == 0u && x != 0u) {
+                px = 0xFFFFFFFFu;
+            } else if (a != 0u && x != 0u) {
+                px = 0xFF000000u;
+                invert_rows[row] |= (1ULL << col);
+                has_invert = true;
+            }
+            if (px != 0u) {
+                memcpy(target + dst_row_off +
+                           (size_t)col * ASI_DISP_CURSOR_BYTES_PER_PIXEL,
+                       &px, sizeof(px));
+            }
+        }
+    }
+    if (has_invert)
+        asi_disp_cursor_outline_inverted(target, invert_rows, width, height);
+
+    out_shape->width = width;
+    out_shape->height = height;
+    out_shape->stride = ASI_DISP_CURSOR_SURFACE_STRIDE;
+    out_shape->surface_width = ASI_DISP_CURSOR_SURFACE_WIDTH;
+    out_shape->surface_height = ASI_DISP_CURSOR_SURFACE_HEIGHT;
+    out_shape->origin_x = ASI_DISP_CURSOR_SURFACE_PADDING;
+    out_shape->origin_y = ASI_DISP_CURSOR_SURFACE_PADDING;
+    out_shape->x_hot = x_hot;
+    out_shape->y_hot = y_hot;
+    return ASI_DISP_CURSOR_OK;
+}
+
+int asi_disp_cursor_copy_masked_color(
+    const void *pixels, uint32_t width, uint32_t height, uint32_t pitch,
+    uint32_t x_hot, uint32_t y_hot, void *dst, size_t dst_capacity,
+    struct asi_disp_cursor_shape *out_shape)
+{
+    const uint8_t *source = (const uint8_t *)pixels;
+    uint8_t *target = (uint8_t *)dst;
+    uint64_t invert_rows[ASI_DISP_CURSOR_MAX_HEIGHT];
+    uint32_t row_bytes;
+    uint32_t row;
+    uint32_t col;
+    bool has_invert = false;
+
+    if (pixels == NULL || dst == NULL || out_shape == NULL)
+        return ASI_DISP_CURSOR_ERR_ARGUMENT;
+    if (width == 0 || height == 0 ||
+        width > ASI_DISP_CURSOR_MAX_WIDTH ||
+        height > ASI_DISP_CURSOR_MAX_HEIGHT ||
+        x_hot >= width || y_hot >= height) {
+        return ASI_DISP_CURSOR_ERR_RANGE;
+    }
+    row_bytes = width * ASI_DISP_CURSOR_BYTES_PER_PIXEL;
+    if (pitch < row_bytes || dst_capacity < ASI_DISP_CURSOR_BUFFER_SIZE)
+        return ASI_DISP_CURSOR_ERR_RANGE;
+
+    memset(target, 0, ASI_DISP_CURSOR_BUFFER_SIZE);
+    memset(invert_rows, 0, sizeof(invert_rows));
+
+    for (row = 0; row < height; row++) {
+        const uint8_t *src_row = source + (size_t)row * pitch;
+        size_t dst_row_off =
+            (size_t)(ASI_DISP_CURSOR_SURFACE_PADDING + row) *
+                ASI_DISP_CURSOR_SURFACE_STRIDE +
+            (size_t)ASI_DISP_CURSOR_SURFACE_PADDING *
+                ASI_DISP_CURSOR_BYTES_PER_PIXEL;
+        for (col = 0; col < width; col++) {
+            uint32_t raw;
+            uint32_t px = 0u;
+            uint8_t mask;
+
+            memcpy(&raw, src_row + (size_t)col * 4u, sizeof(raw));
+            mask = (uint8_t)(raw >> 24);
+            if (mask == 0u) {
+                px = (raw & 0x00FFFFFFu) | 0xFF000000u;
+            } else if ((raw & 0x00FFFFFFu) != 0u) {
+                px = 0xFF000000u;
+                invert_rows[row] |= (1ULL << col);
+                has_invert = true;
+            }
+            if (px != 0u) {
+                memcpy(target + dst_row_off +
+                           (size_t)col * ASI_DISP_CURSOR_BYTES_PER_PIXEL,
+                       &px, sizeof(px));
+            }
+        }
+    }
+    if (has_invert)
+        asi_disp_cursor_outline_inverted(target, invert_rows, width, height);
+
+    out_shape->width = width;
+    out_shape->height = height;
+    out_shape->stride = ASI_DISP_CURSOR_SURFACE_STRIDE;
+    out_shape->surface_width = ASI_DISP_CURSOR_SURFACE_WIDTH;
+    out_shape->surface_height = ASI_DISP_CURSOR_SURFACE_HEIGHT;
+    out_shape->origin_x = ASI_DISP_CURSOR_SURFACE_PADDING;
+    out_shape->origin_y = ASI_DISP_CURSOR_SURFACE_PADDING;
+    out_shape->x_hot = x_hot;
+    out_shape->y_hot = y_hot;
+    return ASI_DISP_CURSOR_OK;
+}
+
+int asi_disp_cursor_copy_shape(
+    uint32_t flags, const void *pixels, uint32_t width, uint32_t height,
+    uint32_t pitch, uint32_t x_hot, uint32_t y_hot, void *dst,
+    size_t dst_capacity, struct asi_disp_cursor_shape *out_shape)
+{
+    if (flags == ASI_DISP_CURSOR_FLAG_MONOCHROME) {
+        return asi_disp_cursor_copy_monochrome(
+            pixels, width, height, pitch, x_hot, y_hot,
+            dst, dst_capacity, out_shape);
+    }
+    if (flags == ASI_DISP_CURSOR_FLAG_COLOR) {
+        return asi_disp_cursor_copy_argb(
+            pixels, width, height, pitch, x_hot, y_hot,
+            dst, dst_capacity, out_shape);
+    }
+    if (flags == ASI_DISP_CURSOR_FLAG_MASKED_COLOR) {
+        return asi_disp_cursor_copy_masked_color(
+            pixels, width, height, pitch, x_hot, y_hot,
+            dst, dst_capacity, out_shape);
+    }
+    return ASI_DISP_CURSOR_ERR_FORMAT;
+}
+
 int asi_disp_cursor_clip(
     const struct asi_disp_cursor_shape *shape, int32_t x, int32_t y,
     uint32_t display_width, uint32_t display_height,

@@ -84,7 +84,7 @@ typedef struct mesa_j804_handoff {
     uint32_t sid0_tcr_after;
     uint32_t sid0_ttbr_after;
     uint32_t dart_enable_after;
-    uint32_t reserved;
+    uint32_t board_tag; /* 4 lowercase ASCII bytes from EL2 ADT target-type (e.g. "j815"), 0 = j804 */
 } mesa_j804_handoff_t;
 
 /* ------------------------------------------------------------------ */

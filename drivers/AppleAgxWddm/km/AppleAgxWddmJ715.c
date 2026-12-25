@@ -2,7 +2,8 @@
 /*
  * J715 (MacBook Air 15" M4, T8132, G16G, firmware 25G83): the WDDM side of the
  * boot probe, selected by AgxwStartMode 'G17B' with AgxwDiagnosticHardwareProfile
- * 3 (J715). Like the J813 probe it is one-shot per arm and once per boot, records
+ * 23 (AGXW_PROFILE_J715; 3 before upstream took 3..22). Like the J813 probe it is
+ * one-shot per arm and once per boot, records
  * what it saw in the driver key, and fails the start on purpose: no adapter is
  * published, so the display driver already on the panel keeps it. The firmware
  * session and its memory stay until reboot.

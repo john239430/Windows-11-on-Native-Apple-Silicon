@@ -72,7 +72,12 @@ int main(int argc, char **argv)
     IDXGIAdapter1 *use = NULL;
     (void)IDXGIFactory2_EnumAdapters1(factory, 0, &use);
     if (use) {
-        DXGI_ADAPTER_DESC1 ad; IDXGIAdapter1_GetDesc1(use, &ad);
+        DXGI_ADAPTER_DESC1 ad;
+        if (FAILED(IDXGIAdapter1_GetDesc1(use, &ad)) ||
+            (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            printf("FAIL: no hardware adapter\n");
+            return 1;
+        }
         printf("adapter0 %ls\n", ad.Description);
     }
 
@@ -92,14 +97,17 @@ int main(int argc, char **argv)
     hr = pD3DCompile(g_hlsl, strlen(g_hlsl), "t", NULL, NULL, "PSMain", "ps_5_0", 0, 0, &ps, &err);
     if (FAILED(hr)) { printf("PS compile hr=0x%08lx\n", (unsigned long)hr); return 3; }
     ID3D11VertexShader *vso = NULL; ID3D11PixelShader *pso = NULL;
-    ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs), NULL, &vso);
-    ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps), NULL, &pso);
+    hr = ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs), NULL, &vso);
+    if (FAILED(hr)) return 3;
+    hr = ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps), NULL, &pso);
 
+    if (FAILED(hr)) return 3;
     D3D11_BUFFER_DESC cbd = {0};
     cbd.ByteWidth = 16; cbd.Usage = D3D11_USAGE_DYNAMIC;
     cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     ID3D11Buffer *cb = NULL;
-    ID3D11Device_CreateBuffer(dev, &cbd, NULL, &cb);
+    hr = ID3D11Device_CreateBuffer(dev, &cbd, NULL, &cb);
+    if (FAILED(hr)) return 3;
 
     WNDCLASSA wc = {0};
     wc.lpfnWndProc = DefWindowProcA;
@@ -110,6 +118,7 @@ int main(int argc, char **argv)
     HWND hwnd = CreateWindowExA(0, "AuroraTriWin", "AuroraTriWin",
                                 WS_OVERLAPPEDWINDOW, 40, 40, W, H,
                                 NULL, NULL, wc.hInstance, NULL);
+    if (!hwnd) return 4;
     ShowWindow(hwnd, SW_SHOW);
 
     DXGI_SWAP_CHAIN_DESC1 d = {0};
@@ -151,6 +160,9 @@ int main(int argc, char **argv)
             float v[4] = { ang, 0, 0, 0 };
             memcpy(m.pData, v, sizeof(v));
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cb, 0);
+        } else {
+            printf("FAIL: dynamic buffer Map (frame %lld)\n", frames);
+            return 6;
         }
         const float clear[4] = { 0.125f, 0.125f, 0.25f, 1.0f };
         ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, clear);
@@ -186,5 +198,7 @@ int main(int argc, char **argv)
     printf("SUMMARY mode=%s sync=%u frames=%lld seconds=%.2f avg_fps=%.1f present_fail=%lld last=0x%08lx\n",
            blt ? "BLT" : "FLIP", sync, frames, total,
            total > 0 ? (double)frames / total : 0.0, present_fail, (unsigned long)last_fail);
+    if (!frames || present_fail || FAILED(ID3D11Device_GetDeviceRemovedReason(dev)))
+        return 7;
     return 0;
 }

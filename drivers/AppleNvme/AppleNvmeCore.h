@@ -223,23 +223,38 @@ enum ntasi_ans_pmgr_domain_id {
  * APCIE_ST_SYS=0x290280408 APCIE_ST1_SYS=0x290280410.
  */
 /*
- * SoC FINGERPRINT for the pmgr_east base below.
+ * SoC FINGERPRINT for the PMGR block.
  *
- * NTASI_ANS_PMGR_T602X_EAST_BASE is T602x-SPECIFIC.  When the four words come
- * from firmware _CRS, ntasi_ans_pmgr_validate_layout() is what stops a
- * different SoC's addresses from being used.  A driver that DERIVES the
- * address instead has no such check -- it would happily write 0x2902801a8 on a
- * T600x (M1 Pro/Max), where the ANS apertures are 0x38F400000/0x393CC0000/
- * 0x393C50000 and 0x290280000 is not the pmgr_east block at all.
- *
- * So the derivation is gated on the ANS coprocessor aperture firmware actually
- * published.  It is SoC-specific and it is data the driver already has:
+ * Each PMGR base below is SoC-SPECIFIC.  When the four words come from
+ * firmware _CRS, ntasi_ans_pmgr_validate_layout() is what stops a different
+ * SoC's addresses from being used.  A driver that DERIVES the address instead
+ * has no such check, so the derivation is gated on the ANS coprocessor aperture
+ * firmware actually published.  It is SoC-specific and it is data the driver
+ * already has:
+ *   T600x: cpu 0x38F400000, mailbox 0x38F408000, nvme 0x393CC0000,
+ *          sart 0x393C50000  (Asahi t600x-nvme.dtsi; the live J316s ADT
+ *          reports the same windows and sart-version 3)
  *   T602x: cpu 0x347400000, mailbox 0x347408000, nvme 0x34BCC0000,
  *          sart 0x34BC50000  (Asahi t602x-nvme.dtsi; byte-exact match with the
  *          live-ADT values Mu printed on this J414s, WIP.md 2026-07-28)
  * Any other base refuses the derivation and leaves the reset unavailable,
  * which fails loudly in telemetry rather than writing an unknown register.
  */
+
+/*
+ * T6000/T6001 (M1 Pro/Max).  APCIE_ST, APCIE_ST_SYS and APCIE_ST1_SYS are in
+ * the first pmgr block at 0x28e080000; ps_ans2 is in pmgr_east at 0x28e580000
+ * (Asahi t600x-pmgr.dtsi; live J316s ADT: ANS2 at 0x28e5803b8).
+ */
+#define NTASI_ANS_T600X_ASC_BASE            UINT64_C(0x38F400000)
+#define NTASI_ANS_PMGR_T600X_BASE           UINT64_C(0x28e080000)
+#define NTASI_ANS_PMGR_T600X_EAST_BASE      UINT64_C(0x28e580000)
+#define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST      UINT64_C(0x148)
+#define NTASI_ANS_PMGR_T600X_OFFSET_ANS2          UINT64_C(0x3b8)
+#define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST_SYS  UINT64_C(0x2e8)
+#define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST1_SYS UINT64_C(0x2f0)
+
+#define NTASI_ANS_T8103_ASC_BASE            UINT64_C(0x27BC00000)
 #define NTASI_ANS_T602X_ASC_BASE            UINT64_C(0x347400000)
 
 #define NTASI_ANS_PMGR_T602X_EAST_BASE      UINT64_C(0x290280000)
@@ -248,6 +263,23 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_OFFSET_APCIE_ST_SYS  UINT64_C(0x408)
 #define NTASI_ANS_PMGR_OFFSET_APCIE_ST1_SYS UINT64_C(0x410)
 #define NTASI_ANS_PMGR_WORD_SIZE            UINT64_C(4)
+
+/* Verified from live macOS 27.3 J514s ADT (M3 Pro, Mac15,6, T6030).
+ * T6030 has ANS, APCIE_ST, and APCIE_SYS_ST in pmgr@350700000; APCIE_SYS_ST1
+ * is absent on this single-channel die. */
+#define NTASI_ANS_T6030_ASC_BASE                 UINT64_C(0x389400000)
+#define NTASI_ANS_PMGR_T6030_BASE                UINT64_C(0x350700000)
+#define NTASI_ANS_PMGR_T6030_OFFSET_ANS          UINT64_C(0x510)
+#define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST     UINT64_C(0x568)
+#define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST_SYS UINT64_C(0x5b0)
+
+/* Verified from the live macOS 27.3 J613 ADT (MacBook Air 13-inch, M3, Mac15,12,
+ * T8122).  ANS and APCIE_ST are in pmgr@2d0700000.  There is no system-storage
+ * domain: APCIE_ST's parents are ANS and APCIE.  sart-version is 3. */
+#define NTASI_ANS_T8122_ASC_BASE                 UINT64_C(0x309400000)
+#define NTASI_ANS_PMGR_T8122_BASE                UINT64_C(0x2d0700000)
+#define NTASI_ANS_PMGR_T8122_OFFSET_ANS          UINT64_C(0x3f8)
+#define NTASI_ANS_PMGR_T8122_OFFSET_APCIE_ST     UINT64_C(0x448)
 
 /* Verified from aurora/linux t6031-nvme.dtsi, t6031-pmgr.dtsi, t6031-dieX.dtsi
  * and live 27.2 J516c ADT (M3 Max). */
@@ -267,12 +299,29 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST_SYS UINT64_C(0x380)
 #define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST1_SYS UINT64_C(0x388)
 
+/* Live-measured T6050/J714s layout from /arm-io/pmgr (ps-group[1] base 0x280900000). */
+#define NTASI_ANS_T6050_ASC_BASE                  UINT64_C(0x419600000)
+#define NTASI_ANS_PMGR_T6050_BASE                 UINT64_C(0x280900000)
+#define NTASI_ANS_PMGR_T6050_OFFSET_APCIE_ST0     UINT64_C(0x128)
+#define NTASI_ANS_PMGR_T6050_OFFSET_ANS           UINT64_C(0x140)
+#define NTASI_ANS_PMGR_T6050_OFFSET_APCIE_SYS_ST0 UINT64_C(0x150)
+
 /* Live-measured T8142/J813 layout carried by M5-Dev. */
 #define NTASI_ANS_T8142_ASC_BASE                 UINT64_C(0x481600000)
 #define NTASI_ANS_PMGR_T8142_BASE                UINT64_C(0x380700000)
 #define NTASI_ANS_PMGR_T8142_OFFSET_ANS          UINT64_C(0x300)
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST     UINT64_C(0x410)
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST_SYS UINT64_C(0x520)
+
+/* Live-measured T8152/J804/J873 layout from /arm-io/pmgr-child (ps-group[0]
+ * base 0x300700000). ANS (+0x8a0) and APCIE_ST0 (+0xea0) lie in page 0;
+ * APCIE_SYS_ST0 (+0x1280 -> page 0x300701000 + 0x280) lies in page 1. */
+#define NTASI_ANS_T8152_ASC_BASE                     UINT64_C(0x321600000)
+#define NTASI_ANS_PMGR_T8152_BASE                    UINT64_C(0x300700000)
+#define NTASI_ANS_PMGR_T8152_SYS_ST0_PAGE            UINT64_C(0x300701000)
+#define NTASI_ANS_PMGR_T8152_OFFSET_ANS              UINT64_C(0x8a0)
+#define NTASI_ANS_PMGR_T8152_OFFSET_APCIE_ST0        UINT64_C(0xea0)
+#define NTASI_ANS_PMGR_T8152_OFFSET_APCIE_SYS_ST0    UINT64_C(0x280)
 
 enum ntasi_ans_pmgr_domain_policy {
     NTASI_ANS_PMGR_POLICY_ABSENT = 0,
@@ -287,7 +336,23 @@ struct ntasi_ans_pmgr_soc_layout {
     uint64_t offset[NTASI_ANS_PMGR_DOMAIN_COUNT];
     uint8_t policy[NTASI_ANS_PMGR_DOMAIN_COUNT];
     const char *domain_name[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    uint64_t domain_block[NTASI_ANS_PMGR_DOMAIN_COUNT];
 };
+
+static inline uint64_t
+ntasi_ans_pmgr_domain_block(const struct ntasi_ans_pmgr_soc_layout *soc,
+                            enum ntasi_ans_pmgr_domain_id domain)
+{
+    return soc->domain_block[domain] != 0 ? soc->domain_block[domain] :
+                                            soc->block_base;
+}
+
+static inline uint64_t
+ntasi_ans_pmgr_domain_address(const struct ntasi_ans_pmgr_soc_layout *soc,
+                              enum ntasi_ans_pmgr_domain_id domain)
+{
+    return ntasi_ans_pmgr_domain_block(soc, domain) + soc->offset[domain];
+}
 
 const struct ntasi_ans_pmgr_soc_layout *
 ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base);
@@ -403,21 +468,30 @@ struct ntasi_ans_hw {
     bool linear_sq_ctrl_present;
     bool prp_null_check_ctrl_present;
     bool max_pend_cmds_ctrl_present;
-    /* Newer ASC wrapper v6 parts admit I/O queues through the split secure
-     * NVMe controller BAR rather than the legacy ANS2 controls. */
+    /* Newer ASC wrapper v6/v8 parts admit I/O queues through secure queue
+     * registers rather than the legacy ANS2 controls. */
     bool secure_io_queue_registers;
+    /* Split NVMe controller BAR (reg[9], M4/M5) vs single reg[3] window. */
+    bool split_nvme_bar;
+    /* T8152 `nvme-secure-reg-layout`: AQA/ASQ/ACQ and secure I/O queue regs
+     * shift by +0x4000 inside reg[3], and LINEAR_SQ_CTRL moves to +0x2813c. */
+    uint32_t queue_reg_shift;
+    uint32_t linear_sq_ctrl_offset;
 };
 
 /* Secure I/O queue registration window.  IOQA deliberately reuses the
  * legacy MAX_PEND_CMDS offset, but the two contracts are mutually exclusive. */
-#define NTASI_ANS_REG_SECURE_IOSQ_ADDR 0x1200u
-#define NTASI_ANS_REG_SECURE_IOCQ_ADDR 0x1208u
-#define NTASI_ANS_REG_SECURE_IOQA      0x1210u
+#define NTASI_ANS_REG_SECURE_IOSQ_ADDR      0x1200u
+#define NTASI_ANS_REG_SECURE_IOCQ_ADDR      0x1208u
+#define NTASI_ANS_REG_SECURE_IOQA           0x1210u
+#define NTASI_ANS_REG_SECURE_QREG_SHIFT     0x4000u
+#define NTASI_ANS_REG_SECURE_LINEAR_SQ_CTRL 0x2813cu
 
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8015;
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8103;
 extern const struct ntasi_ans_hw ntasi_ans_hw_t603x;
 extern const struct ntasi_ans_hw ntasi_ans_hw_secure_bar;
+extern const struct ntasi_ans_hw ntasi_ans_hw_t8152;
 
 /* ------------------------------------------------------------------ */
 /* Queue entry layouts (nvme.c:68-106, 119-121)                        */

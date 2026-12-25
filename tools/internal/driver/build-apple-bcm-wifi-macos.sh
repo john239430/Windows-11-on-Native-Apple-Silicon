@@ -80,6 +80,7 @@ sources=(
     "$driver/AppleBcmWifiScanCore.c"
     "$driver/AppleBcmWifiWdi.c"
     "$driver/AppleBcmWifiWdiAlloc.cpp"
+    "$driver/../AppleWifiCommon/WifiCountry.c"
     "$driver/../AppleBcmCommon/AppleDartClientAbi.c"
     "$driver/../AppleBcmCommon/AppleBcmMsiDiag.c"
     "$driver/../AppleBcmCommon/AppleBcmInterruptDiag.c"

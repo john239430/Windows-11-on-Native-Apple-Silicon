@@ -3,6 +3,7 @@
 #include "agx_event_completion.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 
 #define NTASI_AGX_EVENT_DRAIN_INTERPRETED 2u
@@ -22,46 +23,67 @@ static void hash_byte(uint64_t *hash, uint8_t value)
 
 static void hash_u32(uint64_t *hash, uint32_t value)
 {
-    unsigned int i;
-
-    for (i = 0; i < 4u; i++)
-        hash_byte(hash, (uint8_t)(value >> (i * 8u)));
+    *hash ^= (uint64_t)value;
+    *hash *= FNV_PRIME;
 }
 
 static void hash_u64(uint64_t *hash, uint64_t value)
 {
-    unsigned int i;
+    *hash ^= value;
+    *hash *= FNV_PRIME;
+}
 
-    for (i = 0; i < 8u; i++)
-        hash_byte(hash, (uint8_t)(value >> (i * 8u)));
+static uint64_t load_u64le(const uint8_t *p)
+{
+    return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 32) |
+           ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) |
+           ((uint64_t)p[7] << 56);
+}
+
+static void hash_bytes(uint64_t *hash, const uint8_t *data, size_t size)
+{
+    size_t offset = 0;
+
+    while (offset + 8u <= size) {
+        hash_u64(hash, load_u64le(data + offset));
+        offset += 8u;
+    }
+    while (offset < size) {
+        hash_byte(hash, data[offset]);
+        offset++;
+    }
 }
 
 static uint64_t event_digest(
     const struct ntasi_agx_event_drain_transaction *event)
 {
     uint64_t hash = FNV_OFFSET;
+    uint32_t fired_limit;
     uint32_t i;
 
     hash_u32(&hash, event->state);
     hash_u32(&hash, event->message_size);
-    for (i = 0; i < NTASI_AGX_EVENT_MSG_SIZE; i++)
-        hash_byte(&hash, event->message[i]);
+    hash_bytes(&hash, event->message, NTASI_AGX_EVENT_MSG_SIZE);
     hash_u32(&hash, (uint32_t)event->result.kind);
     hash_u32(&hash, event->result.fired_count);
-    for (i = 0; i < NTASI_AGX_EVENT_DRAIN_MAX_FIRED; i++) {
-        hash_byte(&hash, event->result.fired_slot[i]);
-        hash_u32(&hash, event->result.observed_stamp[i]);
+    fired_limit = event->result.fired_count < NTASI_AGX_EVENT_DRAIN_MAX_FIRED ?
+        event->result.fired_count :
+        NTASI_AGX_EVENT_DRAIN_MAX_FIRED;
+    for (i = 0; i < fired_limit; i++) {
+        hash_u64(&hash, ((uint64_t)event->result.fired_slot[i] << 32) |
+                            (uint64_t)event->result.observed_stamp[i]);
     }
-    hash_u32(&hash, event->result.timeout_counter);
-    hash_u32(&hash, event->result.timeout_unk);
-    hash_u32(&hash, (uint32_t)event->result.timeout_slot);
-    hash_u32(&hash, event->result.grow_vm_id);
-    hash_u32(&hash, event->result.grow_buffer_id);
-    hash_u32(&hash, event->result.grow_counter);
-    hash_u32(&hash, event->result.channel_error_type);
-    hash_u32(&hash, event->result.channel_pipe_type);
-    hash_u32(&hash, event->result.channel_event_slot);
-    hash_u32(&hash, event->result.channel_event_value);
+    hash_u64(&hash, ((uint64_t)event->result.timeout_counter << 32) |
+                        (uint64_t)event->result.timeout_unk);
+    hash_u64(&hash, ((uint64_t)(uint32_t)event->result.timeout_slot << 32) |
+                        (uint64_t)event->result.grow_vm_id);
+    hash_u64(&hash, ((uint64_t)event->result.grow_buffer_id << 32) |
+                        (uint64_t)event->result.grow_counter);
+    hash_u64(&hash, ((uint64_t)event->result.channel_error_type << 32) |
+                        (uint64_t)event->result.channel_pipe_type);
+    hash_u64(&hash, ((uint64_t)event->result.channel_event_slot << 32) |
+                        (uint64_t)event->result.channel_event_value);
     hash_u32(&hash, event->result.channel_observed_stamp);
     return hash;
 }
@@ -69,6 +91,7 @@ static uint64_t event_digest(
 static uint64_t queue_digest(const struct ntasi_agx_queue_store *queues,
                              uint64_t hash)
 {
+    uint64_t active_mask = 0;
     uint32_t i;
     uint32_t j;
 
@@ -76,59 +99,80 @@ static uint64_t queue_digest(const struct ntasi_agx_queue_store *queues,
     for (i = 0; i < NTASI_AGX_QUEUE_MAX_LOGICAL; i++) {
         const struct ntasi_agx_queue_state *queue = &queues->queues[i];
 
-        hash_byte(&hash, queue->in_use ? 1u : 0u);
-        hash_byte(&hash, queue->faulted ? 1u : 0u);
-        hash_u32(&hash, queue->generation);
-        hash_u32(&hash, queue->prepared_record);
-        hash_u32(&hash, queue->live_records);
-        for (j = 0; j < NTASI_AGX_QUEUE_PIPE_COUNT; j++) {
-            const struct ntasi_agx_queue_pipe_state *pipe = &queue->pipes[j];
+        if (queue->in_use) {
+            active_mask |= UINT64_C(1) << (i & 63u);
+            hash_u64(&hash, ((uint64_t)i << 32) |
+                                ((uint64_t)(queue->faulted ? 1u : 0u) << 24) |
+                                (uint64_t)queue->live_records);
+            hash_u64(&hash, ((uint64_t)queue->generation << 32) |
+                                (uint64_t)queue->prepared_record);
+            for (j = 0; j < NTASI_AGX_QUEUE_PIPE_COUNT; j++) {
+                const struct ntasi_agx_queue_pipe_state *pipe =
+                    &queue->pipes[j];
 
-            hash_u32(&hash, pipe->wptr);
-            hash_u32(&hash, pipe->pending_commands);
-            hash_u32(&hash, pipe->pending_events);
-            hash_u32(&hash, pipe->submitted_stamp);
-            hash_u32(&hash, pipe->completed_stamp);
-            hash_u64(&hash, pipe->event_seq);
-            hash_u32(&hash, pipe->ring_count);
-            hash_byte(&hash, pipe->event_slot);
-            hash_byte(&hash, pipe->is_new ? 1u : 0u);
+                hash_u64(&hash, ((uint64_t)pipe->wptr << 32) |
+                                    (uint64_t)pipe->pending_commands);
+                hash_u64(&hash, ((uint64_t)pipe->pending_events << 32) |
+                                    (uint64_t)pipe->submitted_stamp);
+                hash_u64(&hash, ((uint64_t)pipe->completed_stamp << 32) |
+                                    (uint64_t)pipe->ring_count);
+                hash_u64(&hash, pipe->event_seq);
+                hash_u32(&hash, ((uint32_t)pipe->event_slot << 8) |
+                                    (pipe->is_new ? 1u : 0u));
+            }
+        }
+        if ((i & 63u) == 63u || i + 1u == NTASI_AGX_QUEUE_MAX_LOGICAL) {
+            hash_u64(&hash, active_mask);
+            active_mask = 0;
         }
     }
     for (i = 0; i < NTASI_AGX_QUEUE_EVENT_SLOTS; i++) {
         const struct ntasi_agx_queue_slot_state *slot = &queues->slots[i];
 
-        hash_byte(&hash, slot->in_use ? 1u : 0u);
-        hash_u32(&hash, slot->queue_id);
-        hash_u32(&hash, slot->queue_generation);
-        hash_byte(&hash, slot->pipe);
-        hash_u32(&hash, slot->last_stamp);
+        if (slot->in_use) {
+            active_mask |= UINT64_C(1) << (i & 63u);
+            hash_u64(&hash, ((uint64_t)i << 40) | ((uint64_t)slot->pipe << 32) |
+                                (uint64_t)slot->queue_id);
+            hash_u64(&hash, ((uint64_t)slot->queue_generation << 32) |
+                                (uint64_t)slot->last_stamp);
+        }
+        if ((i & 63u) == 63u || i + 1u == NTASI_AGX_QUEUE_EVENT_SLOTS) {
+            hash_u64(&hash, active_mask);
+            active_mask = 0;
+        }
     }
     for (i = 0; i < NTASI_AGX_QUEUE_MAX_SUBMISSIONS; i++) {
         const struct ntasi_agx_queue_record *record = &queues->records[i];
 
-        hash_u32(&hash, (uint32_t)record->state);
-        hash_u64(&hash, record->token);
-        hash_u32(&hash, record->queue_id);
-        hash_u32(&hash, record->queue_generation);
-        hash_byte(&hash, record->pipe_mask);
-        hash_byte(&hash, record->pipe_done_mask);
-        hash_u32(&hash, (uint32_t)record->fault);
-        for (j = 0; j < NTASI_AGX_QUEUE_PIPE_COUNT; j++) {
-            hash_u32(&hash, record->command_count[j]);
-            hash_u32(&hash, record->event_count[j]);
-            hash_u32(&hash, record->start_wptr[j]);
-            hash_u32(&hash, record->end_wptr[j]);
-            hash_u32(&hash, record->start_stamp[j]);
-            hash_u32(&hash, record->target_stamp[j]);
-            hash_u64(&hash, record->start_event_seq[j]);
+        if (record->state != NTASI_AGX_QUEUE_RECORD_FREE) {
+            active_mask |= UINT64_C(1) << (i & 63u);
+            hash_u64(&hash, ((uint64_t)i << 32) | (uint64_t)record->state);
+            hash_u64(&hash, record->token);
+            hash_u64(&hash, ((uint64_t)record->queue_id << 32) |
+                                (uint64_t)record->queue_generation);
+            hash_u64(&hash, ((uint64_t)record->pipe_mask << 40) |
+                                ((uint64_t)record->pipe_done_mask << 32) |
+                                (uint64_t)record->fault);
+            for (j = 0; j < NTASI_AGX_QUEUE_PIPE_COUNT; j++) {
+                hash_u64(&hash, ((uint64_t)record->command_count[j] << 32) |
+                                    (uint64_t)record->event_count[j]);
+                hash_u64(&hash, ((uint64_t)record->start_wptr[j] << 32) |
+                                    (uint64_t)record->end_wptr[j]);
+                hash_u64(&hash, ((uint64_t)record->start_stamp[j] << 32) |
+                                    (uint64_t)record->target_stamp[j]);
+                hash_u64(&hash, record->start_event_seq[j]);
+            }
+            hash_u32(&hash, record->out_sync_count);
+            for (j = 0; j < record->out_sync_count &&
+                        j < NTASI_AGX_QUEUE_MAX_OUT_SYNCS; j++) {
+                hash_u64(&hash, ((uint64_t)record->out_syncs[j].kind << 32) |
+                                    (uint64_t)record->out_syncs[j].handle);
+                hash_u64(&hash, record->out_syncs[j].point);
+            }
         }
-        hash_u32(&hash, record->out_sync_count);
-        for (j = 0; j < record->out_sync_count &&
-                    j < NTASI_AGX_QUEUE_MAX_OUT_SYNCS; j++) {
-            hash_u32(&hash, record->out_syncs[j].kind);
-            hash_u32(&hash, record->out_syncs[j].handle);
-            hash_u64(&hash, record->out_syncs[j].point);
+        if ((i & 63u) == 63u || i + 1u == NTASI_AGX_QUEUE_MAX_SUBMISSIONS) {
+            hash_u64(&hash, active_mask);
+            active_mask = 0;
         }
     }
     return hash;
@@ -137,18 +181,27 @@ static uint64_t queue_digest(const struct ntasi_agx_queue_store *queues,
 static uint64_t owner_digest(
     const struct ntasi_agx_submission_owner_store *owners, uint64_t hash)
 {
+    uint64_t active_mask = 0;
     uint32_t i;
 
     for (i = 0; i < NTASI_AGX_SUBMISSION_OWNER_MAX; i++) {
         const struct ntasi_agx_submission_owner_record *owner =
             &owners->records[i];
 
-        hash_u64(&hash, owner->token);
-        hash_u32(&hash, owner->queue_id);
-        hash_u32(&hash, owner->queue_generation);
-        hash_u32(&hash, (uint32_t)owner->state);
-        hash_byte(&hash, owner->succeeded ? 1u : 0u);
-        hash_u32(&hash, (uint32_t)owner->fault);
+        if (owner->state != NTASI_AGX_SUBMISSION_OWNER_FREE) {
+            active_mask |= UINT64_C(1) << (i & 63u);
+            hash_u64(&hash, owner->token);
+            hash_u64(&hash, ((uint64_t)owner->queue_id << 32) |
+                                (uint64_t)owner->queue_generation);
+            hash_u64(&hash, ((uint64_t)i << 40) |
+                                ((uint64_t)(owner->succeeded ? 1u : 0u) << 32) |
+                                ((uint64_t)owner->state << 16) |
+                                (uint64_t)owner->fault);
+        }
+        if ((i & 63u) == 63u || i + 1u == NTASI_AGX_SUBMISSION_OWNER_MAX) {
+            hash_u64(&hash, active_mask);
+            active_mask = 0;
+        }
     }
     return hash;
 }
@@ -168,39 +221,47 @@ static uint64_t plan_digest(
     const struct ntasi_agx_event_completion_transaction *transaction)
 {
     uint64_t hash = FNV_OFFSET;
+    uint32_t fired_limit;
+    uint32_t action_limit;
     uint32_t i;
 
-    hash_u32(&hash, (uint32_t)transaction->event_kind);
-    hash_u32(&hash, transaction->fired_count);
-    hash_u32(&hash, transaction->stale_count);
-    hash_u32(&hash, transaction->duplicate_count);
-    hash_u32(&hash, transaction->progress_count);
-    hash_u32(&hash, transaction->invalid_count);
+    hash_u64(&hash, ((uint64_t)(uint32_t)transaction->event_kind << 32) |
+                        (uint64_t)transaction->fired_count);
+    hash_u64(&hash, ((uint64_t)transaction->stale_count << 32) |
+                        (uint64_t)transaction->duplicate_count);
+    hash_u64(&hash, ((uint64_t)transaction->progress_count << 32) |
+                        (uint64_t)transaction->invalid_count);
     hash_u32(&hash, transaction->action_count);
-    for (i = 0; i < NTASI_AGX_EVENT_DRAIN_MAX_FIRED; i++) {
-        hash_byte(&hash, transaction->fired_slot[i]);
-        hash_byte(&hash, transaction->slot_class[i]);
-        hash_u32(&hash, transaction->observed_stamp[i]);
+    fired_limit = transaction->fired_count < NTASI_AGX_EVENT_DRAIN_MAX_FIRED ?
+        transaction->fired_count :
+        NTASI_AGX_EVENT_DRAIN_MAX_FIRED;
+    for (i = 0; i < fired_limit; i++) {
+        hash_u64(&hash, ((uint64_t)transaction->fired_slot[i] << 40) |
+                            ((uint64_t)transaction->slot_class[i] << 32) |
+                            (uint64_t)transaction->observed_stamp[i]);
         hash_u32(&hash, transaction->slot_queue_id[i]);
     }
-    for (i = 0; i < NTASI_AGX_QUEUE_MAX_LOGICAL; i++)
-        hash_byte(&hash, transaction->fault_queue[i]);
-    hash_u32(&hash, transaction->channel_queue_id);
-    hash_u32(&hash, transaction->channel_queue_generation);
-    hash_u32(&hash, transaction->channel_event_slot);
-    hash_u32(&hash, transaction->channel_pipe_type);
-    hash_u32(&hash, transaction->channel_event_value);
-    hash_u32(&hash, transaction->channel_observed_stamp);
-    for (i = 0; i < NTASI_AGX_EVENT_COMPLETION_MAX_ACTIONS; i++) {
+    hash_bytes(&hash, transaction->fault_queue, NTASI_AGX_QUEUE_MAX_LOGICAL);
+    hash_u64(&hash, ((uint64_t)transaction->channel_queue_id << 32) |
+                        (uint64_t)transaction->channel_queue_generation);
+    hash_u64(&hash, ((uint64_t)transaction->channel_event_slot << 32) |
+                        (uint64_t)transaction->channel_pipe_type);
+    hash_u64(&hash, ((uint64_t)transaction->channel_event_value << 32) |
+                        (uint64_t)transaction->channel_observed_stamp);
+    action_limit =
+        transaction->action_count < NTASI_AGX_EVENT_COMPLETION_MAX_ACTIONS ?
+            transaction->action_count :
+            NTASI_AGX_EVENT_COMPLETION_MAX_ACTIONS;
+    for (i = 0; i < action_limit; i++) {
         const struct ntasi_agx_event_completion_action *action =
             &transaction->actions[i];
 
         hash_u64(&hash, action->token);
-        hash_u32(&hash, action->queue_id);
-        hash_u32(&hash, action->queue_generation);
-        hash_u32(&hash, action->owner_slot);
-        hash_u32(&hash, (uint32_t)action->kind);
-        hash_u32(&hash, (uint32_t)action->fault);
+        hash_u64(&hash, ((uint64_t)action->queue_id << 32) |
+                            (uint64_t)action->queue_generation);
+        hash_u64(&hash, ((uint64_t)action->owner_slot << 32) |
+                            ((uint64_t)(uint32_t)action->kind << 16) |
+                            (uint64_t)(uint32_t)action->fault);
     }
     return hash;
 }
@@ -688,7 +749,12 @@ int ntasi_agx_event_completion_prepare_diagnostic_in_place(
     rc = validate_event(event, &decoded);
     if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
         return rc;
-    memset(workspace, 0, sizeof(*workspace));
+    memset(workspace, 0,
+           offsetof(struct ntasi_agx_event_completion_transaction, actions));
+    workspace->ledger_digest = 0;
+    workspace->plan_digest = 0;
+    workspace->state = 0;
+    memset(workspace->reserved, 0, sizeof(workspace->reserved));
     workspace->event_kind = decoded.kind;
     if (decoded.kind == NTASI_AGX_EVENT_FLAG)
         rc = classify_flag_slots(event, queues, workspace);
@@ -729,7 +795,12 @@ int ntasi_agx_event_completion_prepare_diagnostic(
         event, queues, owners, workspace, owner_failure);
     if (rc == NTASI_AGX_EVENT_COMPLETION_OK)
         *transaction = *workspace;
-    memset(workspace, 0, sizeof(*workspace));
+    memset(workspace, 0,
+           offsetof(struct ntasi_agx_event_completion_transaction, actions));
+    workspace->ledger_digest = 0;
+    workspace->plan_digest = 0;
+    workspace->state = 0;
+    memset(workspace->reserved, 0, sizeof(workspace->reserved));
     return rc;
 }
 
@@ -834,6 +905,11 @@ int ntasi_agx_event_completion_abort(
     if (transaction == NULL ||
         transaction->state != NTASI_AGX_EVENT_COMPLETION_PREPARED)
         return NTASI_AGX_EVENT_COMPLETION_ERR_STATE;
-    memset(transaction, 0, sizeof(*transaction));
+    memset(transaction, 0,
+           offsetof(struct ntasi_agx_event_completion_transaction, actions));
+    transaction->ledger_digest = 0;
+    transaction->plan_digest = 0;
+    transaction->state = 0;
+    memset(transaction->reserved, 0, sizeof(transaction->reserved));
     return NTASI_AGX_EVENT_COMPLETION_OK;
 }

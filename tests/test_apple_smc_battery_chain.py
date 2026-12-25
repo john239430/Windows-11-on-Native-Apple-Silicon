@@ -69,9 +69,37 @@ class DriverIsReadOnly(unittest.TestCase):
             "AppleSmcBatteryLink.c",
         ):
             source = strip_c_comments(read(BATTERY_DIR / name))
+            # GetKeyInfo queries key metadata (e.g. width) and never reads the
+            # value, so it cannot arm BCF0's critical-shutdown side effect or
+            # touch charge control.  Exclude those calls from the scan.
+            source = re.sub(r"AppleSmcBatteryLinkGetKeyInfo\s*\([^;]*\)",
+                            " ", source, flags=re.DOTALL)
+            # BCF0 may still be named inside BATT_LOG string literals for
+            # diagnostics; the macro only prints and performs no SMC
+            # transaction.  Collect those literal spans so BCF0 is allowed
+            # there and nowhere else -- a BCF0 passed as a call argument is
+            # still forbidden.
+            batt_log_literals = []
+            for call in re.finditer(r"BATT_LOG\s*\([^;]*\)", source,
+                                    flags=re.DOTALL):
+                # Only the format string (the first literal) is diagnostic
+                # text; literals in later arguments are data and stay scanned.
+                literal = re.search(r'"(?:[^"\\]|\\.)*"', call.group(0))
+                if literal is not None:
+                    batt_log_literals.append(
+                        (call.start() + literal.start(),
+                         call.start() + literal.end()))
             for key in FORBIDDEN_KEYS:
                 with self.subTest(file=name, key=key):
-                    self.assertNotIn(key, source)
+                    if key != "BCF0":
+                        self.assertNotIn(key, source)
+                        continue
+                    for match in re.finditer(re.escape(key), source):
+                        self.assertTrue(
+                            any(start <= match.start() < end
+                                for start, end in batt_log_literals),
+                            f"{key} outside a BATT_LOG format string in {name}",
+                        )
 
     def test_driver_never_calls_a_write(self):
         source = strip_c_comments(read(BATTERY_DIR / "AppleSmcBatteryLink.c"))
@@ -197,7 +225,7 @@ class TransportBridge(unittest.TestCase):
         # cannot silently pass on the other.
         header = read(GPIO_DIR / "AppleSmcGpioIoctl.h")
         link = read(BATTERY_DIR / "AppleSmcBatteryLink.h")
-        self.assertIn("#define APPLE_SMCGPIO_DIAG_VERSION 2u", header)
+        self.assertIn("#define APPLE_SMCGPIO_DIAG_VERSION 3u", header)
         self.assertIn('#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"', link)
         self.assertIn("#define APPLE_SMCGPIO_DIAG_GET_KEY_INFO 3u", header)
 

@@ -53,7 +53,7 @@ Provider = %ProviderName%
 ; the built .sys for its string table. Leaving the version at 0.7.0.0 would let
 ; dism keep an older image while the operator believed a new one was installed
 ; -- the exact trap the 0.4.0.0 note above records.
-DriverVer = 08/01/2026,0.8.0.0
+DriverVer = 12/19/2026,0.8.2.0
 CatalogFile = AppleDart.cat
 PnpLockdown = 1
 

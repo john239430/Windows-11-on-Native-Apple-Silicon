@@ -68,11 +68,14 @@ uint32_t agxw_backing_pool_crc32(const void *data, size_t length)
     return ~crc;
 }
 
-int agxw_backing_pool_v1_validate(
+int agxw_backing_pool_v1_validate_for_identity(
     const void *header_page,
     size_t header_page_size,
     uint64_t resource_base,
     uint64_t resource_size,
+    uint32_t expected_chip_id,
+    uint16_t expected_gpu_generation,
+    uint8_t expected_gpu_variant,
     struct agxw_backing_pool_v1 *out_header)
 {
     const uint8_t *bytes = (const uint8_t *)header_page;
@@ -85,7 +88,10 @@ int agxw_backing_pool_v1_validate(
     if (header_page == NULL || out_header == NULL)
         return AGXW_BACKING_POOL_ERR_ARGUMENT;
     if (header_page_size != (size_t)AGXW_BACKING_POOL_V1_HEADER_SIZE ||
-        resource_size != AGXW_BACKING_POOL_V1_RESERVATION_SIZE ||
+        resource_size < AGXW_BACKING_POOL_V1_RESERVATION_SIZE ||
+        resource_size > AGXW_BACKING_POOL_V1_HEADER_SIZE + AGXW_BACKING_POOL_V1_MAX_DATA_SIZE ||
+        ((resource_size - AGXW_BACKING_POOL_V1_HEADER_SIZE) &
+         (AGXW_BACKING_POOL_V1_PAGE_SIZE - 1u)) != 0u ||
         (resource_base & (AGXW_BACKING_POOL_V1_PAGE_SIZE - 1u)) != 0u ||
         !agxw_backing_pool_add(resource_base, resource_size, &resource_end))
         return AGXW_BACKING_POOL_ERR_RESOURCE;
@@ -108,19 +114,21 @@ int agxw_backing_pool_v1_validate(
         ((header.wireless_size != 0u) !=
          ((header.flags & AGXW_BACKING_POOL_V1_FLAG_WIRELESS_PRESENT) != 0u)))
         return AGXW_BACKING_POOL_ERR_FLAGS;
-    if (header.chip_id != UINT32_C(0x6020) ||
-        header.gpu_generation != 14u || header.gpu_variant != (uint8_t)'S')
+    if (header.chip_id != expected_chip_id ||
+        header.gpu_generation != expected_gpu_generation ||
+        header.gpu_variant != expected_gpu_variant)
         return AGXW_BACKING_POOL_ERR_IDENTITY;
     if (header.reservation_base != resource_base ||
         header.reservation_size != resource_size ||
         header.data_base != resource_base + AGXW_BACKING_POOL_V1_HEADER_SIZE ||
-        header.data_size != AGXW_BACKING_POOL_V1_DATA_SIZE ||
+        header.data_size != resource_size - AGXW_BACKING_POOL_V1_HEADER_SIZE ||
         header.original_guest_top != resource_end ||
         header.guest_memory_base >= resource_base ||
         (header.guest_memory_base & (AGXW_BACKING_POOL_V1_PAGE_SIZE - 1u)) != 0u ||
         header.physical_memory_top < header.original_guest_top ||
         header.page_shift != AGXW_BACKING_POOL_V1_PAGE_SHIFT ||
-        header.page_count != AGXW_BACKING_POOL_V1_PAGE_COUNT)
+        header.page_count !=
+            (uint32_t)(header.data_size >> AGXW_BACKING_POOL_V1_PAGE_SHIFT))
         return AGXW_BACKING_POOL_ERR_GEOMETRY;
     if (!agxw_backing_pool_optional_range_valid(
             header.gpu_initdata_base, header.gpu_initdata_size,
@@ -142,6 +150,36 @@ int agxw_backing_pool_v1_validate(
 
     *out_header = header;
     return AGXW_BACKING_POOL_OK;
+}
+
+int agxw_backing_pool_v1_validate_supported(
+    const void *header_page,
+    size_t header_page_size,
+    uint64_t resource_base,
+    uint64_t resource_size,
+    struct agxw_backing_pool_v1 *out_header)
+{
+    int result = agxw_backing_pool_v1_validate_for_identity(
+        header_page, header_page_size, resource_base, resource_size,
+        UINT32_C(0x6020), 14u, (uint8_t)'S', out_header);
+
+    if (result != AGXW_BACKING_POOL_ERR_IDENTITY)
+        return result;
+    return agxw_backing_pool_v1_validate_for_identity(
+        header_page, header_page_size, resource_base, resource_size,
+        UINT32_C(0x6000), 13u, (uint8_t)'S', out_header);
+}
+
+int agxw_backing_pool_v1_validate(
+    const void *header_page,
+    size_t header_page_size,
+    uint64_t resource_base,
+    uint64_t resource_size,
+    struct agxw_backing_pool_v1 *out_header)
+{
+    return agxw_backing_pool_v1_validate_for_identity(
+        header_page, header_page_size, resource_base, resource_size,
+        UINT32_C(0x6020), 14u, (uint8_t)'S', out_header);
 }
 
 int agxw_backing_pool_zone_stats(
@@ -187,7 +225,14 @@ int agxw_backing_pool_v1_partition_local(
     const uint64_t native_mask = AGXW_BACKING_POOL_V1_PAGE_SIZE - 1u;
     const uint64_t local_mask =
         AGXW_BACKING_POOL_LOCAL_SEGMENT_ALIGNMENT - 1u;
-    const uint32_t cached_pages = AGXW_BACKING_POOL_V1_PAGE_COUNT / 2u;
+    const uint32_t cached_pages =
+        (requested_local_size > AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE &&
+         (validated_header == NULL ||
+          validated_header->data_size <= requested_local_size ||
+          (validated_header->data_size - requested_local_size) <
+              UINT64_C(0x30000000)))
+            ? (AGXW_BACKING_POOL_V1_PAGE_COUNT / 4u)
+            : (AGXW_BACKING_POOL_V1_PAGE_COUNT / 2u);
     uint64_t data_end;
     uint64_t upper_base;
     uint64_t local_base;
@@ -202,9 +247,11 @@ int agxw_backing_pool_v1_partition_local(
     if (validated_header->signature != AGXW_BACKING_POOL_V1_SIGNATURE ||
         validated_header->version != AGXW_BACKING_POOL_V1_VERSION ||
         validated_header->structure_size != AGXW_BACKING_POOL_V1_STRUCT_SIZE ||
-        validated_header->data_size != AGXW_BACKING_POOL_V1_DATA_SIZE ||
+        validated_header->data_size < AGXW_BACKING_POOL_V1_DATA_SIZE ||
+        validated_header->data_size > AGXW_BACKING_POOL_V1_MAX_DATA_SIZE ||
         validated_header->page_shift != AGXW_BACKING_POOL_V1_PAGE_SHIFT ||
-        validated_header->page_count != AGXW_BACKING_POOL_V1_PAGE_COUNT ||
+        validated_header->page_count !=
+            (uint32_t)(validated_header->data_size >> AGXW_BACKING_POOL_V1_PAGE_SHIFT) ||
         (validated_header->data_base & native_mask) != 0u ||
         !agxw_backing_pool_add(validated_header->data_base,
                                validated_header->data_size, &data_end))
@@ -245,7 +292,7 @@ int agxw_backing_pool_v1_partition_local(
     partition.kmd_noncached_first_page =
         partition.vidmm_local_first_page + partition.vidmm_local_page_count;
     partition.kmd_noncached_page_count =
-        AGXW_BACKING_POOL_V1_PAGE_COUNT -
+        validated_header->page_count -
         partition.kmd_noncached_first_page;
     *out_partition = partition;
     return AGXW_BACKING_POOL_OK;

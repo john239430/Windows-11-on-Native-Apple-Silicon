@@ -51,6 +51,40 @@ static VOID AgxwRecoveryFlush(PAGXW_INITDATA_ALLOCATION Record)
         KeFlushIoBuffers(Record->Backing.Mdl, FALSE, TRUE);
 }
 
+static VOID AgxwRecoveryClearPendingStamps(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_INITDATA_ALLOCATION globals;
+    BOOLEAN g13;
+
+    if (Adapter == NULL || !Adapter->InitdataGraphReady ||
+        !Adapter->InitdataPublished ||
+        Adapter->InitdataAllocationCount <= NTASI_AGX_INITDATA_ALLOC_GLOBALS)
+        return;
+    globals = &Adapter->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS];
+    if (!globals->PrimaryMapped || globals->Backing.CpuAddress == NULL ||
+        globals->Backing.Mdl == NULL)
+        return;
+    g13 = Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION;
+    if (ntasi_agx_initdata_clear_pending_stamps(
+            g13 != FALSE, globals->Backing.CpuAddress,
+            globals->Backing.Size) == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+        AgxwRecoveryFlush(globals);
+    }
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwRecoveryIsFirmwareHalted(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_INITDATA_ALLOCATION record = NULL;
+    volatile struct ntasi_agx_initdata_fw_status *fw_status;
+
+    fw_status = AgxwRecoveryFwStatus(Adapter, &record);
+    if (fw_status == NULL)
+        return TRUE;
+    AgxwRecoveryInvalidate(record);
+    return fw_status->halted != 0u ? TRUE : FALSE;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwRecoveryHaltResume(
     PAGXW_ADAPTER Adapter,
@@ -120,6 +154,10 @@ NTSTATUS AgxwRecoveryHaltResume(
                     break;
                 }
             }
+            /* Match Linux Asahi GpuManager::mark_pending_events(): clear
+             * Globals.pending_stamps while firmware is still halted before
+             * publishing halted=0 / resume=1. */
+            AgxwRecoveryClearPendingStamps(Adapter);
             fw_status->halted = 0u;
             AgxwRecoveryFlush(record);
             /* The AP has published halted=0.  The callback's proof must not

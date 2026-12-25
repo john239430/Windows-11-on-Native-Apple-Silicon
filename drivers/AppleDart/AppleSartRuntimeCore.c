@@ -8,6 +8,26 @@ static uint16_t entry_bit(unsigned int entry)
     return (uint16_t)(UINT16_C(1) << entry);
 }
 
+static uint32_t paddr_offset(const struct ntasi_sart_params *params,
+                             unsigned int entry)
+{
+    return params->gen == NTASI_SART_GEN_V4 ?
+        NTASI_SART_V4_PADDR_OFFSET(entry) : NTASI_SART_PADDR_OFFSET(entry);
+}
+
+static bool has_size_reg(const struct ntasi_sart_params *params)
+{
+    return params->gen == NTASI_SART_GEN_V3 ||
+           params->gen == NTASI_SART_GEN_V4;
+}
+
+static uint32_t size_offset(const struct ntasi_sart_params *params,
+                            unsigned int entry)
+{
+    return params->gen == NTASI_SART_GEN_V4 ?
+        NTASI_SART_V4_SIZE_OFFSET(entry) : NTASI_SART_SIZE_OFFSET(entry);
+}
+
 static struct ntasi_sart_entry_values read_entry(
     struct ntasi_sart_runtime *runtime, unsigned int entry)
 {
@@ -15,12 +35,12 @@ static struct ntasi_sart_entry_values read_entry(
         .config = runtime->ops.read32(
             runtime->opaque, NTASI_SART_CONFIG_OFFSET(entry)),
         .paddr = runtime->ops.read32(
-            runtime->opaque, NTASI_SART_PADDR_OFFSET(entry)),
+            runtime->opaque, paddr_offset(runtime->params, entry)),
     };
 
-    if (runtime->params->gen == NTASI_SART_GEN_V3)
+    if (has_size_reg(runtime->params))
         values.size = runtime->ops.read32(
-            runtime->opaque, NTASI_SART_SIZE_OFFSET(entry));
+            runtime->opaque, size_offset(runtime->params, entry));
     return values;
 }
 
@@ -51,9 +71,11 @@ static void clear_entry(struct ntasi_sart_runtime *runtime,
     /* Revoke permission first; stale address/size values are then harmless. */
     runtime->ops.write32(runtime->opaque, NTASI_SART_CONFIG_OFFSET(entry), 0);
     barrier(runtime);
-    runtime->ops.write32(runtime->opaque, NTASI_SART_PADDR_OFFSET(entry), 0);
-    if (runtime->params->gen == NTASI_SART_GEN_V3)
-        runtime->ops.write32(runtime->opaque, NTASI_SART_SIZE_OFFSET(entry), 0);
+    runtime->ops.write32(runtime->opaque, paddr_offset(runtime->params, entry),
+                         0);
+    if (has_size_reg(runtime->params))
+        runtime->ops.write32(runtime->opaque,
+                             size_offset(runtime->params, entry), 0);
     barrier(runtime);
 }
 

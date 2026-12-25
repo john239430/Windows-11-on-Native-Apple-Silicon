@@ -76,7 +76,7 @@ static BOOLEAN AppleDisplayRtkitPlatformNotifyMappedSwap(
     const struct asi_disp_swap_event *Event);
 static VOID AppleDisplayTransactionCloseAdmissions(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
-    enum asi_disp_swap_abandon_reason Reason);
+    enum asi_disp_swap_abandon_reason Reason, ULONG Site);
 static NTSTATUS AppleDisplayTransactionDrainPendingCommand(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
 
@@ -149,7 +149,7 @@ static void AppleDisplayAscCpuWrite32(void *Opaque, uint32_t Offset,
  * Hardware stays authoritative whenever the ring is empty, so the boot
  * handshake (which runs before the ISR is armed) is unchanged.
  * ------------------------------------------------------------------------- */
-static struct asi_disp_isr_ring *AppleDisplayDcpepRing;
+static struct asi_disp_isr_large_ring *AppleDisplayDcpepRing;
 static uint32_t AppleDisplayDcpepRingEndpoint;
 static BOOLEAN AppleDisplayDcpepRingEndpointValid;
 
@@ -168,7 +168,7 @@ static BOOLEAN AppleDisplayDcpepRingEndpointValid;
  * ISR takes over and the reader becomes a pure ring consumer. */
 static volatile LONG AppleDisplayDcpepRingDelivered;
 
-VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_ring *Ring)
+VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_large_ring *Ring)
 {
     AppleDisplayDcpepRingEndpointValid = FALSE;
     if (Ring == NULL)
@@ -223,7 +223,7 @@ static uint32_t AppleDisplayAscMailboxRead32(void *Opaque, uint32_t Offset)
          * been emptied. Two consumers on one FIFO cannot be made safe by
          * ordering, only by there being one consumer. While armed that is the
          * ISR, and this side is a pure ring reader. */
-        return asi_disp_isr_ring_empty(AppleDisplayDcpepRing)
+        return asi_disp_isr_large_ring_empty(AppleDisplayDcpepRing)
                    ? NTASI_ASC_MBOX_CONTROL_EMPTY
                    : 0;
     }
@@ -243,7 +243,7 @@ static uint64_t AppleDisplayAscMailboxRead64(void *Opaque, uint32_t Offset)
         AppleDisplayDcpepRingIsArmed()) {
         struct asi_disp_isr_message Message;
 
-        if (!asi_disp_isr_ring_pop(AppleDisplayDcpepRing, &Message)) {
+        if (!asi_disp_isr_large_ring_pop(AppleDisplayDcpepRing, &Message)) {
             /* Cannot happen: control reported not-empty and this reader is
              * the only popper. Return 0 rather than fall through to a FIFO
              * this side does not own while armed. */
@@ -644,11 +644,17 @@ static int AppleDisplayPumpOne(void *Opaque)
 #endif
     Status = asi_dcp_rtkit_transport_service(&Platform->Transport,
                                                 &Message);
-    if (Status == NTASI_RTKIT_RUNTIME_NO_MESSAGE ||
-        Status == NTASI_RTKIT_RUNTIME_OK) {
+    if (Status == NTASI_RTKIT_RUNTIME_NO_MESSAGE) {
+        KeStallExecutionProcessor(APPLE_DISPLAY_IBOOT_NO_MESSAGE_STALL_US);
+        return 0;
+    }
+    if (Status == NTASI_RTKIT_RUNTIME_OK) {
         return 0;
     }
     if (Status != NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleDisplay: iBoot pump transport error status=%d\n",
+                   Status);
         return -1;
     }
     if (Message.endpoint == ASI_DCP_SYSTEM_ENDPOINT &&
@@ -657,32 +663,47 @@ static int AppleDisplayPumpOne(void *Opaque)
         return 0;
     }
     /*
-     * IOMFB mode shares the one mailbox FIFO between two live endpoints, so
-     * a dcpep word can surface while an iboot command is being pumped: a
-     * steady-state client callback (D209 get_time, D576 hotplug) after a
-     * successful open, or the tail of an abandoned storm after a failed
-     * one.  Failing the iboot command over it would let the optional
-     * endpoint poison the proven one; dropping it would leave DCP waiting
-     * on an un-ACKed callback.  Dispatch it to the client instead.  In the
-     * default IBOOT mode IomfbClientActive is never set and this path is
-     * byte-for-byte the old behavior.
+     * Both IOMFB and iBoot modes share one mailbox FIFO while endpoint 0x37
+     * (dcpep) is initialized. Dispatch any interleaved dcpep word whenever no
+     * blocking dcpep call owns its ACK so unsolicited endpoint-0x37 traffic
+     * never aborts an in-flight iBoot command with a protocol error.
      */
 #if AGXW_ENABLE_IOMFB_CLIENT
     if (Message.endpoint == ASI_DCPEP_ENDPOINT &&
-        Platform->IomfbClientActive &&
         Platform->Dcpep.initialized != 0 &&
         Platform->Dcpep.call_pending ==
             asi_dcp_dcpep_runtime_outstanding(&Platform->Dcpep)) {
-        return asi_dcp_dcpep_runtime_dispatch(&Platform->Dcpep,
-                                              Message.payload) < 0
-                   ? -1
-                   : 0;
+        int DcpepStatus = asi_dcp_dcpep_runtime_dispatch(&Platform->Dcpep,
+                                                         Message.payload);
+        if (DcpepStatus < 0) {
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleDisplay: iBoot pump dcpep dispatch error=%d "
+                       "payload=%llx (ignored)\n",
+                       DcpepStatus, (unsigned long long)Message.payload);
+        }
+        return 0;
     }
 #endif
-    if (Message.endpoint != ASI_DCP_IB_ENDPOINT ||
-        asi_dcp_afk_transport_handle(&Platform->IbootAfk,
-                                       Message.payload) < 0) {
-        return -1;
+    if (Message.endpoint != ASI_DCP_IB_ENDPOINT) {
+        /* Match AppleDcpDcpepRuntimeCore's governing rule: unrecognised
+         * foreign coprocessor endpoints are ignorable-and-logged, never a
+         * fatal iBoot protocol error that poisons channel_dirty. */
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleDisplay: iBoot pump ignoring foreign ep=0x%x "
+                   "payload=%llx\n",
+                   (ULONG)Message.endpoint,
+                   (unsigned long long)Message.payload);
+        return 0;
+    }
+    {
+        int AfkStatus = asi_dcp_afk_transport_handle(&Platform->IbootAfk,
+                                                     Message.payload);
+        if (AfkStatus < 0) {
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleDisplay: iBoot AFK handle error=%d payload=%llx\n",
+                       AfkStatus, (unsigned long long)Message.payload);
+            return -1;
+        }
     }
     return 0;
 }
@@ -1028,7 +1049,10 @@ typedef struct _APPLE_DISPLAY_IOMFB_MAPPING {
  *
  * IBOOT mode (knob=0, the default) never arms any of this.
  */
-#define APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US (10u * 1000u * 1000u)
+/* Healthy spin-pumped A401 bring-up completes in ~29-72 ms. Bound the
+ * APC_LEVEL spin to 2.5 s so a wedged DCP falls back cleanly to iBoot
+ * without freezing Windows boot. */
+#define APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US (2500u * 1000u)
 
 /* After a failed open, keep answering whatever DCP is still sending for at
  * most this long (or until it goes quiet), so the firmware is not left
@@ -1186,14 +1210,9 @@ static int AppleDisplayIomfbOpsMapPhysical(void *Opaque, uint64_t Physical,
 static int AppleDisplayIomfbPiodmaExtraInvalidate(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
 {
-    uint32_t PollReads;
-
     if (Platform->PiodmaSidDart != NULL &&
         Platform->PiodmaSidDart != Platform->PiodmaMapDart) {
-        return ntasi_dart_t8110_handoff_invalidate(
-                   &Platform->PiodmaSidDart->Io,
-                   Platform->PiodmaSidDart->Sid,
-                   NTASI_DART_T8110_HANDOFF_MAX_POLLS, &PollReads) == 0
+        return AppleDisplayDartPlatformInvalidate(Platform->PiodmaSidDart) == 0
                    ? 0
                    : -1;
     }
@@ -1462,7 +1481,7 @@ static VOID AppleDisplaySystemEndpointStart(
         Platform->SystemEpStatus = STATUS_DEVICE_PROTOCOL_ERROR;
         return;
     }
-    for (Attempt = 0; Attempt < APPLE_DISPLAY_RTKIT_POLL_LIMIT; Attempt++) {
+    for (Attempt = 0; Attempt < APPLE_DISPLAY_SYSTEM_EP_POLL_LIMIT; Attempt++) {
         if (Platform->SystemAfk.afk.state == NTASI_AFK_STATE_STARTED) {
             break;
         }
@@ -1513,14 +1532,25 @@ static NTSTATUS AppleDisplayIomfbClientBringUp(
      * IOMMU control, not display registers DCP maps for itself.
      */
     RtlZeroMemory(Regs, sizeof(Regs));
-    Regs[0].base = ASI_DISP_DCP_REG0_BASE;
-    Regs[0].length = ASI_DISP_DCP_REG0_LENGTH;
-    Regs[1].base = ASI_DISP_DCP_REG1_BASE;
-    Regs[1].length = ASI_DISP_DCP_REG1_LENGTH;
-    Regs[2].base = ASI_DISP_DCP_REG2_BASE;
-    Regs[2].length = ASI_DISP_DCP_REG2_LENGTH;
-    Regs[3].base = ASI_DISP_DCP_REG3_BASE;
-    Regs[3].length = ASI_DISP_DCP_REG3_LENGTH;
+    if (Platform->Dart != NULL && Platform->Dart->IsT6000) {
+        Regs[0].base = ASI_DISP_T6000_DCP_REG0_BASE;
+        Regs[0].length = ASI_DISP_T6000_DCP_REG0_LENGTH;
+        Regs[1].base = ASI_DISP_T6000_DCP_REG1_BASE;
+        Regs[1].length = ASI_DISP_DCP_REG1_LENGTH;
+        Regs[2].base = ASI_DISP_T6000_DCP_REG2_BASE;
+        Regs[2].length = ASI_DISP_DCP_REG2_LENGTH;
+        Regs[3].base = ASI_DISP_T6000_DCP_REG3_BASE;
+        Regs[3].length = ASI_DISP_DCP_REG3_LENGTH;
+    } else {
+        Regs[0].base = ASI_DISP_DCP_REG0_BASE;
+        Regs[0].length = ASI_DISP_DCP_REG0_LENGTH;
+        Regs[1].base = ASI_DISP_DCP_REG1_BASE;
+        Regs[1].length = ASI_DISP_DCP_REG1_LENGTH;
+        Regs[2].base = ASI_DISP_DCP_REG2_BASE;
+        Regs[2].length = ASI_DISP_DCP_REG2_LENGTH;
+        Regs[3].base = ASI_DISP_DCP_REG3_BASE;
+        Regs[3].length = ASI_DISP_DCP_REG3_LENGTH;
+    }
     Regs[4].base = APPLE_DISPLAY_IOMFB_PMGR_DCP_BASE;
     Regs[4].length = APPLE_DISPLAY_IOMFB_PMGR_DCP_LENGTH;
 
@@ -1537,6 +1567,12 @@ static NTSTATUS AppleDisplayIomfbClientBringUp(
     CoreStatus = asi_dcp_iomfb_client_init(
         &Platform->Iomfb, ASI_DCP_IOMFB_FW_V13_5, &AppleDisplayIomfbOps,
         Platform, Regs, 5u, 4u, APPLE_DISPLAY_IOMFB_BW_SCRATCH_OFFSET, true);
+    if (CoreStatus == ASI_DCP_IOMFB_OK) {
+        Platform->Iomfb.panel_16 =
+            (Platform->SurfaceWidth == 3456u && Platform->SurfaceHeight == 2234u)
+                ? 1u
+                : 0u;
+    }
     if (CoreStatus != ASI_DCP_IOMFB_OK) {
         ExFreePoolWithTag(Platform->IomfbMappings,
                           APPLE_DISPLAY_RTKIT_POOL_TAG);
@@ -1676,7 +1712,11 @@ static NTSTATUS AppleDisplayIomfbSetNativeMode(
         APPLE_DISPLAY_IOMFB_OPEN_QUIET_POLLS;
     Platform->Dcpep.call_deadline_us =
         StartUs + ASI_DISP_IOMFB_MODESET_DEADLINE_US;
-    Platform->DcpepPumpSpin = FALSE;
+    /* StartDevice holds DcpRuntimeLock (APC_LEVEL), where the high-res timer
+     * pump falls back to tick-quantized KeDelayExecutionThread sleeps. Spin at
+     * 10 us like A401 bring-up so the ~65 A412 callbacks and PIODMA requests
+     * complete well inside the wall-clock deadline. */
+    Platform->DcpepPumpSpin = TRUE;
     CoreStatus = asi_dcp_iomfb_client_set_digital_out_mode(
         &Platform->Iomfb, Selected.color_mode_id, Selected.timing_mode_id,
         &FirmwareResult);
@@ -1689,7 +1729,8 @@ static NTSTATUS AppleDisplayIomfbSetNativeMode(
     ElapsedMs = EndUs > StartUs ? (EndUs - StartUs) / 1000u : 0u;
     ModeContext->A412ElapsedMs =
         ElapsedMs > UINT32_MAX ? UINT32_MAX : (uint32_t)ElapsedMs;
-    if (CoreStatus == ASI_DCP_IOMFB_OK) {
+    /* A well-formed reply can still reject the timing. */
+    if (CoreStatus == ASI_DCP_IOMFB_OK && FirmwareResult == 0u) {
         ModeContext->A412Status = STATUS_SUCCESS;
         DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                    "AppleDisplay: IOMFB A412 timing=%lu color=%lu "
@@ -1705,6 +1746,43 @@ static NTSTATUS AppleDisplayIomfbSetNativeMode(
                                   ? STATUS_IO_TIMEOUT
                                   : STATUS_DEVICE_PROTOCOL_ERROR;
     return ModeContext->A412Status;
+}
+
+/*
+ * MEASURED on J416s (T6020, 13.5 DCP): with the IOMFB client open, the iBoot
+ * endpoint's SET_POWER(0) cuts the backlight but never answers, and every swap
+ * after it times out, so the panel stays dark until the driver restarts.  The
+ * power transition needs its dcpep callbacks answered, and A472 is the call
+ * whose wait does that.
+ */
+static NTSTATUS AppleDisplayIomfbSetPower(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, BOOLEAN Power)
+{
+    uint32_t SavedQuiet = Platform->Dcpep.call_quiet_poll_limit;
+    uint64_t SavedDeadline = Platform->Dcpep.call_deadline_us;
+    BOOLEAN SavedSpin = Platform->DcpepPumpSpin;
+    uint32_t FirmwareResult = 0u;
+    int CoreStatus;
+
+    Platform->Dcpep.call_quiet_poll_limit =
+        APPLE_DISPLAY_IOMFB_OPEN_QUIET_POLLS;
+    Platform->Dcpep.call_deadline_us =
+        AppleDisplayDcpepNowUs(Platform) + ASI_DISP_IOMFB_MODESET_DEADLINE_US;
+    Platform->DcpepPumpSpin = FALSE;
+    CoreStatus = asi_dcp_iomfb_client_set_power_state(
+        &Platform->Iomfb, Power != FALSE, &FirmwareResult);
+    Platform->DcpepPumpSpin = SavedSpin;
+    Platform->Dcpep.call_deadline_us = SavedDeadline;
+    Platform->Dcpep.call_quiet_poll_limit = SavedQuiet;
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
+               "AppleDisplay: IOMFB A472 power=%u core=%d result=%08lx\n",
+               Power ? 1u : 0u, CoreStatus, FirmwareResult);
+    /* MEASURED on J416s: 0 for both off and on. Anything else is a refusal,
+     * and the caller must not record the panel as off. */
+    if (CoreStatus == ASI_DCP_IOMFB_OK && FirmwareResult == 0u)
+        return STATUS_SUCCESS;
+    return Platform->Dcpep.channel_dirty != 0u ? STATUS_IO_TIMEOUT
+                                               : STATUS_DEVICE_PROTOCOL_ERROR;
 }
 
 static NTSTATUS AppleDisplayIomfbClientTeardown(
@@ -2057,7 +2135,8 @@ static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
             (VOID)AppleDisplayRtkitPlatformNotifyMappedSwap(
                 Platform, &Event);
             AppleDisplayTransactionCloseAdmissions(
-                Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+                Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+                APPLE_DISPLAY_CLOSE_SITE_D589_MISS);
         }
         if (SwapStatus == ASI_DISP_SWAP_OK) {
             (VOID)AppleDisplayDirectV3Increment64(
@@ -2090,7 +2169,8 @@ static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
              * present, fail closed instead of composing later state onto a
              * surface firmware rejected. */
             AppleDisplayTransactionCloseAdmissions(
-                Platform, ASI_DISP_SWAP_ABANDON_ABORTED);
+                Platform, ASI_DISP_SWAP_ABANDON_ABORTED,
+                APPLE_DISPLAY_CLOSE_SITE_D592_ABORT);
         } else if (SwapStatus == ASI_DISP_SWAP_ERR_NOT_FOUND) {
             RtlZeroMemory(&Event, sizeof(Event));
             Event.swap_id = SwapId;
@@ -2099,7 +2179,8 @@ static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
             (VOID)AppleDisplayRtkitPlatformNotifyMappedSwap(
                 Platform, &Event);
             AppleDisplayTransactionCloseAdmissions(
-                Platform, ASI_DISP_SWAP_ABANDON_ABORTED);
+                Platform, ASI_DISP_SWAP_ABANDON_ABORTED,
+                APPLE_DISPLAY_CLOSE_SITE_D592_ABORT_MISS);
         }
         return 0;
     }
@@ -2197,6 +2278,11 @@ volatile LONG AppleDisplaySwapStartFailReason;
 volatile LONG64 AppleDisplaySwapStartTicks;
 volatile LONG64 AppleDisplaySwapStartCount;
 volatile LONG64 AppleDisplaySwapStartMax;
+volatile LONG AppleDisplayCloseAdmissionsSite;
+volatile LONG AppleDisplayCloseAdmissionsCount;
+static uint32_t AppleDisplayWaitTargetToken;
+static BOOLEAN AppleDisplayWaitTargetDone;
+static NTSTATUS AppleDisplayWaitTargetStatus;
 volatile LONG64 AppleDisplaySwapSubmitTicks;
 volatile LONG64 AppleDisplaySwapSubmitCount;
 volatile LONG64 AppleDisplaySwapSubmitMax;
@@ -2369,7 +2455,8 @@ static VOID AppleDisplayRtkitPlatformRejectCursor(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     const struct AppleDisplaySwapSubmitContext *Context);
 
-#define APPLE_DISPLAY_TRANSACTION_WAIT_US (500u * 1000u)
+#define APPLE_DISPLAY_TRANSACTION_WAIT_US (2000u * 1000u)
+#define APPLE_DISPLAY_BOOT_TRANSACTION_WAIT_US (2000u * 1000u)
 
 static uint32_t AppleDisplayNextHostToken(VOID)
 {
@@ -2387,6 +2474,12 @@ static VOID AppleDisplayTransactionCommandDone(
     AppleDisplayCommandDoneStatus = Status;
     KeMemoryBarrier();
     AppleDisplayCommandDoneToken = HostToken;
+    if (AppleDisplayWaitTargetToken != 0u &&
+        HostToken == AppleDisplayWaitTargetToken) {
+        AppleDisplayWaitTargetStatus = Status;
+        KeMemoryBarrier();
+        AppleDisplayWaitTargetDone = TRUE;
+    }
 }
 
 static VOID AppleDisplayTransactionClearActiveContext(VOID)
@@ -2455,8 +2548,10 @@ static VOID AppleDisplayTransactionAbortUnbound(
 
 static VOID AppleDisplayTransactionCloseAdmissions(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
-    enum asi_disp_swap_abandon_reason Reason)
+    enum asi_disp_swap_abandon_reason Reason, ULONG Site)
 {
+    (VOID)InterlockedExchange(&AppleDisplayCloseAdmissionsSite, (LONG)Site);
+    (VOID)InterlockedIncrement(&AppleDisplayCloseAdmissionsCount);
     asi_disp_swap_close_presents(&Platform->Swap);
     asi_disp_transaction_close(&AppleDisplayTransactions);
     AppleDisplayTransactionAbortUnbound(Platform, Reason);
@@ -2472,7 +2567,8 @@ static NTSTATUS AppleDisplayTransactionFailPendingCommand(
      * epoch first so a physical-completion-wins callback cannot advance the
      * FIFO onto the command channel being failed. */
     AppleDisplayTransactionCloseAdmissions(
-        Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+        Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+        APPLE_DISPLAY_CLOSE_SITE_FAIL_PENDING);
     if (asi_dcp_dcpep_runtime_outstanding(&Platform->Dcpep) != 0u &&
         asi_dcp_dcpep_runtime_fail_pending(
             &Platform->Dcpep, CoreStatus) !=
@@ -2531,33 +2627,53 @@ static NTSTATUS AppleDisplayTransactionWaitCommand(
 {
     uint64_t Deadline;
     int CoreStatus;
+    NTSTATUS Result;
 
-    Deadline = AppleDisplayDcpepNowUs(Platform) +
-               APPLE_DISPLAY_TRANSACTION_WAIT_US;
-    while (AppleDisplayCommandDoneToken != HostToken) {
+    if (AppleDisplayCommandDoneToken == HostToken)
+        return AppleDisplayCommandDoneStatus;
+    /* Track the exact target token separately from the global last-done token
+     * so AppleDisplayTransactionAdvance() starting/failing a coalesced aux
+     * transaction inside service() cannot clobber this waiter's verdict and
+     * force a spurious timeout while a visibility-off black frame is latched. */
+    AppleDisplayWaitTargetStatus = STATUS_UNSUCCESSFUL;
+    AppleDisplayWaitTargetDone = FALSE;
+    KeMemoryBarrier();
+    AppleDisplayWaitTargetToken = HostToken;
+
+    Deadline = Platform->Dcpep.call_deadline_us;
+    if (Deadline == 0u)
+        Deadline = AppleDisplayDcpepNowUs(Platform) +
+                   APPLE_DISPLAY_TRANSACTION_WAIT_US;
+    while (!AppleDisplayWaitTargetDone) {
         CoreStatus = asi_dcp_dcpep_runtime_service(&Platform->Dcpep);
         if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE) {
             if (AppleDisplayDcpepNowUs(Platform) >= Deadline) {
+                AppleDisplayWaitTargetToken = 0u;
                 return AppleDisplayTransactionFailPendingCommand(
                     Platform, ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT);
             }
             if (AppleDisplayDcpepPump(Platform) != 0) {
+                AppleDisplayWaitTargetToken = 0u;
                 return AppleDisplayTransactionFailPendingCommand(
                     Platform, ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT);
             }
             continue;
         }
         if (CoreStatus != ASI_DCP_DCPEP_RUNTIME_OK) {
+            AppleDisplayWaitTargetToken = 0u;
             return AppleDisplayTransactionFailPendingCommand(
                 Platform, CoreStatus);
         }
         if (AppleDisplayDcpepNowUs(Platform) >= Deadline &&
-            AppleDisplayCommandDoneToken != HostToken) {
+            !AppleDisplayWaitTargetDone) {
+            AppleDisplayWaitTargetToken = 0u;
             return AppleDisplayTransactionFailPendingCommand(
                 Platform, ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT);
         }
     }
-    return AppleDisplayCommandDoneStatus;
+    Result = AppleDisplayWaitTargetStatus;
+    AppleDisplayWaitTargetToken = 0u;
+    return Result;
 }
 
 static NTSTATUS AppleDisplayTransactionWaitProbe(
@@ -2566,8 +2682,10 @@ static NTSTATUS AppleDisplayTransactionWaitProbe(
     uint64_t Deadline;
     int CoreStatus;
 
-    Deadline = AppleDisplayDcpepNowUs(Platform) +
-               APPLE_DISPLAY_TRANSACTION_WAIT_US;
+    Deadline = Platform->Dcpep.call_deadline_us;
+    if (Deadline == 0u)
+        Deadline = AppleDisplayDcpepNowUs(Platform) +
+                   APPLE_DISPLAY_TRANSACTION_WAIT_US;
     while (AppleDisplayProbeTerminalToken != HostToken) {
         CoreStatus = asi_dcp_dcpep_runtime_service(&Platform->Dcpep);
         if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE) {
@@ -2924,6 +3042,10 @@ static NTSTATUS AppleDisplayTransactionStartRequest(
         Cursor != NULL ? Cursor->Generation : 0u;
     AppleDisplaySwapSubmitCtx.Config.cursor_visible =
         Cursor != NULL && Cursor->Visible != FALSE;
+    AppleDisplaySwapSubmitCtx.Config.cursor_clear =
+        (!AppleDisplaySwapSubmitCtx.Config.cursor_visible &&
+         AppleDisplayAcceptedCursor.Valid &&
+         AppleDisplayAcceptedCursor.Visible != FALSE) ? true : false;
     AppleDisplaySwapSubmitCtx.Config.cursor_surface_id = 4u;
     AppleDisplaySwapSubmitCtx.Config.cursor_iova =
         Cursor != NULL ? Cursor->Dva : 0u;
@@ -3032,7 +3154,8 @@ static VOID AppleDisplayTransactionAdvance(
         AppleDisplayTransactionClearActiveContext();
         if (CoreStatus != ASI_DISP_TRANSACTION_OK) {
             AppleDisplayTransactionCloseAdmissions(
-                Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+                Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+                APPLE_DISPLAY_CLOSE_SITE_TX_FINISH);
             return;
         }
         if (!HasNext)
@@ -3090,7 +3213,8 @@ static void AppleDisplaySwapStartFailed(
     AppleDisplayTransactionCommandDone(HostToken, Status);
     if (CloseAdmissions) {
         AppleDisplayTransactionCloseAdmissions(
-            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+            APPLE_DISPLAY_CLOSE_SITE_A407_FAIL);
         AppleDisplayTransactionClearActiveContext();
         return;
     }
@@ -3206,7 +3330,8 @@ static void AppleDisplaySwapStartDone(void *cookie, int status,
         AppleDisplayTransactionCommandDone(
             ctx->HostToken, STATUS_DEVICE_PROTOCOL_ERROR);
         AppleDisplayTransactionCloseAdmissions(
-            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+            APPLE_DISPLAY_CLOSE_SITE_A408_PUSH_FAIL);
         AppleDisplayTransactionClearActiveContext();
     }
 }
@@ -3283,7 +3408,8 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
         AppleDisplayTransactionCommandDone(
             HostToken, STATUS_DEVICE_PROTOCOL_ERROR);
         AppleDisplayTransactionCloseAdmissions(
-            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+            APPLE_DISPLAY_CLOSE_SITE_A408_MALFORMED);
         AppleDisplayTransactionClearActiveContext();
         return;
     }
@@ -3343,7 +3469,8 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
         AppleDisplayTransactionCommandDone(
             HostToken, STATUS_DEVICE_PROTOCOL_ERROR);
         AppleDisplayTransactionCloseAdmissions(
-            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+            APPLE_DISPLAY_CLOSE_SITE_A408_ACCEPT_FAIL);
         AppleDisplayTransactionClearActiveContext();
         return;
     }
@@ -3473,7 +3600,7 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
         CoreStatus == ASI_DCP_AFK_TRANSPORT_OK ? TRUE : FALSE;
     CoreStatus = asi_dcp_iboot_runtime_init(
         &Platform->Iboot, &Platform->IbootAfk, &Dart->Runtime,
-        &AppleDisplayIbootOps, Platform, APPLE_DISPLAY_RTKIT_POLL_LIMIT);
+        &AppleDisplayIbootOps, Platform, APPLE_DISPLAY_IBOOT_POLL_LIMIT);
     if (CoreStatus != ASI_DCP_IBOOT_RUNTIME_OK) {
         goto PrepareFailed;
     }
@@ -3653,7 +3780,8 @@ static BOOLEAN AppleDisplayRtkitPlatformNotifyMappedSwap(
         AppleDisplayDirectV3Write32(
             &AppleDisplayDirectV3Diagnostics.token_map_last_origin, 0u);
         AppleDisplayTransactionCloseAdmissions(
-            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+            APPLE_DISPLAY_CLOSE_SITE_TOKEN_MAP_MISS);
         return FALSE;
     }
     (VOID)AppleDisplayDirectV3Increment64(
@@ -3877,7 +4005,8 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
             if (!NT_SUCCESS(Status)) {
                 if (Status == STATUS_IO_TIMEOUT) {
                     AppleDisplayTransactionCloseAdmissions(
-                        Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+                        Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+                        APPLE_DISPLAY_CLOSE_SITE_WAIT_CMD_TIMEOUT);
                 }
                 return Status;
             }
@@ -3886,7 +4015,8 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
             Status = AppleDisplayTransactionWaitProbe(Platform, SwapId);
             if (!NT_SUCCESS(Status)) {
                 AppleDisplayTransactionCloseAdmissions(
-                    Platform, ASI_DISP_SWAP_ABANDON_DEADLINE);
+                    Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+                    APPLE_DISPLAY_CLOSE_SITE_WAIT_PROBE_FAIL);
                 return Status;
             }
         }
@@ -3921,8 +4051,23 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
     Status = AppleDisplayIbootSetSurface(
         Platform, DeviceAddress, Stride, Width, Height);
     if (!NT_SUCCESS(Status)) {
-        (void)asi_disp_swap_uncertain(
-            &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleDisplay: iBoot SET_SURFACE failed status=%08x "
+                   "swap_id=%lu dva=%llx channel_dirty=%u\n",
+                   (ULONG)Status, (ULONG)SwapId,
+                   (unsigned long long)DeviceAddress,
+                   (ULONG)Platform->Iboot.channel_dirty);
+        if (Platform->Iboot.channel_dirty == 0u) {
+            (void)asi_disp_swap_abandoned(
+                &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_REJECTED);
+        } else {
+            (void)asi_disp_swap_uncertain(
+                &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
+        }
+        /* IBOOT_SYNC has no asynchronous completion callback. Never return a
+         * non-zero swap_id on failure or the caller will arm PendingPresent
+         * waiting forever for a callback that does not exist. */
+        *OutSwapId = 0;
         return Status;
     }
     if (asi_disp_swap_accept(&Platform->Swap, SwapId) != ASI_DISP_SWAP_OK)
@@ -3984,15 +4129,100 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
         TRUE, TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_V3, OutSwapId);
 }
 
+/* The pushed A407, its chained A408 and (for a probe) the matching
+ * D589 share one budget. A longer outer wait alone leaves the pushed
+ * command subject to the steady-state 500 ms timeout. */
+static NTSTATUS AppleDisplayBootSwap(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    enum apple_display_transaction_origin Origin, uint32_t *OutSwapId)
+{
+    BOOLEAN SavedSpin = Platform->DcpepPumpSpin;
+    uint64_t SavedDeadline = Platform->Dcpep.call_deadline_us;
+    NTSTATUS Status;
+
+    Platform->DcpepPumpSpin = TRUE;
+    Platform->Dcpep.call_deadline_us =
+        AppleDisplayDcpepNowUs(Platform) + APPLE_DISPLAY_BOOT_TRANSACTION_WAIT_US;
+    Status = AppleDisplayRtkitPlatformPublishSurfaceTransaction(
+        Platform, Platform->SurfaceDva, Platform->SurfaceStride,
+        Platform->SurfaceWidth, Platform->SurfaceHeight, 0u,
+        TRUE, TRUE, Origin, OutSwapId);
+    Platform->Dcpep.call_deadline_us = SavedDeadline;
+    Platform->DcpepPumpSpin = SavedSpin;
+    return Status;
+}
+
 NTSTATUS AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
     _In_ uint32_t Width, _In_ uint32_t Height,
     _In_ uint64_t SurfaceToken, _Out_ uint32_t *OutSwapId)
 {
-    return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
-        Platform, DeviceAddress, Stride, Width, Height, SurfaceToken,
-        TRUE, TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_PROBE, OutSwapId);
+    if (Platform == NULL || DeviceAddress != Platform->SurfaceDva ||
+        Stride != Platform->SurfaceStride || Width != Platform->SurfaceWidth ||
+        Height != Platform->SurfaceHeight || SurfaceToken != 0u)
+        return STATUS_INVALID_PARAMETER;
+    return AppleDisplayBootSwap(
+        Platform, APPLE_DISPLAY_TRANSACTION_ORIGIN_PROBE, OutSwapId);
+}
+
+NTSTATUS AppleDisplayRtkitPlatformStageCursorLocked(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t Generation,
+    _In_ BOOLEAN Visible, _In_ uint64_t DeviceAddress,
+    _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride,
+    _In_ uint32_t SrcX, _In_ uint32_t SrcY,
+    _In_ uint32_t DstX, _In_ uint32_t DstY,
+    _In_ uint32_t RectWidth, _In_ uint32_t RectHeight)
+{
+    PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT Cursor;
+
+    if (Generation == 0u)
+        return STATUS_INVALID_PARAMETER;
+    if (Platform == NULL || !Platform->DcpepReady ||
+        !Platform->IomfbClientOpen) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (Visible &&
+        (DeviceAddress == 0u || Width == 0u || Height == 0u ||
+         Width > ASI_DCPEP_CURSOR_SURFACE_MAX_WIDTH ||
+         Height > ASI_DCPEP_CURSOR_SURFACE_MAX_HEIGHT ||
+         Stride != Width * 4u ||
+         Stride % ASI_DCPEP_BLEND_PITCH_ALIGNMENT != 0u ||
+         RectWidth < ASI_DCPEP_BLEND_MIN_WIDTH ||
+         RectHeight < ASI_DCPEP_BLEND_MIN_HEIGHT ||
+         SrcX >= Width || SrcY >= Height ||
+         RectWidth > Width - SrcX || RectHeight > Height - SrcY ||
+         (Platform->CurrentSurfaceWidth != 0u &&
+          (DstX >= Platform->CurrentSurfaceWidth ||
+           RectWidth > Platform->CurrentSurfaceWidth - DstX)) ||
+         (Platform->CurrentSurfaceHeight != 0u &&
+          (DstY >= Platform->CurrentSurfaceHeight ||
+           RectHeight > Platform->CurrentSurfaceHeight - DstY)))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Cursor = AppleDisplayPlatformCursorFor(Platform);
+    if (Cursor == NULL) {
+        if (AppleDisplayPlatformCursor.Owner != NULL)
+            return STATUS_DEVICE_BUSY;
+        RtlZeroMemory(&AppleDisplayPlatformCursor,
+                      sizeof(AppleDisplayPlatformCursor));
+        AppleDisplayPlatformCursor.Owner = Platform;
+        Cursor = &AppleDisplayPlatformCursor;
+    }
+    Cursor->Generation = Generation;
+    Cursor->Visible = Visible;
+    Cursor->Dva = DeviceAddress;
+    Cursor->Width = Width;
+    Cursor->Height = Height;
+    Cursor->Stride = Stride;
+    Cursor->SrcX = SrcX;
+    Cursor->SrcY = SrcY;
+    Cursor->DstX = DstX;
+    Cursor->DstY = DstY;
+    Cursor->RectWidth = RectWidth;
+    Cursor->RectHeight = RectHeight;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
@@ -4524,7 +4754,9 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
             Platform->SurfacePublished = FALSE;
             Platform->InheritedScanoutRetained = FALSE;
         }
-        Status = AppleDisplayIbootSetPower(Platform, Power);
+        Status = Platform->IomfbClientOpen
+                     ? AppleDisplayIomfbSetPower(Platform, Power)
+                     : AppleDisplayIbootSetPower(Platform, Power);
         if (!NT_SUCCESS(Status)) {
             return Status;
         }
@@ -4543,11 +4775,15 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
 
         Delay.QuadPart = -1000000;
         (void)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
-        Status = AppleDisplayIbootSetSurface(
-            Platform, Platform->SurfaceDva, Platform->SurfaceStride,
-            Platform->SurfaceWidth, Platform->SurfaceHeight);
-        if (!NT_SUCCESS(Status)) {
-            return Status;
+        /* The client keeps its mode across A472, and the next swap brings the
+         * picture back. Repeating A412 here takes 2 s, long enough for dxgkrnl
+         * to declare the adapter hung; the iBoot endpoint no longer answers. */
+        if (!Platform->IomfbClientOpen) {
+            Status = AppleDisplayIbootSetSurface(
+                Platform, Platform->SurfaceDva, Platform->SurfaceStride,
+                Platform->SurfaceWidth, Platform->SurfaceHeight);
+            if (!NT_SUCCESS(Status))
+                return Status;
         }
         Platform->CurrentSurfaceToken = 0;
         Platform->CurrentSurfaceDva = Platform->SurfaceDva;
@@ -4588,6 +4824,8 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     }
     (void)InterlockedExchange(&Platform->Crashed, 0);
     Platform->QuiesceComplete = FALSE;
+    Platform->IbootSwapPipelined = FALSE;
+    Platform->IbootPreviousSwapId = 0;
     Platform->SurfacePublished = FALSE;
     Platform->IbootReady = FALSE;
     Platform->SelectedTimingFps16_16 = 0;
@@ -4643,35 +4881,47 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
      * Keep dcpep optional during bring-up.  Failure retains its exact status
      * and the proven fixed-60-Hz iBoot path still completes.
      */
-    CoreStatus = ntasi_rtkit_runtime_start_endpoint(
-        &Platform->Transport.rtkit, ASI_DCPEP_ENDPOINT);
-    if (CoreStatus != NTASI_RTKIT_RUNTIME_OK) {
-        Platform->DcpepInitStatus = STATUS_NOT_FOUND;
-    } else {
-        CoreStatus = asi_dcp_rtkit_transport_allocate_application(
-            &Platform->Transport, ASI_DCPEP_ENDPOINT,
-            ASI_DCPEP_SHMEM_SIZE, &Platform->DcpepShared);
-        if (CoreStatus != ASI_DCP_RTKIT_TRANSPORT_OK) {
-            Platform->DcpepInitStatus = STATUS_INSUFFICIENT_RESOURCES;
+    /*
+     * Only start dcpep (endpoint 0x37) in IOMFB mode. Leaving endpoint 0x37
+     * open during IBOOT mode invites unsolicited dcpep traffic onto the shared
+     * RTKit mailbox and wakes the dcpep ring worker against iBoot SET_SURFACE
+     * traffic even though IomfbClientOpen is never true.
+     */
+    if (Platform->DcpClientMode == APPLE_DISPLAY_DCP_CLIENT_IOMFB) {
+        CoreStatus = ntasi_rtkit_runtime_start_endpoint(
+            &Platform->Transport.rtkit, ASI_DCPEP_ENDPOINT);
+        if (CoreStatus != NTASI_RTKIT_RUNTIME_OK) {
+            Platform->DcpepInitStatus = STATUS_NOT_FOUND;
         } else {
-            Platform->DcpepAllocated = TRUE;
-            CoreStatus = asi_dcp_dcpep_runtime_init(
-                &Platform->Dcpep, &Platform->Transport.rtkit,
-                (uint8_t *)Platform->DcpepShared.cpu_address,
-                Platform->DcpepShared.size,
-                Platform->DcpepShared.device_address,
-                &AppleDisplayDcpepOps, Platform);
-            if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
-                DcpepInitAttempted = TRUE;
-                CoreStatus =
-                    asi_dcp_dcpep_runtime_initialize(&Platform->Dcpep);
-            }
-            Platform->DcpepInitStatus =
-                AppleDisplayDcpepRuntimeStatus(CoreStatus);
-            if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
-                Platform->DcpepReady = TRUE;
+            CoreStatus = asi_dcp_rtkit_transport_allocate_application(
+                &Platform->Transport, ASI_DCPEP_ENDPOINT,
+                ASI_DCPEP_SHMEM_SIZE, &Platform->DcpepShared);
+            if (CoreStatus != ASI_DCP_RTKIT_TRANSPORT_OK) {
+                Platform->DcpepInitStatus = STATUS_INSUFFICIENT_RESOURCES;
             } else {
-                asi_dcp_dcpep_runtime_stop(&Platform->Dcpep);
+                Platform->DcpepAllocated = TRUE;
+                CoreStatus = asi_dcp_dcpep_runtime_init(
+                    &Platform->Dcpep, &Platform->Transport.rtkit,
+                    (uint8_t *)Platform->DcpepShared.cpu_address,
+                    Platform->DcpepShared.size,
+                    Platform->DcpepShared.device_address,
+                    &AppleDisplayDcpepOps, Platform);
+                if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
+                    BOOLEAN SavedSpin = Platform->DcpepPumpSpin;
+
+                    DcpepInitAttempted = TRUE;
+                    Platform->DcpepPumpSpin = TRUE;
+                    CoreStatus =
+                        asi_dcp_dcpep_runtime_initialize(&Platform->Dcpep);
+                    Platform->DcpepPumpSpin = SavedSpin;
+                }
+                Platform->DcpepInitStatus =
+                    AppleDisplayDcpepRuntimeStatus(CoreStatus);
+                if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
+                    Platform->DcpepReady = TRUE;
+                } else {
+                    asi_dcp_dcpep_runtime_stop(&Platform->Dcpep);
+                }
             }
         }
     }
@@ -4715,6 +4965,8 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
                        "keeping iboot completion path\n",
                        (ULONG)IomfbStatus, Platform->Iomfb.open_step,
                        Platform->Iomfb.open_status, Platform->Iomfb.boot1_step);
+            if (Platform->Dcpep.channel_dirty)
+                return IomfbStatus;
         }
     }
     if (!Platform->DcpepReady) {
@@ -4876,6 +5128,11 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     Platform->CurrentSurfaceHeight = Platform->SurfaceHeight;
     Platform->SurfacePublished = TRUE;
     Platform->IbootReady = TRUE;
+    if (!Platform->IomfbClientOpen) {
+        /* iBoot endpoint 0x23 retires direct surfaces synchronously on
+         * pipelined SET_SURFACE acknowledgement (APPLE_DISPLAY_COMPLETION_IBOOT_SYNC). */
+        asi_disp_swap_set_completion_source(&Platform->Swap, true);
+    }
     /* Complete the Asahi modeset sequence with one full A407/A408 primary
      * publication.  The old boot path sent A407 by itself and left DCP with
      * an open swap that no A408 ever completed.  This transaction waits only
@@ -4885,12 +5142,8 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
         uint32_t ModeSwapId;
 
         g_takeover_step = 6u;
-        Status = AppleDisplayRtkitPlatformPublishSurfaceTransaction(
-            Platform, Platform->CurrentSurfaceDva,
-            Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
-            Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken,
-            TRUE, TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY,
-            &ModeSwapId);
+        Status = AppleDisplayBootSwap(
+            Platform, APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY, &ModeSwapId);
         if (!NT_SUCCESS(Status))
             return Status;
     }
@@ -4922,29 +5175,47 @@ static BOOLEAN AppleDisplayRtkitInheritedHandoffSafe(
 }
 
 /* Failed-Start cleanup runs before Windows scanout admission. The only
- * SET_SURFACE that firmware could have observed is therefore the exact
- * inherited framebuffer configured before Boot. Under this proof, a bounded
- * physical DCP stop can replace an unavailable panel-off acknowledgement
- * without releasing any external scanout page still in hardware use. */
+ * surface firmware could have observed is therefore the exact inherited
+ * framebuffer (token == 0), or no SetSurface yet if IOMFB/A412 failed first.
+ * Under this proof, a bounded physical DCP stop can replace an unavailable
+ * panel-off acknowledgement and fall back cleanly to iBoot without releasing
+ * any external scanout page still in hardware use. */
 static BOOLEAN AppleDisplayRtkitFailedStartHandoffSafe(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
 {
+    uint32_t Index;
+
     if (Platform == NULL || AppleDisplayTransactionOwner != Platform ||
         !Platform->BootAttempted || !Platform->SurfaceConfigured ||
         Platform->CurrentSurfaceToken != 0u ||
-        Platform->CurrentSurfaceDva != Platform->SurfaceDva ||
-        Platform->CurrentSurfaceStride != Platform->SurfaceStride ||
-        Platform->CurrentSurfaceWidth != Platform->SurfaceWidth ||
-        Platform->CurrentSurfaceHeight != Platform->SurfaceHeight ||
-        Platform->Iboot.command_active != 0u ||
         AppleDisplayAcceptedCursorDva != 0u ||
         AppleDisplayTransactions.command_active != 0u ||
         asi_disp_transaction_queue_count(&AppleDisplayTransactions) != 0u ||
-        asi_disp_transaction_token_count(&AppleDisplayTransactions) != 0u ||
-        asi_disp_swap_has_live_ownership(&Platform->Swap) ||
+        asi_disp_swap_has_external_ownership(&Platform->Swap) ||
         asi_dcp_dcpep_runtime_outstanding(&Platform->Dcpep) != 0u ||
         AppleDisplaySwapSubmitCtx.Platform == Platform) {
         return FALSE;
+    }
+    if (Platform->SurfacePublished) {
+        if (Platform->CurrentSurfaceDva != Platform->SurfaceDva ||
+            Platform->CurrentSurfaceStride != Platform->SurfaceStride ||
+            Platform->CurrentSurfaceWidth != Platform->SurfaceWidth ||
+            Platform->CurrentSurfaceHeight != Platform->SurfaceHeight) {
+            return FALSE;
+        }
+    } else if (Platform->CurrentSurfaceDva != 0u) {
+        return FALSE;
+    }
+    for (Index = 0u; Index < ASI_DISP_TRANSACTION_TOKEN_CAPACITY; Index++) {
+        const struct asi_disp_transaction_token_owner *Owner =
+            &AppleDisplayTransactions.tokens[Index];
+
+        if (Owner->used != 0u &&
+            (Owner->surface_token != 0u ||
+             Owner->previous_cursor_token != 0u ||
+             Owner->next_cursor_token != 0u)) {
+            return FALSE;
+        }
     }
     return TRUE;
 }
@@ -4997,6 +5268,13 @@ static NTSTATUS AppleDisplayRtkitPlatformQuiesceInternal(
                 AppleDisplayRtkitInheritedHandoffSafe(Platform);
             if (!KeepInheritedScanout)
                 return STATUS_DEVICE_BUSY;
+        } else if (AllowFailedStartStop &&
+                   AppleDisplayRtkitFailedStartHandoffSafe(Platform)) {
+            /* A failed takeover before scanout admission has no external
+             * scanout owner. Keep the exact inherited surface live while the
+             * physical stop below terminates the dirty boot epoch, instead of
+             * powering the panel off first and forcing a recovery re-boot. */
+            KeepInheritedScanout = TRUE;
         } else {
             Status = AppleDisplayRtkitPlatformSetPanelPower(
                 Platform, FALSE);
@@ -5038,7 +5316,7 @@ static NTSTATUS AppleDisplayRtkitPlatformQuiesceInternal(
             NTASI_AFK_RUNTIME_OK) {
         ULONG Attempt;
 
-        for (Attempt = 0; Attempt < APPLE_DISPLAY_RTKIT_POLL_LIMIT;
+        for (Attempt = 0; Attempt < APPLE_DISPLAY_SYSTEM_EP_POLL_LIMIT;
              Attempt++) {
             if (Platform->SystemAfk.afk.state != NTASI_AFK_STATE_SHUTDOWN_SENT ||
                 AppleDisplayPumpOne(Platform) != 0) {

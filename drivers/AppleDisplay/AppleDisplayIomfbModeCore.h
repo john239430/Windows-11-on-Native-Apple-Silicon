@@ -7,9 +7,10 @@
 
 #include "../AppleDcp/AppleDcpIomfbCore.h"
 
-/* Asahi waits 8 seconds for DCP's internal modeset timeout, plus 500 ms for
- * the completion callback to arrive. */
-#define ASI_DISP_IOMFB_MODESET_DEADLINE_US UINT64_C(8500000)
+/* Healthy J316s/J414s A412 spin-pumped modeset completes in ~140-200 ms.
+ * Bound the APC_LEVEL spin budget to 2.0 s so a stalled DCP fails fast into
+ * the iBoot fallback instead of hanging boot for 8.5 s. */
+#define ASI_DISP_IOMFB_MODESET_DEADLINE_US UINT64_C(2000000)
 
 enum asi_disp_iomfb_mode_status {
     ASI_DISP_IOMFB_MODE_OK = 0,

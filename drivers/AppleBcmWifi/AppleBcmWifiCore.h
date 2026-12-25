@@ -6,8 +6,15 @@
 #include <stdint.h>
 
 #define APPLE_BCM_WIFI_VENDOR_ID              0x14e4u
+#define APPLE_BCM4378_WIFI_DEVICE_ID           0x4425u
 #define APPLE_BCM4387_WIFI_DEVICE_ID           0x4433u
 #define APPLE_BCM4388_WIFI_DEVICE_ID           0x4434u
+
+#define APPLE_BCM_WIFI_4378_RAM_BASE           0x00352000u
+#define APPLE_BCM_WIFI_4387_RAM_BASE           0x00740000u
+#define APPLE_BCM_WIFI_4387_RAM_SIZE           0x001f9000u
+#define APPLE_BCM_WIFI_4388_RAM_BASE           0x00200000u
+#define APPLE_BCM_WIFI_4388_RAM_SIZE           0x002e0000u
 
 #define APPLE_BCM_WIFI_SYNTHETIC_BAR0_SIZE      0x00010000u
 #define APPLE_BCM_WIFI_SYNTHETIC_BAR2_SIZE      0x00800000u
@@ -1602,8 +1609,10 @@ int AppleBcmWifiParseWifiOtpPage(const uint8_t *Page, size_t PageSize,
 /* ChipCommon "chipid" register (chip in bits[15:0], revision in
  * bits[19:16]) -> B0/C0 family letter per the documented rev<=3/rev>=4
  * threshold. Returns 1 and fills *RevisionLetter ('B' or 'C') if the chip
- * field matches 0x4388, 0 otherwise. */
+ * field matches 0x4378, 0x4387 or 0x4388, 0 otherwise. */
 int AppleBcmWifiWifiRevisionLetter(uint32_t ChipCommonId, char *RevisionLetter);
+uint32_t AppleBcmWifiRamBaseForChip(uint32_t ChipCommonId);
+uint32_t AppleBcmWifiRamSizePriorForChip(uint32_t ChipCommonId);
 /* Bluetooth OTP (BAR0 +0x415c, 0xe0 bytes) shares the same TLV/SYS_VENDOR
  * layout with chip tag 's' (stepping) and board tag 'V' (vendor). Exposed
  * here only for shared testing of the TLV parser; AppleBcmBluetooth.sys
@@ -1742,7 +1751,10 @@ int AppleBcmWifiManifestVerifyRole(
  * BRCMF_C_SCAN). See AppleBcmWifiBuildScanAbort() in AppleBcmWifiScanCore.h. */
 #define APPLE_BCM_WIFI_C_SCAN 50u
 #define APPLE_BCM_WIFI_C_DISASSOC 52u
+#define APPLE_BCM_WIFI_C_SET_PM 86u
+#define APPLE_BCM_WIFI_C_SET_SCB_AUTHORIZE 121u
 #define APPLE_BCM_WIFI_C_SET_WSEC 134u
+#define APPLE_BCM_WIFI_C_SET_FAKEFRAG 219u
 #define APPLE_BCM_WIFI_C_GET_VAR 262u
 #define APPLE_BCM_WIFI_C_SET_VAR 263u
 #define APPLE_BCM_WIFI_C_SET_WSEC_PMK 268u
@@ -1753,8 +1765,11 @@ int AppleBcmWifiManifestVerifyRole(
 #define APPLE_BCM_WIFI_WSEC_SWFLAG 0x0008u
 
 #define APPLE_BCM_WIFI_WPA_AUTH_DISABLED 0x0000u
+#define APPLE_BCM_WIFI_WPA_AUTH_UNSPECIFIED 0x0002u
 #define APPLE_BCM_WIFI_WPA_AUTH_PSK 0x0004u
+#define APPLE_BCM_WIFI_WPA2_AUTH_UNSPECIFIED 0x0040u
 #define APPLE_BCM_WIFI_WPA2_AUTH_PSK 0x0080u
+#define APPLE_BCM_WIFI_WPA2_AUTH_1X_SHA256 0x1000u
 #define APPLE_BCM_WIFI_WPA2_AUTH_PSK_SHA256 0x8000u
 #define APPLE_BCM_WIFI_WPA3_AUTH_SAE_PSK 0x40000u
 
@@ -1869,7 +1884,21 @@ enum apple_bcm_wifi_security {
      * AppleBcmWifiBuildAddCipherKeyOp().
      */
     APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST,
+    /*
+     * 802.1X Enterprise with the Windows host supplicant (WPA2-Enterprise and
+     * WPA3-Enterprise 128-bit): Windows runs EAP + 4-way handshake over 0x888E
+     * EAPOL and pushes PTK/GTK/IGTK via WDI_SET_ADD_CIPHER_KEYS.
+     *   - WPA2_ENTERPRISE_HOST:        wpa_auth = 0x0040 (AKM 00-0F-AC:01)
+     *   - WPA2_ENTERPRISE_SHA256_HOST: wpa_auth = 0x1000 (AKM 00-0F-AC:05)
+     */
+    APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST,
+    APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST,
 };
+
+#define APPLE_BCM_WIFI_SECURITY_IS_HOST_RSN(s) \
+    ((s) == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST || \
+     (s) == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST || \
+     (s) == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST)
 
 /* One IOVAR/FIL command ready to submit over the msgbuf IOCTL channel:
  * Command is a BRCMF_C_* id (SET_VAR for a named iovar, or a direct
@@ -1975,9 +2004,11 @@ int AppleBcmWifiBuildJoinFallbackOp(const uint8_t *Ssid, size_t SsidLength,
 struct apple_bcm_wifi_connect_options {
     uint8_t join_version;
     uint8_t vendor;
-    uint8_t mfp_hint;
+    uint8_t mfp_hint; /* 0 = none, 1 = CAPABLE, 2 = REQUIRED */
     const uint8_t *ie;
     size_t ie_length;
+    uint8_t have_bip_suite;
+    uint8_t bip_suite[4];
 };
 
 /* Worst case the versioned builder can emit: wpaie, infra, auth, wsec, mfp,
@@ -2169,6 +2200,11 @@ int AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
                                     const uint8_t PeerMac[6],
                                     const uint8_t *Rsc, size_t RscLength,
                                     struct apple_bcm_wifi_iovar_op *Op);
+
+int AppleBcmWifiBuildDeleteCipherKeyOp(uint32_t KeyIndex,
+                                       enum apple_bcm_wifi_key_kind Kind,
+                                       const uint8_t PeerMac[6],
+                                       struct apple_bcm_wifi_iovar_op *Op);
 
 
 
@@ -2599,5 +2635,170 @@ int AppleBcmWifiSizingQuirkPrecondition(int Bar0Mapped, uint32_t Bar0Length,
                                         uint32_t RequiredLength,
                                         uint32_t CommandStatus,
                                         int ApertureAnswered);
+
+/*
+ * Leaving D0, and what may touch BAR0/BAR2 afterwards.
+ *
+ * KMDF tears a started device down in this order (stop, remove, surprise
+ * removal while in D0, rebalance, system power-off):
+ *
+ *   EvtDeviceD0ExitPreInterruptsDisabled -> interrupts disconnected
+ *   -> EvtDeviceD0Exit(TargetState)
+ *   -> the Dx IRP goes down: pci.sys moves the function to D3hot
+ *   -> EvtDeviceReleaseHardware
+ *
+ * so ReleaseHardware runs with the function already out of D0. A BAR read
+ * there is a PCIe Unsupported Request, and Apple's root complex turns an
+ * Unsupported Request on a read into a synchronous external abort that kills
+ * the whole guest (MEASURED: ESR 0x92000410, DFSC 0x10). Config space is
+ * terminated by the root complex and stays safe in D3hot. The last point at
+ * which the device is guaranteed to decode is EvtDeviceD0Exit, so that is
+ * where the firmware quiesce runs, and every BAR accessor is gated shut
+ * before D0Exit returns.
+ *
+ * Portable mirrors of WDF_POWER_DEVICE_STATE. The driver C_ASSERTs each one
+ * against the WDK enum, so a host test and the driver cannot disagree.
+ */
+#define APPLE_BCM_WIFI_WDF_POWER_DEVICE_INVALID 0u
+#define APPLE_BCM_WIFI_WDF_POWER_DEVICE_D0 1u
+#define APPLE_BCM_WIFI_WDF_POWER_DEVICE_D1 2u
+#define APPLE_BCM_WIFI_WDF_POWER_DEVICE_D2 3u
+#define APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3 4u
+#define APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3_FINAL 5u
+#define APPLE_BCM_WIFI_WDF_POWER_DEVICE_PREPARE_FOR_HIBERNATION 6u
+
+/*
+ * AppleBcmWifiPlanD0Exit -- which steps EvtDeviceD0Exit runs, as flags.
+ * The flags are also the order the driver runs them in, low bit first:
+ *
+ *   STOP_POLL  stop the poll timer and wait for a running tick.
+ *   DRAIN      mark the device closing and wait for every rundown holder
+ *              (an IOCTL wait in a WDI work item, the ring-service DPC, a
+ *              poll tick) to leave. Nothing new can start after this.
+ *   HW_STOP    mask the mailbox and stop the rings (BAR0, device in D0).
+ *   QUIESCE    the release-slot F0 SSRESET: the firmware stops DMA before
+ *              ReleaseHardware hands the DART back.
+ *   CLOSE_GATE no BAR0/BAR2 access is issued again until D0Entry or
+ *              PrepareHardware reopens it.
+ *
+ * Every exit stops, drains and closes: the function is about to leave D0
+ * whatever the target. Every exit that powers the function down also stops
+ * the rings and quiesces the firmware while it is still in D0:
+ *
+ *   D3Final              stop, remove, surprise removal, rebalance, and a
+ *                        failed device restarting. ReleaseHardware follows
+ *                        with the function already in D3hot.
+ *   D1 / D2 / D3         a system sleep or hibernate, which is also what a
+ *                        Fast Startup "Shut down" is (MEASURED on the J514s:
+ *                        the third copy of the abort came 448 s into a boot,
+ *                        during Start -> Shut down). No ReleaseHardware
+ *                        follows, so nothing else would ever stop the BAR
+ *                        readers, and the firmware does not survive the trip
+ *                        on this platform (the function loses power, or is
+ *                        reset on the way back). RESTART_ON_REENTRY says so:
+ *                        when D0 comes back in this start, the driver asks
+ *                        for a device restart instead of talking to a
+ *                        firmware that is no longer there.
+ *   PrepareForHibernation  only for a device on the hibernation path, which
+ *                        must stay usable to write the image; this driver
+ *                        never claims that path, so the firmware is left
+ *                        alone (the gate still closes).
+ *
+ * A state outside the WDF enum is treated as final -- a quiesced firmware is
+ * the fail-closed answer when nobody can say whether D0 comes back.
+ *
+ * Nothing that touches the device is planned when the device is synthetic
+ * (no hardware behind the BARs) or when the gate is already closed (a
+ * failed D0 entry quiesced in place and closed it); FINAL, SYNTHETIC and
+ * ALREADY_CLOSED are then informational.
+ */
+#define APPLE_BCM_WIFI_D0_EXIT_STOP_POLL 0x0001u
+#define APPLE_BCM_WIFI_D0_EXIT_DRAIN 0x0002u
+#define APPLE_BCM_WIFI_D0_EXIT_HW_STOP 0x0004u
+#define APPLE_BCM_WIFI_D0_EXIT_QUIESCE 0x0008u
+#define APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE 0x0010u
+#define APPLE_BCM_WIFI_D0_EXIT_ALREADY_CLOSED 0x0020u
+#define APPLE_BCM_WIFI_D0_EXIT_FINAL 0x0040u
+#define APPLE_BCM_WIFI_D0_EXIT_SYNTHETIC 0x0080u
+#define APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY 0x0100u
+
+int AppleBcmWifiD0ExitTargetIsFinal(uint32_t TargetState);
+
+uint32_t AppleBcmWifiPlanD0Exit(uint32_t TargetState, int Synthetic,
+                                int GateClosed);
+
+/*
+ * AppleBcmWifiReleaseQuiescePreconditions -- the APPLE_BCM_WIFI_RELEASE_
+ * QUIESCE_* receipt bits (AppleBcmWifiTelemetry.h) for a quiesce attempt
+ * BEFORE any bus access. ATTEMPTED is always set; any SKIPPED_* bit means the
+ * caller MUST NOT issue a config or BAR access for the quiesce. GateClosed is
+ * the BAR access gate: closed means the function has left (or is leaving) D0,
+ * and that refusal is SKIPPED_NOT_D0.
+ */
+uint32_t AppleBcmWifiReleaseQuiescePreconditions(int ChipIdentified,
+                                                 int Bar0Mapped,
+                                                 int BusAcquired,
+                                                 int GateClosed);
+
+/*
+ * AppleBcmWifiClassifyFunctionDecode -- a config-space-only proof that the
+ * function is in D0 and decoding memory, taken immediately before a BAR
+ * access whose safety would otherwise rest on the WDF callback order alone.
+ *
+ *   VendorDevice   config 0x00.
+ *   CommandStatus  config 0x04; Memory Space Enable is bit 1.
+ *   PmcsrValid     non-zero when the PCI Power Management capability (ID
+ *                  0x01) was found and its control/status dword read.
+ *   Pmcsr          that dword (cap + 4). Bits [1:0] are the power state:
+ *                  0 = D0, 3 = D3hot.
+ *
+ * Only APPLE_BCM_WIFI_FUNCTION_DECODE_D0 permits a BAR access. A missing PM
+ * capability fails closed: on this part it is always present, so not finding
+ * it means config space is not answering the way the proof needs.
+ */
+enum apple_bcm_wifi_function_decode {
+    APPLE_BCM_WIFI_FUNCTION_DECODE_UNKNOWN = 0,
+    APPLE_BCM_WIFI_FUNCTION_DECODE_D0 = 1,
+    /* The bus-interface config read itself failed (the caller records it). */
+    APPLE_BCM_WIFI_FUNCTION_DECODE_CONFIG_UNREADABLE = 2,
+    /* Vendor ID 0x0000/0xffff, or an all-ones Command/Status or PMCSR. */
+    APPLE_BCM_WIFI_FUNCTION_DECODE_FUNCTION_GONE = 3,
+    /* No PM capability, or its control/status register was not read. */
+    APPLE_BCM_WIFI_FUNCTION_DECODE_PM_UNREADABLE = 4,
+    /* PMCSR power state is D1, D2 or D3hot. */
+    APPLE_BCM_WIFI_FUNCTION_DECODE_NOT_D0 = 5,
+    /* D0, but Memory Space Enable is clear (an FLR, or decode turned off). */
+    APPLE_BCM_WIFI_FUNCTION_DECODE_MEMORY_DISABLED = 6,
+};
+
+#define APPLE_BCM_WIFI_PCI_CAP_ID_POWER_MANAGEMENT 0x01u
+#define APPLE_BCM_WIFI_PCI_PMCSR_STATE_MASK 0x0003u
+
+uint32_t AppleBcmWifiClassifyFunctionDecode(uint32_t VendorDevice,
+                                            uint32_t CommandStatus,
+                                            int PmcsrValid, uint32_t Pmcsr);
+
+int AppleBcmWifiFunctionDecodePermitsBarAccess(uint32_t Verdict);
+
+/*
+ * Broadcom "country" iovar wire format (brcmfmac fwil_types.h:1036,
+ * struct brcmf_fil_country_le, 12 bytes). Every Apple Silicon DTS sets
+ * brcm,ccode-map-trivial, meaning ISO-3166 alpha-2 maps directly to
+ * country_abbrev == ccode with rev = 0 (falling back to rev = -1 if firmware
+ * requests default revision selection).
+ */
+#define APPLE_BCM_WIFI_COUNTRY_BUF_SZ 4u
+#define APPLE_BCM_WIFI_COUNTRY_WIRE_BYTES 12u
+
+struct apple_bcm_wifi_country {
+    char country_abbrev[APPLE_BCM_WIFI_COUNTRY_BUF_SZ];
+    int32_t rev;
+    char ccode[APPLE_BCM_WIFI_COUNTRY_BUF_SZ];
+};
+
+int AppleBcmWifiBuildCountrySetOp(struct apple_bcm_wifi_iovar_op *Op,
+                                  const char Alpha2[2], int32_t Rev);
+int AppleBcmWifiParseCountryReply(const uint8_t *Buffer, size_t Length,
+                                  struct apple_bcm_wifi_country *Out);
 
 #endif

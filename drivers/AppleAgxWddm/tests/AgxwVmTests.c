@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include "agxw_vm.h"
+#include "agxw_profile.h"
+#include "agxw_contract.h"
 
 static int g_checks;
 
@@ -369,9 +371,31 @@ static void test_present_fence_order(void)
     check(present_drain(1u, &last) == 0, "fence order: a wrapped present fence is held");
 }
 
+static void test_t6000_profile(void)
+{
+    const struct agxw_hardware_profile *g13 =
+        agxw_profile_lookup(AGXW_PROFILE_T6000_G13);
+
+    check(g13 != NULL && agxw_profile_valid(g13),
+          "T6000/G13 profile is a source-defined profile");
+    check(g13->id == AGXW_PROFILE_T6000_G13 && g13->uat.l0_bit == 39 &&
+              g13->uat.oas == 0 && !agxw_profile_is_42bit(g13),
+          "T6000 keeps the 39-bit G13/G14 UAT geometry");
+    check(g13->user_start == AGXW_VM_USER_START &&
+              g13->user_end == AGXW_VM_USER_END &&
+              g13->private_start == AGXW_VM_KERNEL_START &&
+              agxw_profile_root_index_bits(g13) == 3,
+          "T6000 user/kernel windows and root index match G14");
+    check(agxw_profile_user_range(g13, AGXW_VM_USER_START, 0x4000) &&
+              !agxw_profile_user_range(
+                  g13, AGXW_VM_KERNEL_CARVEOUT_BASE, 0x4000),
+          "T6000 command admission keeps the G14 kernel carveout exclusion");
+}
+
 int main(void)
 {
     test_default_description_and_validation();
+    test_t6000_profile();
     test_backend_preflight_and_transaction();
     test_create_and_destroy_failures_are_recoverable();
     test_busy_lifetime();

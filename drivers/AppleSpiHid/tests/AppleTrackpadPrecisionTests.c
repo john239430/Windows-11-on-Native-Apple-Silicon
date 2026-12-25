@@ -119,13 +119,13 @@ TestContactsAndRelease(void)
            AppleTrackpadPrecisionSuccess);
     assert(report[48] == 2);
     assert((report[1] & 3U) == 3U);
-    assert((report[10] & 3U) == 0U);
+    assert((report[10] & 3U) == 1U);
 
     length = MakeReport(apple, NULL, 0, 0);
     assert(AppleTrackpadPrecisionTranslate(&state, apple, length, 130,
                                            report) ==
            AppleTrackpadPrecisionSuccess);
-    assert(report[48] == 1 && (report[1] & 3U) == 0U);
+    assert(report[48] == 1 && (report[1] & 3U) == 1U);
     assert(AppleTrackpadPrecisionTranslate(&state, apple, length, 140,
                                            report) ==
            AppleTrackpadPrecisionSuccess);
@@ -379,6 +379,34 @@ TestDimensions(void)
     assert(state.WidthHundredthsMm == 13000U &&
            state.HeightHundredthsMm == 8100U &&
            state.RawMinX == -5900 && state.RawMaxY == 7400);
+
+    /* J316s (PID 0x0343) product defaults prevent fallback to M1 Air bounds. */
+    AppleTrackpadPrecisionReset(&state);
+    AppleTrackpadPrecisionApplyProductDefaults(&state, 0x0343U);
+    assert(state.WidthHundredthsMm == 15780U &&
+           state.HeightHundredthsMm == 9780U &&
+           state.RawMinX == -7456 && state.RawMaxX == 7976 &&
+           state.RawMinY == -163 && state.RawMaxY == 9283);
+    assert(AppleTrackpadPrecisionBuildDescriptor(
+               &state, descriptor, sizeof(descriptor), &descriptorLength) ==
+           AppleTrackpadPrecisionSuccess);
+    patchedX = 0;
+    patchedY = 0;
+    for (index = 0; index + 6U < descriptorLength; index++) {
+        if (descriptor[index] == 0x09 && descriptor[index + 1] == 0x30 &&
+            descriptor[index + 2] == 0x35 && descriptor[index + 3] == 0x00 &&
+            descriptor[index + 4] == 0x46) {
+            assert(Read16(descriptor + index + 5) == 621);
+            patchedX++;
+        } else if (descriptor[index] == 0x09 &&
+                   descriptor[index + 1] == 0x31 &&
+                   descriptor[index + 2] == 0x46) {
+            assert(Read16(descriptor + index + 3) == 385);
+            patchedY++;
+        }
+    }
+    assert(patchedX == APPLE_TRACKPAD_PRECISION_MAX_CONTACTS);
+    assert(patchedY == APPLE_TRACKPAD_PRECISION_MAX_CONTACTS);
 }
 
 static void
@@ -507,7 +535,7 @@ TestMtpPalmClassDebounceAndReuse(void)
     assert(AppleTrackpadPrecisionTranslateMtpAtTime(
                &state, apple, length, 420, 1032, report) ==
            AppleTrackpadPrecisionSuccess);
-    assert(report[48] == 1U && report[1] == 0x00U && report[49] == 1U &&
+    assert(report[48] == 1U && report[1] == 0x01U && report[49] == 1U &&
            AppleTrackpadPrecisionTakeTapRelease(&state) == 1);
 
     /* Two consecutive hand-class frames cancel via Confidence 1 -> 0 (0x02),
@@ -591,13 +619,13 @@ TestMtpPalmAreaHoverAndSignedNegative(void)
            AppleTrackpadPrecisionSuccess);
     assert(report[48] == 1U && report[1] == 0x03U);
 
-    /* Negative touch_major is off-surface and lifts cleanly. */
+    /* Negative touch_major is off-surface and lifts cleanly with Confidence=1. */
     f.TouchMajor = -5;
     length = MakeRichMtpReport(apple, &f, 1, 0);
     assert(AppleTrackpadPrecisionTranslateMtpAtTime(
                &state, apple, length, 340, 1024, report) ==
            AppleTrackpadPrecisionSuccess);
-    assert(report[48] == 1U && report[1] == 0x00U);
+    assert(report[48] == 1U && report[1] == 0x01U);
 
     /* Unclassed broad resting palm (tool_major > 2200) on surface latches
      * immediately on frame 1 with Confidence=0, TipSwitch=1 (0x02). */
@@ -865,6 +893,108 @@ TestHapticDescriptorAndFeatures(void)
            state.LastConfidentPressure[0] == 0U);
 }
 
+static void
+TestResetContactsPreservesCalibration(void)
+{
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    uint8_t apple[46U + 5U * 30U];
+    uint8_t report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    const int16_t edgeTouch[] = { 7900, 9100 };
+    size_t length;
+
+    AppleTrackpadPrecisionReset(&state);
+    AppleTrackpadPrecisionApplyProductDefaults(&state, 0x0343U);
+    state.InputMode = 3U;
+    length = MakeReport(apple, edgeTouch, 1, 1);
+    assert(AppleTrackpadPrecisionTranslate(&state, apple, length, 100,
+                                           report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(state.Slots[0].Active == 1);
+
+    /* Trackpad 0x60 reset must clear transient contacts without reverting
+     * calibrated J316s dimensions (157.80 x 97.80 mm) or Precision InputMode. */
+    AppleTrackpadPrecisionResetContacts(&state);
+    assert(state.Slots[0].Active == 0);
+    assert(state.InputMode == 3U);
+    assert(state.WidthHundredthsMm == 15780U);
+    assert(state.HeightHundredthsMm == 9780U);
+    assert(state.RawMinX == -7456 && state.RawMaxX == 7976);
+    assert(state.RawMinY == -163 && state.RawMaxY == 9283);
+    assert(state.SurfaceEnabled == 1U && state.ButtonEnabled == 1U);
+}
+
+static void
+TestWindowsPtpTapLiftConfidenceAndPacking(void)
+{
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    uint8_t apple[46U + 5U * 30U];
+    uint8_t report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    const int16_t twoFingers[] = { -2000, 3000, 2000, 3000 };
+    const int16_t secondOnly[] = { 2000, 3000 };
+    const int16_t fourFingers[] = {
+        -3000, 3000, -1000, 3500, 1000, 3500, 3000, 3000
+    };
+    const int16_t lastTwo[] = { 1000, 3500, 3000, 3000 };
+    size_t length;
+
+    /* 2-finger staggered tap: slot 0 lifts first, then slot 1 lifts.
+     * Slot 1's lift-off MUST pack into contact[0] (offset 1) with Contact
+     * Count=1, ID=1, and Confidence=1|TipSwitch=0 (0x01). */
+    AppleTrackpadPrecisionReset(&state);
+    length = MakeReport(apple, twoFingers, 2, 0);
+    assert(AppleTrackpadPrecisionTranslate(&state, apple, length, 100,
+                                           report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 2U);
+    assert(report[1] == 0x03U && Read32(report + 2) == 0U);
+    assert(report[10] == 0x03U && Read32(report + 11) == 1U);
+
+    /* Finger 0 lifts while finger 1 remains down. */
+    length = MakeReport(apple, secondOnly, 1, 0);
+    assert(AppleTrackpadPrecisionTranslate(&state, apple, length, 180,
+                                           report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 2U);
+    assert(report[1] == 0x01U && Read32(report + 2) == 0U);
+    assert(report[10] == 0x03U && Read32(report + 11) == 1U);
+
+    /* Finger 1 lifts: must be packed at contact[0] (offset 1), NOT offset 10! */
+    length = MakeReport(apple, NULL, 0, 0);
+    assert(AppleTrackpadPrecisionTranslate(&state, apple, length, 240,
+                                           report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U);
+    assert(report[1] == 0x01U && Read32(report + 2) == 1U);
+    assert(report[10] == 0x00U);
+
+    /* 4-finger staggered tap: slots 0 & 1 lift first, then slots 2 & 3 lift
+     * packed into contact[0] and contact[1] with IDs 2 & 3 and status 0x01. */
+    length = MakeReport(apple, fourFingers, 4, 0);
+    assert(AppleTrackpadPrecisionTranslate(&state, apple, length, 500,
+                                           report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 4U);
+
+    length = MakeReport(apple, lastTwo, 2, 0);
+    assert(AppleTrackpadPrecisionTranslate(&state, apple, length, 580,
+                                           report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 4U);
+    assert(report[1] == 0x01U && Read32(report + 2) == 0U);
+    assert(report[10] == 0x01U && Read32(report + 11) == 1U);
+    assert(report[19] == 0x03U && Read32(report + 20) == 2U);
+    assert(report[28] == 0x03U && Read32(report + 29) == 3U);
+
+    length = MakeReport(apple, NULL, 0, 0);
+    assert(AppleTrackpadPrecisionTranslate(&state, apple, length, 640,
+                                           report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 2U);
+    assert(report[1] == 0x01U && Read32(report + 2) == 2U);
+    assert(report[10] == 0x01U && Read32(report + 11) == 3U);
+    assert(report[19] == 0x00U && report[28] == 0x00U);
+}
+
 int
 main(void)
 {
@@ -882,6 +1012,8 @@ main(void)
     TestMtpPalmTypingDwtAndWraparound();
     TestMtpPalmClickSuppressionAndSlotPriority();
     TestHapticDescriptorAndFeatures();
+    TestResetContactsPreservesCalibration();
+    TestWindowsPtpTapLiftConfidenceAndPacking();
     assert(AppleTrackpadPrecisionDescriptorLength > 300U);
     puts("AppleTrackpadPrecision tests passed");
     return 0;

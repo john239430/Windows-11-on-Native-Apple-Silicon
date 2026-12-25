@@ -27,9 +27,24 @@
 #define OSLOG_TYPE_SHIFT 56u
 #define OSLOG_TYPE_MASK (UINT64_C(0xff) << OSLOG_TYPE_SHIFT)
 #define OSLOG_BUFFER_REQUEST 1u
+#define OSLOG_LOG 2u
 #define OSLOG_SIZE_SHIFT 36u
 #define OSLOG_SIZE_MASK (UINT64_C(0xfffff) << OSLOG_SIZE_SHIFT)
 #define OSLOG_IOVA_MASK ((UINT64_C(1) << 36) - 1u)
+
+/* CoreAnalytics (EP 7) wire format from Linux drivers/soc/apple/rtkit.c. */
+#define CA_TYPE_SHIFT 54u
+#define CA_TYPE_MASK (UINT64_C(0x3) << CA_TYPE_SHIFT)
+#define CA_UNIT_1M (UINT64_C(1) << 53)
+#define CA_UNIT_4K (UINT64_C(1) << 52)
+#define CA_COUNT_SHIFT 44u
+#define CA_COUNT_MASK (UINT64_C(0xff) << CA_COUNT_SHIFT)
+#define CA_IOVA_MASK ((UINT64_C(1) << 44) - 1u)
+#define CA_EVENT_ID_MASK (UINT64_C(0xffff) << 32)
+#define CA_BUFFER_REQUEST 0u
+#define CA_BUFFER_REPLY 1u
+#define CA_EVENT 2u
+#define CA_EVENT_ACK 3u
 
 static uint64_t with_type(uint8_t type)
 {
@@ -73,8 +88,21 @@ static int receive_once(struct ntasi_rtkit_runtime *runtime,
     return status;
 }
 
+struct ntasi_rtkit_wait_deadline {
+    uint64_t (*now_us)(void *opaque);
+    void *opaque;
+    uint64_t deadline_us;
+};
+
+static bool wait_deadline_expired(const struct ntasi_rtkit_wait_deadline *dl)
+{
+    return dl != NULL && dl->deadline_us != 0 && dl->now_us != NULL &&
+           dl->now_us(dl->opaque) >= dl->deadline_us;
+}
+
 static int receive_bounded(struct ntasi_rtkit_runtime *runtime,
-                           struct ntasi_asc_message *message)
+                           struct ntasi_asc_message *message,
+                           const struct ntasi_rtkit_wait_deadline *dl)
 {
     uint32_t attempt;
 
@@ -82,6 +110,8 @@ static int receive_bounded(struct ntasi_rtkit_runtime *runtime,
     for (attempt = 0; attempt < runtime->poll_limit; ++attempt) {
         int status;
 
+        if (attempt > 0u && wait_deadline_expired(dl))
+            return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
         runtime->poll_attempts = attempt + 1u;
         status = receive_once(runtime, message);
         if (status == NTASI_ASC_OK)
@@ -312,14 +342,65 @@ int ntasi_rtkit_runtime_service(struct ntasi_rtkit_runtime *runtime,
         return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
     case NTASI_RTKIT_EP_DEBUG:
         return NTASI_RTKIT_RUNTIME_OK;
-    case NTASI_RTKIT_EP_OSLOG:
-        if (((message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT) ==
-            OSLOG_BUFFER_REQUEST)
+    case NTASI_RTKIT_EP_COREANALYTICS:
+        if ((runtime->compat_flags & NTASI_RTKIT_COMPAT_COREANALYTICS) != 0) {
+            uint64_t ca_type = (message.payload & CA_TYPE_MASK) >> CA_TYPE_SHIFT;
+
+            if (ca_type == CA_BUFFER_REQUEST) {
+                uint64_t count = (message.payload & CA_COUNT_MASK) >> CA_COUNT_SHIFT;
+                uint64_t unit = (message.payload & CA_UNIT_4K) ? UINT64_C(0x1000)
+                              : ((message.payload & CA_UNIT_1M) ? UINT64_C(0x100000) : 0);
+                uint64_t req_iova = message.payload & CA_IOVA_MASK;
+
+                if (req_iova != 0) {
+                    runtime->inherited_buffers |=
+                        UINT32_C(1) << NTASI_RTKIT_EP_COREANALYTICS;
+                    return NTASI_RTKIT_RUNTIME_OK;
+                }
+                if (unit == 0 || count == 0 || runtime->ops.allocate_shared == NULL)
+                    return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
+                if (count > (uint64_t)(SIZE_MAX / (size_t)unit))
+                    return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
+                {
+                    struct ntasi_rtkit_shared_buffer ca_buf = {0};
+                    size_t bytes = (size_t)(count * unit);
+                    int alloc_status = runtime->ops.allocate_shared(
+                        runtime->opaque, NTASI_RTKIT_EP_COREANALYTICS, bytes, &ca_buf);
+                    uint64_t reply;
+
+                    if (alloc_status != 0 || ca_buf.cpu_address == NULL ||
+                        ca_buf.size < bytes || ca_buf.device_address == 0 ||
+                        ca_buf.device_address > CA_IOVA_MASK)
+                        return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
+                    reply = ((uint64_t)CA_BUFFER_REPLY << CA_TYPE_SHIFT) |
+                            (unit == UINT64_C(0x1000) ? CA_UNIT_4K : CA_UNIT_1M) |
+                            (count << CA_COUNT_SHIFT) |
+                            (ca_buf.device_address & CA_IOVA_MASK);
+                    return send_message(runtime, NTASI_RTKIT_EP_COREANALYTICS, reply);
+                }
+            }
+            if (ca_type == CA_EVENT) {
+                uint64_t reply = ((uint64_t)CA_EVENT_ACK << CA_TYPE_SHIFT) |
+                                 (message.payload & CA_EVENT_ID_MASK);
+                return send_message(runtime, NTASI_RTKIT_EP_COREANALYTICS, reply);
+            }
+            if (runtime->compat_flags & NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM)
+                return NTASI_RTKIT_RUNTIME_OK;
+        }
+        return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+    case NTASI_RTKIT_EP_OSLOG: {
+        uint8_t oslog_type = (uint8_t)((message.payload & OSLOG_TYPE_MASK) >>
+                                       OSLOG_TYPE_SHIFT);
+        if (oslog_type == OSLOG_BUFFER_REQUEST)
             return handle_buffer_request(runtime, &message);
-        /* t8142: no OSLOG_LOG ack, types 3..5 ignored (rtkit.c:944-950). */
+        if (oslog_type == OSLOG_LOG &&
+            (runtime->compat_flags & NTASI_RTKIT_COMPAT_OSLOG_ECHO) != 0)
+            return send_message(runtime, NTASI_RTKIT_EP_OSLOG, message.payload);
+        /* t8142: no OSLOG_LOG ack unless OSLOG_ECHO, types 3..5 ignored (rtkit.c:944-950). */
         if (runtime->compat_flags & NTASI_RTKIT_COMPAT_OSLOG_SILENT)
             return NTASI_RTKIT_RUNTIME_OK;
         return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+    }
     case TRACEKIT_ENDPOINT:
         return NTASI_RTKIT_RUNTIME_OK;
     default:
@@ -352,8 +433,14 @@ static int start_endpoint(struct ntasi_rtkit_runtime *runtime,
     uint64_t payload = with_type(MGMT_START_ENDPOINT) |
                        MGMT_START_ENDPOINT_FLAG |
                        (uint64_t)endpoint << MGMT_START_ENDPOINT_SHIFT;
+    int status;
 
-    return send_message(runtime, NTASI_RTKIT_EP_MGMT, payload);
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT, payload);
+    if (status == 0) {
+        runtime->started_endpoints[endpoint / 32u] |=
+            UINT32_C(1) << (endpoint % 32u);
+    }
+    return status;
 }
 
 static bool endpoint_advertised(const struct ntasi_rtkit_runtime *runtime,
@@ -410,9 +497,12 @@ int ntasi_rtkit_runtime_send_application(
     return send_message(runtime, endpoint, payload);
 }
 
-static int wait_for_iop_power(struct ntasi_rtkit_runtime *runtime,
-                              enum ntasi_rtkit_power_state target,
-                              bool drain_application)
+static int wait_for_iop_power_ex(struct ntasi_rtkit_runtime *runtime,
+                                 enum ntasi_rtkit_power_state target,
+                                 bool drain_application,
+                                 const struct ntasi_rtkit_wait_deadline *dl,
+                                 ntasi_rtkit_app_message_fn on_app,
+                                 void *app_opaque)
 {
     uint32_t attempt;
 
@@ -423,20 +513,39 @@ static int wait_for_iop_power(struct ntasi_rtkit_runtime *runtime,
 
         if (runtime->iop_power == target)
             return NTASI_RTKIT_RUNTIME_OK;
+        if (attempt > 0u && wait_deadline_expired(dl))
+            return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
         runtime->poll_attempts = attempt + 1u;
         status = ntasi_rtkit_runtime_service(
-            runtime, drain_application ? &application_message : NULL);
+            runtime,
+            (drain_application || on_app != NULL) ? &application_message : NULL);
         if (status < 0)
             return status;
-        if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE && !drain_application)
-            return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+        if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
+            if (on_app != NULL)
+                on_app(app_opaque, &application_message);
+            else if (!drain_application)
+                return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+        }
     }
     return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
 }
 
-static int wait_for_ap_power(struct ntasi_rtkit_runtime *runtime,
-                             enum ntasi_rtkit_power_state target,
-                             bool drain_application)
+static int wait_for_iop_power(struct ntasi_rtkit_runtime *runtime,
+                              enum ntasi_rtkit_power_state target,
+                              bool drain_application,
+                              const struct ntasi_rtkit_wait_deadline *dl)
+{
+    return wait_for_iop_power_ex(runtime, target, drain_application, dl,
+                                 NULL, NULL);
+}
+
+static int wait_for_ap_power_ex(struct ntasi_rtkit_runtime *runtime,
+                                enum ntasi_rtkit_power_state target,
+                                bool drain_application,
+                                const struct ntasi_rtkit_wait_deadline *dl,
+                                ntasi_rtkit_app_message_fn on_app,
+                                void *app_opaque)
 {
     uint32_t attempt;
 
@@ -447,18 +556,36 @@ static int wait_for_ap_power(struct ntasi_rtkit_runtime *runtime,
 
         if (runtime->ap_power == target)
             return NTASI_RTKIT_RUNTIME_OK;
+        if (attempt > 0u && wait_deadline_expired(dl))
+            return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
         runtime->poll_attempts = attempt + 1u;
         status = ntasi_rtkit_runtime_service(
-            runtime, drain_application ? &application_message : NULL);
+            runtime,
+            (drain_application || on_app != NULL) ? &application_message : NULL);
         if (status < 0)
             return status;
-        if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE && !drain_application)
-            return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+        if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
+            if (on_app != NULL)
+                on_app(app_opaque, &application_message);
+            else if (!drain_application)
+                return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+        }
     }
     return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
 }
 
-int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
+static int wait_for_ap_power(struct ntasi_rtkit_runtime *runtime,
+                             enum ntasi_rtkit_power_state target,
+                             bool drain_application,
+                             const struct ntasi_rtkit_wait_deadline *dl)
+{
+    return wait_for_ap_power_ex(runtime, target, drain_application, dl,
+                                NULL, NULL);
+}
+
+static int rtkit_runtime_boot_internal(
+    struct ntasi_rtkit_runtime *runtime,
+    const struct ntasi_rtkit_wait_deadline *dl)
 {
     struct ntasi_asc_message message;
     uint16_t min_version;
@@ -713,6 +840,8 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
     for (uint32_t attempt = 0; attempt < runtime->poll_limit; ++attempt) {
         uint32_t unexpected_before = runtime->unexpected_mgmt_messages;
 
+        if (attempt > 0u && wait_deadline_expired(dl))
+            return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
         runtime->poll_attempts = attempt + 1u;
         status = ntasi_rtkit_runtime_service(runtime, &message);
         if (status == NTASI_RTKIT_RUNTIME_NO_MESSAGE)
@@ -759,7 +888,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
 
         runtime->epmap_rounds = epmap_count + 1u;
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_WAIT_EPMAP;
-        status = receive_bounded(runtime, &message);
+        status = receive_bounded(runtime, &message, dl);
         if (status != 0)
             return status;
         if (message.endpoint != NTASI_RTKIT_EP_MGMT ||
@@ -783,7 +912,49 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         }
         reply = with_type(NTASI_RTKIT_MGMT_EPMAP) |
                 (uint64_t)base << NTASI_RTKIT_EPMAP_BASE_SHIFT;
-        reply |= done ? NTASI_RTKIT_EPMAP_DONE : UINT64_C(1);
+        if (runtime->warm_restart) {
+            /*
+             * WARM RESTART EPMAP REPLY, per Linux drivers/soc/apple/rtkit.c
+             * (rtkit.c:434-441) and the hardware-verified 0ffeec0 revision:
+             *
+             *   if (!done)  reply |= bitmap | BIT_ULL(1);
+             *   else        reply |= started_endpoints[base] & bitmap;
+             *
+             * The ap_power_up path echoes the advertised map with MORE (bit
+             * 0) set, so the coprocessor sees it may send the next part.  The
+             * final word carries only the endpoints we actually started.
+             *
+             * Two things the previous revision got wrong:
+             *  - On base == 0 it ANDed with started_endpoints[0], which drops
+             *    CRASHLOG (bit 1): J813 firmware does not advertise endpoint 1
+             *    in EPMAP, so our started mask never has it, while the
+             *    reference reply is bitmap | (1 << 1) (0x51d -> 0x51f).
+             *  - On base == 1 bit 0 is endpoint 0x20, the first application
+             *    endpoint, NOT the MORE flag; failing the boot whenever it
+             *    was started broke every warm restart on a client that
+             *    started it.  MORE only exists in the reply, in its own bit 0.
+             *
+             * base is the 32-endpoint word index, not an endpoint number.
+             * Layout: bits 59:52 = MGMT_EPMAP, bit 51 = DONE, bits 34:32 =
+             *         base, bits 31:0 = (done ? 0 : 1) | mask.
+             */
+            if (!done) {
+                /* MORE stays set in reply bit 0, exactly as the reference. */
+                reply |= UINT64_C(1) | (uint64_t)bitmap |
+                         (UINT64_C(1) << 1);
+            } else {
+                uint32_t started_mask = 0;
+
+                if (base < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS)
+                    started_mask = runtime->started_endpoints[base] & bitmap;
+                /* started_mask goes in bits 31:0, NOT shifted by 32. */
+                reply |= (uint64_t)started_mask;
+                /* Set DONE bit when done. */
+                reply |= NTASI_RTKIT_EPMAP_DONE;
+            }
+        } else {
+            reply |= done ? NTASI_RTKIT_EPMAP_DONE : UINT64_C(1);
+        }
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_REPLY_EPMAP;
         status = send_message(runtime, NTASI_RTKIT_EP_MGMT, reply);
         if (status != 0)
@@ -793,7 +964,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_START_ENDPOINTS;
 
-    {
+    if (!runtime->warm_restart) {
         /*
          * `required` endpoints abort the boot if they are advertised but
          * refuse to start.  TRACEKIT (0x0a) is deliberately optional: m1n1's
@@ -840,6 +1011,13 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
             if (status != 0)
                 return status;
         }
+        if ((runtime->compat_flags & NTASI_RTKIT_COMPAT_COREANALYTICS) != 0 &&
+            (runtime->system_endpoints &
+             (UINT32_C(1) << NTASI_RTKIT_EP_COREANALYTICS)) != 0) {
+            status = start_endpoint(runtime, NTASI_RTKIT_EP_COREANALYTICS);
+            if (status != 0)
+                return status;
+        }
         for (index = 0; index < sizeof(optional); ++index) {
             uint8_t endpoint = optional[index];
 
@@ -854,7 +1032,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
 
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_WAIT_IOP_POWER;
     status = wait_for_iop_power(
-        runtime, NTASI_RTKIT_POWER_ON, false);
+        runtime, NTASI_RTKIT_POWER_ON, false, dl);
     if (status != 0)
         return status;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_SEND_AP_POWER;
@@ -885,7 +1063,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
      * FAILED, and this one cannot fail; a boot that timed out at WAIT_HELLO
      * must not have its budget evidence overwritten by a later success.
      */
-    {
+    if ((runtime->compat_flags & NTASI_RTKIT_COMPAT_SKIP_AP_POWER_WAIT) == 0) {
         uint32_t attempt;
 
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_WAIT_AP_POWER;
@@ -896,6 +1074,8 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
                 runtime->ap_power_acked = true;
                 break;
             }
+            if (attempt > 0u && wait_deadline_expired(dl))
+                break;
             runtime->ap_ack_poll_attempts = attempt + 1u;
             service_status = ntasi_rtkit_runtime_service(runtime, NULL);
             /*
@@ -915,11 +1095,25 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         }
         if (runtime->ap_power == NTASI_RTKIT_POWER_ON)
             runtime->ap_power_acked = true;
+    } else {
+        /*
+         * Callers opting into SKIP_AP_POWER_WAIT (e.g. PMP firmware that does
+         * not echo MGMT_AP_POWER_STATE(ON) synchronously) still consider the
+         * AP side powered once the state word has been queued, so subsequent
+         * start_endpoint()/send_application() calls see runtime_is_running().
+         */
+        runtime->ap_power = NTASI_RTKIT_POWER_ON;
     }
 
+    runtime->warm_restart = false;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_DONE;
     runtime->booted = true;
     return NTASI_RTKIT_RUNTIME_OK;
+}
+
+int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
+{
+    return rtkit_runtime_boot_internal(runtime, NULL);
 }
 
 static int switch_power_state(struct ntasi_rtkit_runtime *runtime,
@@ -937,7 +1131,7 @@ static int switch_power_state(struct ntasi_rtkit_runtime *runtime,
     if (status != 0)
         return status;
     status = wait_for_ap_power(
-        runtime, NTASI_RTKIT_POWER_QUIESCED, drain_application);
+        runtime, NTASI_RTKIT_POWER_QUIESCED, drain_application, NULL);
     if (status != 0)
         return status;
     status = send_message(runtime, NTASI_RTKIT_EP_MGMT,
@@ -945,7 +1139,7 @@ static int switch_power_state(struct ntasi_rtkit_runtime *runtime,
                               target);
     if (status != 0)
         return status;
-    status = wait_for_iop_power(runtime, target, drain_application);
+    status = wait_for_iop_power(runtime, target, drain_application, NULL);
     if (status != 0)
         return status;
     return NTASI_RTKIT_RUNTIME_OK;
@@ -988,6 +1182,120 @@ int ntasi_rtkit_runtime_sleep_drain_application(
     runtime->booted = false;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_IDLE;
     return NTASI_RTKIT_RUNTIME_OK;
+}
+
+int ntasi_rtkit_runtime_idle_with_handler(struct ntasi_rtkit_runtime *runtime,
+                                          uint64_t (*now_us)(void *opaque),
+                                          void *now_opaque,
+                                          uint64_t deadline_us,
+                                          ntasi_rtkit_app_message_fn on_app,
+                                          void *app_opaque)
+{
+    struct ntasi_rtkit_wait_deadline dl = {
+        .now_us = now_us,
+        .opaque = now_opaque,
+        .deadline_us = deadline_us,
+    };
+    const struct ntasi_rtkit_wait_deadline *dlp =
+        (now_us != NULL && deadline_us != 0) ? &dl : NULL;
+    int status;
+
+    if (runtime == NULL || runtime->asc == NULL || !runtime->booted)
+        return NTASI_RTKIT_RUNTIME_ERR_ARGUMENT;
+    runtime->boot_step = NTASI_RTKIT_BOOT_STEP_SLEEP;
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT,
+                          with_type(MGMT_AP_POWER_STATE) |
+                              NTASI_RTKIT_POWER_IDLE);
+    if (status != 0)
+        return status;
+    status = wait_for_ap_power_ex(runtime, NTASI_RTKIT_POWER_IDLE, true, dlp,
+                                  on_app, app_opaque);
+    if (status != 0)
+        return status;
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT,
+                          with_type(MGMT_IOP_POWER_STATE) |
+                              NTASI_RTKIT_POWER_IDLE);
+    if (status != 0)
+        return status;
+    status = wait_for_iop_power_ex(runtime, NTASI_RTKIT_POWER_IDLE, true, dlp,
+                                   on_app, app_opaque);
+    if (status != 0)
+        return status;
+    runtime->booted = false;
+    runtime->boot_step = NTASI_RTKIT_BOOT_STEP_IDLE;
+    return NTASI_RTKIT_RUNTIME_OK;
+}
+
+int ntasi_rtkit_runtime_idle_bounded(struct ntasi_rtkit_runtime *runtime,
+                                     uint64_t (*now_us)(void *opaque),
+                                     void *now_opaque,
+                                     uint64_t deadline_us)
+{
+    return ntasi_rtkit_runtime_idle_with_handler(runtime, now_us, now_opaque,
+                                                 deadline_us, NULL, NULL);
+}
+
+int ntasi_rtkit_runtime_ap_power_on_bounded(struct ntasi_rtkit_runtime *runtime,
+                                            uint64_t (*now_us)(void *opaque),
+                                            void *now_opaque,
+                                            uint64_t deadline_us,
+                                            ntasi_rtkit_app_message_fn on_app,
+                                            void *app_opaque)
+{
+    struct ntasi_rtkit_wait_deadline dl = {
+        .now_us = now_us,
+        .opaque = now_opaque,
+        .deadline_us = deadline_us,
+    };
+    const struct ntasi_rtkit_wait_deadline *dlp =
+        (now_us != NULL && deadline_us != 0) ? &dl : NULL;
+    int status;
+
+    if (runtime == NULL || runtime->asc == NULL || !runtime->booted)
+        return NTASI_RTKIT_RUNTIME_ERR_ARGUMENT;
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT,
+                          with_type(MGMT_AP_POWER_STATE) |
+                              NTASI_RTKIT_POWER_ON);
+    if (status != 0)
+        return status;
+    return wait_for_ap_power_ex(runtime, NTASI_RTKIT_POWER_ON, true, dlp,
+                                on_app, app_opaque);
+}
+
+int ntasi_rtkit_runtime_idle(struct ntasi_rtkit_runtime *runtime)
+{
+    return ntasi_rtkit_runtime_idle_bounded(runtime, NULL, NULL, 0);
+}
+
+int ntasi_rtkit_runtime_warm_restart_bounded(struct ntasi_rtkit_runtime *runtime,
+                                             uint64_t (*now_us)(void *opaque),
+                                             void *now_opaque,
+                                             uint64_t deadline_us)
+{
+    struct ntasi_rtkit_wait_deadline dl = {
+        .now_us = now_us,
+        .opaque = now_opaque,
+        .deadline_us = deadline_us,
+    };
+    const struct ntasi_rtkit_wait_deadline *dlp =
+        (now_us != NULL && deadline_us != 0) ? &dl : NULL;
+    enum ntasi_rtkit_boot_mode saved_mode;
+    int status;
+
+    if (runtime == NULL || runtime->asc == NULL)
+        return NTASI_RTKIT_RUNTIME_ERR_ARGUMENT;
+    saved_mode = runtime->boot_mode;
+    runtime->boot_mode = NTASI_RTKIT_BOOT_MODE_COLD;
+    runtime->warm_restart = true;
+    status = rtkit_runtime_boot_internal(runtime, dlp);
+    runtime->warm_restart = false;
+    runtime->boot_mode = saved_mode;
+    return status;
+}
+
+int ntasi_rtkit_runtime_warm_restart(struct ntasi_rtkit_runtime *runtime)
+{
+    return ntasi_rtkit_runtime_warm_restart_bounded(runtime, NULL, NULL, 0);
 }
 
 void ntasi_rtkit_runtime_release_buffers(struct ntasi_rtkit_runtime *runtime)

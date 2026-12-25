@@ -81,17 +81,20 @@ property_key_matches(const struct argument_view *key, const char *expected)
 }
 
 /*
- * Walk the standard device-properties package once and return the integer
- * value of exactly one named property.
+ * Walk the standard device-properties package once and return the value of
+ * exactly one named property, which must have `type` and, unless
+ * `exact_length` is 0, that data length.
  *
  * The whole package is validated on every call even after the target is
  * found -- a malformed neighbour still fails the read closed, which is the
  * behaviour the max-frequency parser has always had and which callers rely
- * on to refuse a garbled _DSD outright.
+ * on to refuse a garbled _DSD outright.  A matching name with the wrong type
+ * or length fails at once, as it always has for the integer readers.
  */
 static int
-find_property_u32(const struct argument_view *properties, const char *target,
-                  uint32_t *out, bool *found)
+find_property(const struct argument_view *properties, const char *target,
+              uint16_t type, size_t exact_length, struct argument_view *out,
+              bool *found)
 {
     struct argument_view property;
     struct argument_view key;
@@ -111,21 +114,33 @@ find_property_u32(const struct argument_view *properties, const char *target,
                                    &key, &value))
             return NTASI_AGX_DSD_INVALID;
         offset += property.total_length;
-
         if (!property_key_matches(&key, target))
             continue;
         if (*found)
             return NTASI_AGX_DSD_DUPLICATE;
-        if (value.type != NTASI_ACPI_ARGUMENT_INTEGER ||
-            value.data_length != sizeof(uint32_t))
+        if (value.type != type ||
+            (exact_length != 0u && value.data_length != exact_length))
             return NTASI_AGX_DSD_INVALID;
-        *out = load_le32(value.data);
+        *out = value;
         *found = true;
     }
-
     if (offset != properties->data_length)
         return NTASI_AGX_DSD_INVALID;
     return NTASI_AGX_DSD_OK;
+}
+
+static int
+find_property_u32(const struct argument_view *properties, const char *target,
+                  uint32_t *out, bool *found)
+{
+    struct argument_view value;
+    int rc;
+
+    rc = find_property(properties, target, NTASI_ACPI_ARGUMENT_INTEGER,
+                       sizeof(uint32_t), &value, found);
+    if (rc == NTASI_AGX_DSD_OK && *found)
+        *out = load_le32(value.data);
+    return rc;
 }
 
 /* Unwrap _DSD's two accepted output shapes and verify the standard
@@ -254,5 +269,40 @@ ntasi_agx_dsd_parse_named_u32(const void *arguments, size_t arguments_size,
     if (!found)
         return NTASI_AGX_DSD_MISSING;
     *value = found_value;
+    return NTASI_AGX_DSD_OK;
+}
+
+int
+ntasi_agx_dsd_parse_named_string(const void *arguments, size_t arguments_size,
+                                 uint32_t argument_count, const char *name,
+                                 char *buffer, size_t buffer_size)
+{
+    struct argument_view properties;
+    struct argument_view value;
+    bool found = false;
+    int rc;
+
+    if (name == NULL || buffer == NULL || buffer_size == 0u)
+        return NTASI_AGX_DSD_INVALID;
+    buffer[0] = '\0';
+    rc = open_device_properties(arguments, arguments_size, argument_count,
+                                &properties);
+    if (rc != NTASI_AGX_DSD_OK)
+        return rc;
+    rc = find_property(&properties, name, NTASI_ACPI_ARGUMENT_STRING, 0u,
+                       &value, &found);
+    if (rc != NTASI_AGX_DSD_OK)
+        return rc;
+    if (!found)
+        return NTASI_AGX_DSD_MISSING;
+    /* An ACPI string's data is its bytes and one terminating NUL, and
+     * nothing after it: no empty data, no embedded NUL, no missing one. */
+    if (value.data_length == 0u ||
+        value.data[value.data_length - 1u] != 0u ||
+        memchr(value.data, 0, value.data_length - 1u) != NULL)
+        return NTASI_AGX_DSD_INVALID;
+    if (value.data_length > buffer_size)
+        return NTASI_AGX_DSD_RANGE;
+    memcpy(buffer, value.data, value.data_length);
     return NTASI_AGX_DSD_OK;
 }

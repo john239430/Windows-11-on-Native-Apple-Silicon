@@ -1,0 +1,36 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleBcmBtHfpAudio -- MEDIA-class raw-PDO setup INF for dynamic
+; APPLEBCM\BCM4388_HFP_AUDIO Bluetooth Hands-Free ACX child devices.
+;
+; AudioEndpointBuilder only enumerates audio devices whose setup class is
+; MEDIA ({4D36E96C-E325-11CE-BFC1-08002BE10318}).  The child PDO is driven
+; directly in raw mode by its parent AppleBcmBluetooth.sys, so no separate
+; kernel binary or function service is required.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = MEDIA
+ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 12/19/2026,0.37.4.0
+CatalogFile = AppleBcmBtHfpAudio.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Models,NTARM64.10.0...26100
+
+[Models.NTARM64.10.0...26100]
+%HfpAudio.DeviceDesc% = AppleBcmBtHfpAudio_Install, APPLEBCM\BCM4388_HFP_AUDIO
+
+[AppleBcmBtHfpAudio_Install.NT]
+Include = ks.inf,wdmaudio.inf
+Needs = KS.Registration,WDMAUDIO.Registration
+
+[AppleBcmBtHfpAudio_Install.NT.Services]
+AddService = , 0x00000002
+
+[Strings]
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+HfpAudio.DeviceDesc = "Apple BCM4388 Bluetooth Hands-Free Audio"

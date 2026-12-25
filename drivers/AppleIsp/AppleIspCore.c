@@ -254,13 +254,42 @@ bool ntasi_isp_setfile_is_imx958(const uint8_t *buf, size_t len)
 {
     if (buf == NULL || len < NTASI_ISP_SETFILE_MIN_SIZE)
         return false;
-    return ntasi_isp_get_be32(buf) == NTASI_ISP_SETFILE_MAGIC_IMX958;
+    switch (ntasi_isp_get_be32(buf)) {
+    case NTASI_ISP_SETFILE_MAGIC_IMX958:
+    case NTASI_ISP_SETFILE_MAGIC_IMX958_2226_01:
+    case NTASI_ISP_SETFILE_MAGIC_IMX958_2226_02:
+        return true;
+    default:
+        return false;
+    }
 }
 
 static bool ntasi_isp_is_h17_lsc_tag(uint32_t tag)
 {
     return tag == 0xc003u || tag == 0xc01bu || tag == 0xc01cu ||
            tag == 0xc01fu || tag == 0xc021u;
+}
+
+/*
+ * End of a setfile's section chain ({ le32 size, le32 0, le32 tag, payload }
+ * from 0x14 on). The files are padded to a page (0x7000) past the chain end
+ * (0x6ff4 for the IMX958 2224/2226 tunings); Linux loads up to the chain end.
+ * Returns 0 when the chain is malformed.
+ */
+uint32_t ntasi_isp_setfile_chain_end(const uint8_t *buf, size_t len)
+{
+    size_t off = 0x14u;
+
+    if (buf == NULL || len < 0x20u || len > 0xffffffffu)
+        return 0u;
+    while (off + 12u <= len) {
+        uint32_t sec_size = ntasi_isp_get_le32(buf + off);
+
+        if (sec_size < 8u || (size_t)sec_size > len - off - 4u)
+            break;
+        off += 4u + (size_t)sec_size;
+    }
+    return off > 0x14u ? (uint32_t)off : 0u;
 }
 
 uint32_t ntasi_isp_setfile_fixup_h17(uint8_t *buf, size_t len)

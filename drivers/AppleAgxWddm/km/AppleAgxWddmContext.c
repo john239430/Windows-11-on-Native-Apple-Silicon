@@ -54,7 +54,8 @@ static VOID AgxwTraceCreateContext(
         BOOLEAN kernel_shape =
             Args != NULL &&
             (Args->Flags.SystemContext || Args->Flags.GdiContext ||
-             (Args->Flags.Value == 0u &&
+             ((Args->Flags.Value &
+               ~AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG) == 0u &&
               Args->pPrivateDriverData == NULL &&
               Args->PrivateDriverDataSize == 0u));
 
@@ -318,7 +319,7 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
          * Admit the exact kernel-owned shape on both device classes. */
         if ((pCreateContext->Flags.Value &
              ~(0x1u | AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG)) != 0u ||
-            pCreateContext->NodeOrdinal != AGXW_NODE_3D ||
+            pCreateContext->NodeOrdinal >= AGXW_NODE_COUNT ||
             pCreateContext->EngineAffinity != 1u ||
             pCreateContext->pPrivateDriverData != NULL ||
             pCreateContext->PrivateDriverDataSize != 0u) {
@@ -356,6 +357,9 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
         context->Device = device;
         context->RuntimeHandle = runtime_handle;
         context->SystemContext = TRUE;
+        context->NodeOrdinal = pCreateContext->NodeOrdinal;
+        context->IsVideoNodeContext =
+            (pCreateContext->NodeOrdinal != AGXW_NODE_3D) ? TRUE : FALSE;
         device->SystemContextCount++;
         /* Register this SystemContext so BuildPagingBuffer can classify its
          * hSystemContext without dereferencing it.  The UpdateGpuVirtualAddress
@@ -376,19 +380,77 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
                                pCreateContext);
         return STATUS_SUCCESS;
     }
-    /* Dxgkrnl creates one NULL-private scheduling context on each ordinary
-     * render device before any UMD exists (observed on system-process-owned
-     * devices, and required on app-owned devices for the same lazily
-     * created kernel bookkeeping -- see the UpdateGpuVA companion note
-     * above). Applying a display topology creates the same lightweight
-     * context on its dedicated GdiDevice. WDDM 2 can combine GdiContext with
-     * VirtualAddressing; both bits describe the same kernel-owned lightweight
-     * context and neither supplies the private ABI required by a user queue.
-     * Admit the exact zero-flag ordinary shape or a GDI shape containing only
-     * those two documented bits; user contexts still require the versioned
-     * private ABI and VirtualAddressing-only flag below. */
+    /* Lightweight virtual contexts on auxiliary nodes (Nodes 1..4: Video Decode,
+     * Video Encode, Copy, Video Processing).  Never allocate AGX 3D firmware
+     * queues or consume AGX queue slots; track lifetime through
+     * Device->InternalContextCount so SetRootPageTable and DestroyDevice stay
+     * invariant-safe. */
     if (!device->SystemDevice &&
-        (pCreateContext->Flags.Value == 0u ||
+        AgxwNodeIsAuxiliary(pCreateContext->NodeOrdinal)) {
+        if (pCreateContext->EngineAffinity != 1u ||
+            (pCreateContext->Flags.Value &
+             ~AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG) != 0u) {
+            AgxwTraceCreateContext(adapter, 10u,
+                                   STATUS_GRAPHICS_DRIVER_MISMATCH,
+                                   pCreateContext);
+            return STATUS_GRAPHICS_DRIVER_MISMATCH;
+        }
+        context = (PAGXW_CONTEXT)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*context), AGXW_CONTEXT_POOL_TAG);
+        if (context == NULL) {
+            AgxwTraceCreateContext(adapter, 6u, STATUS_NO_MEMORY,
+                                   pCreateContext);
+            return STATUS_NO_MEMORY;
+        }
+        RtlZeroMemory(context, sizeof(*context));
+        runtime_handle = pCreateContext->hContext != NULL
+                             ? pCreateContext->hContext
+                             : (HANDLE)context;
+
+        AgxwContextLock(adapter);
+        if (!AgxwContextDeviceReady(device) || device->SystemDevice ||
+            device->InternalContextCount == MAXULONG ||
+            !AgxwProcessPagingDmaContextReferenceLocked(
+                adapter, device->KmdProcess)) {
+            AgxwContextUnlock(adapter);
+            ExFreePoolWithTag(context, AGXW_CONTEXT_POOL_TAG);
+            AgxwTraceCreateContext(adapter, 7u,
+                                   STATUS_GRAPHICS_DRIVER_MISMATCH,
+                                   pCreateContext);
+            return STATUS_GRAPHICS_DRIVER_MISMATCH;
+        }
+        context->Magic = AGXW_CONTEXT_MAGIC;
+        context->Adapter = adapter;
+        context->Device = device;
+        context->RuntimeHandle = runtime_handle;
+        context->InternalContext = TRUE;
+        context->IsVideoNodeContext = TRUE;
+        context->NodeOrdinal = pCreateContext->NodeOrdinal;
+        device->InternalContextCount++;
+        AgxwContextUnlock(adapter);
+
+        AgxwFillLightweightContextInfo(&pCreateContext->ContextInfo);
+        pCreateContext->ContextInfo.DmaBufferPrivateDataSize = 256u;
+        pCreateContext->ContextInfo.PagingCompanionNodeId = AGXW_NODE_3D;
+        pCreateContext->hContext = context;
+        AgxwTraceCreateContext(adapter, 0x80000002u, STATUS_SUCCESS,
+                               pCreateContext);
+        return STATUS_SUCCESS;
+    }
+    /* Dxgkrnl creates NULL-private scheduling contexts on ordinary render
+     * devices without a UMD (observed on system-process-owned devices,
+     * app-owned bookkeeping, and indirect-display render companions).
+     * Applying a display topology creates the same lightweight context on
+     * its dedicated GdiDevice. WDDM 2 sets VirtualAddressing on these
+     * kernel-owned lightweight contexts just as it does on SystemContext
+     * and GdiContext, and none supplies the private ABI required by a user
+     * queue. Admit the exact ordinary zero/VirtualAddressing shape or a GDI
+     * shape containing only those two documented bits; user contexts still
+     * require the versioned private ABI and VirtualAddressing-only flag
+     * below. */
+    if (!device->SystemDevice &&
+        ((pCreateContext->Flags.Value &
+          ~AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG) == 0u ||
          (device->GdiDevice && pCreateContext->Flags.GdiContext &&
           (pCreateContext->Flags.Value &
            ~AGXW_CONTEXT_GDI_ALLOWED_FLAGS) == 0u)) &&
@@ -542,15 +604,19 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
     description.usc_exec_base = private_data->usc_exec_base;
     if (AgxwUsesAgx3Backend(adapter)) {
         /* agxw_context_description_valid (core/agxw_context.c) admits only a
-         * 39-bit user page. The G17 path never reads this field (the job takes
-         * USC addresses from each command); keep the validated J813 base in
-         * the journal and a legal placeholder in the context table. */
+         * 39-bit user page. 42-bit profiles (J813/J516c) keep their shader
+         * window above 2^39 and carry full shader VAs per command, so store a
+         * legal 39-bit placeholder there. 39-bit J313 (G13G) needs the real
+         * validated usc_exec_base (e.g. 0x11_0000_0000) for TA/ISP/CP jobs. */
         AgxwG17RenderJournal(
             adapter, AGXW_G17_DDI_CREATE_CONTEXT, AGXW_G17_REASON_OK,
             STATUS_SUCCESS, device->VmId,
             agxw_profile_context_private_detail(
                 private_data, pCreateContext->PrivateDriverDataSize));
-        description.usc_exec_base = AGXW_VM_USER_START;
+        if (agxw_profile_is_42bit(AgxwHardwareProfile(adapter)) ||
+            description.usc_exec_base == 0u) {
+            description.usc_exec_base = AGXW_VM_USER_START;
+        }
     }
     description.vm_id = device->VmId;
     description.node_ordinal = pCreateContext->NodeOrdinal;
@@ -622,6 +688,12 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
              * SubmitCommandVirtual with GPU VAs and never populates the list. */
             context_info.AllocationListSize =
                 AGXW_PRESENT_ALLOCATION_LIST_SIZE;
+            /* Carry AGXW_CDD_DMA_PRIVATE (AGXW_USER_BLT_DMA_MAGIC) from
+             * DxgkDdiPresent(Flags.Blt=1) to SubmitCommandVirtual so legacy
+             * windowed Blt-model swapchains (DXGI_SWAP_EFFECT_DISCARD /
+             * SEQUENTIAL) copy into DWM's redirection surface. */
+            context_info.DmaBufferPrivateDataSize =
+                (UINT)sizeof(AGXW_CDD_DMA_PRIVATE);
         } else {
             RtlCopyMemory(&context_info, &adapter->ContextInfoTemplate,
                           sizeof(context_info));
@@ -661,6 +733,11 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
         return STATUS_INVALID_HANDLE;
     }
     adapter = context->Adapter;
+    /* Immediately retire any parked Video Decode / Video Encode DMA slots
+     * owned by this context so process exit or crash can never hang a node. */
+    if (context->IsVideoNodeContext) {
+        AgxwVideoNodeCompleteForContext(adapter, context, context->NodeOrdinal);
+    }
     /* Dxgkrnl normally retains a context until all accepted scheduler fences
      * complete.  Keep that lifetime rule explicit for v4 D3D12 placement
      * waits: a malformed teardown sequence must not free the per-context FIFO
@@ -738,13 +815,17 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
     backend_status = STATUS_DEVICE_BUSY;
     AgxwKmdWaitBegin(&wait, AGXW_KMD_WAIT_CONTEXT_DESTROY, AGXW_KMD_CONTEXT_DESTROY_MS, 1u);
     for (;;) {
+        BOOLEAN retryable;
         AgxwContextLock(adapter);
         result = agxw_context_destroy(
             &adapter->ContextTable, &adapter->VmTable,
             &adapter->ContextBackend, context->ContextId,
             context->Generation, &backend_status);
+        retryable = AgxwContextDestroyRetryable(result, backend_status);
+        if (retryable && AgxwUsesAgx3Backend(adapter))
+            AgxwG17RenderPrepareIdleWaitLocked(adapter);
         AgxwContextUnlock(adapter);
-        if (!AgxwContextDestroyRetryable(result, backend_status)) {
+        if (!retryable) {
             if (result == AGXW_CONTEXT_OK)
                 AgxwKmdWaitDone(adapter, &wait);
             break;
@@ -755,7 +836,9 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
         /* No sleep after the last attempt: the deadline is checked first. */
         if (AgxwKmdWaitExpired(adapter, &wait))
             break;
-        {
+        if (AgxwUsesAgx3Backend(adapter)) {
+            AgxwG17RenderWaitIdleEvent(adapter, AGXW_CONTEXT_DESTROY_RETRY_100NS);
+        } else {
             LARGE_INTEGER delay;
 
             delay.QuadPart = AGXW_CONTEXT_DESTROY_RETRY_100NS;

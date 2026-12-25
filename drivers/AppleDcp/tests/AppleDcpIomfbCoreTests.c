@@ -409,6 +409,27 @@ static void test_set_digital_out_mode(void)
           "A412 helper dispatches the packed request through ops.call");
 }
 
+static void test_set_power_state(void)
+{
+    static const uint8_t on_request[12] = {1u};
+    static const uint8_t off_request[12] = {0u};
+    struct asi_dcp_iomfb_client client;
+    struct fake f;
+    uint32_t result = UINT32_MAX;
+
+    fixture(&f, &client);
+    check(asi_dcp_iomfb_client_set_power_state(&client, false, &result) ==
+              ASI_DCP_IOMFB_OK &&
+              asi_dcp_iomfb_client_set_power_state(&client, true, &result) ==
+              ASI_DCP_IOMFB_OK,
+          "A472 client calls succeed");
+    check(f.call_count == 2u && memcmp(f.calls[0].tag, "A472", 4) == 0 &&
+              f.calls[0].in_len == 12u && f.calls[0].out_len == 8u &&
+              memcmp(f.calls[0].input, off_request, 12) == 0 &&
+              memcmp(f.calls[1].input, on_request, 12) == 0,
+          "A472 packs the state as a u64 with zero trailing flags");
+}
+
 /* ---- Storm replies ---- */
 
 static void test_constant_replies(void)
@@ -1305,6 +1326,7 @@ int main(void)
     test_version_gate();
     test_init_refuses_wrong_firmware();
     test_set_digital_out_mode();
+    test_set_power_state();
     test_constant_replies();
     test_rt_bandwidth_reply();
     test_memdesc_lifecycle();

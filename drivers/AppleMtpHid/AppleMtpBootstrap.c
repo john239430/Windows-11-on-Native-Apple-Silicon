@@ -71,6 +71,26 @@ AppleMtpBootstrapRestart(
 }
 
 APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpBootstrapPowerLost(
+    APPLE_MTP_BOOTSTRAP_CONTEXT *Context
+    )
+{
+    APPLE_MTP_GPIO_REQUIREMENT gpio;
+    APPLE_MTP_BOOTSTRAP_STATUS status;
+
+    if (Context == NULL ||
+        Context->State == AppleMtpBootstrapUninitialized)
+        return AppleMtpBootstrapInvalidArgument;
+
+    gpio = Context->Gpio;
+    status = AppleMtpBootstrapInitialize(
+        Context, Context->InterfaceKind, Context->Interface);
+    if (status == AppleMtpBootstrapSuccess)
+        Context->Gpio = gpio;
+    return status;
+}
+
+APPLE_MTP_BOOTSTRAP_STATUS
 AppleMtpRecordGpioRequirement(
     APPLE_MTP_GPIO_REQUIREMENT *Requirement,
     const APPLE_MTP_INIT_BLOCK_VIEW *Block

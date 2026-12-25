@@ -327,6 +327,7 @@ fi
 j813_session_sources="$root/AppleDisplayDirectSessionCore.c
     $root/AppleDisplayDirectScanoutCore.c
     $root/AppleDisplayDirectCore.c
+    $root/AppleDisplayModeCore.c
     $root/../AppleDart/AppleDartCore.c
     $root/../AppleDart/AppleDartHandoffCore.c
     $root/../AppleDart/AppleDartT8110HandoffMmioCore.c

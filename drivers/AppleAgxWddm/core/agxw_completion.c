@@ -2,6 +2,7 @@
 
 #include "agxw_completion.h"
 
+#include <stddef.h>
 #include <string.h>
 
 int agxw_rx_ring_plan_sampled_prefix(
@@ -263,6 +264,42 @@ static int validate_completion_actions(
     return AGXW_COMPLETION_OK;
 }
 
+static void agxw_completion_copy_prepared(
+    struct agxw_completion_transaction *dst,
+    const struct agxw_completion_transaction *src)
+{
+    uint32_t action_count = src->completion.action_count;
+
+    if (action_count > NTASI_AGX_EVENT_COMPLETION_MAX_ACTIONS)
+        action_count = NTASI_AGX_EVENT_COMPLETION_MAX_ACTIONS;
+    dst->drain = src->drain;
+    memcpy(&dst->completion, &src->completion,
+           offsetof(struct ntasi_agx_event_completion_transaction, actions));
+    if (action_count > 0u) {
+        memcpy(dst->completion.actions, src->completion.actions,
+               (size_t)action_count * sizeof(dst->completion.actions[0]));
+    }
+    dst->completion.ledger_digest = src->completion.ledger_digest;
+    dst->completion.plan_digest = src->completion.plan_digest;
+    dst->completion.state = src->completion.state;
+    memcpy(dst->completion.reserved, src->completion.reserved,
+           sizeof(dst->completion.reserved));
+    dst->state = src->state;
+}
+
+static void agxw_completion_clear_transaction(
+    struct agxw_completion_transaction *tx)
+{
+    memset(&tx->drain, 0, sizeof(tx->drain));
+    memset(&tx->completion, 0,
+           offsetof(struct ntasi_agx_event_completion_transaction, actions));
+    tx->completion.ledger_digest = 0;
+    tx->completion.plan_digest = 0;
+    tx->completion.state = 0;
+    memset(tx->completion.reserved, 0, sizeof(tx->completion.reserved));
+    tx->state = AGXW_COMPLETION_TRANSACTION_EMPTY;
+}
+
 int agxw_completion_event_prepare(
     const struct ntasi_agx_ver *version,
     const struct ntasi_agx_event_channel_live *live,
@@ -278,7 +315,9 @@ int agxw_completion_event_prepare(
         return AGXW_COMPLETION_ERR_ARGUMENT;
     if (transaction->state != AGXW_COMPLETION_TRANSACTION_EMPTY)
         return AGXW_COMPLETION_ERR_STATE;
-    memset(workspace, 0, sizeof(*workspace));
+    /* Probe the event ring before touching the 15 KB completion workspace so
+     * empty completion polls do not burn ~15 KB of memset under DeviceLock. */
+    memset(&workspace->drain, 0, sizeof(workspace->drain));
     rc = ntasi_agx_event_drain_prepare(version, live, &workspace->drain);
     if (rc == NTASI_AGX_EVENT_DRAIN_ERR_EMPTY)
         return AGXW_COMPLETION_EMPTY;
@@ -287,7 +326,7 @@ int agxw_completion_event_prepare(
     rc = ntasi_agx_event_drain_interpret(version, live, &workspace->drain);
     if (rc != NTASI_AGX_EVENT_DRAIN_OK) {
         (void)ntasi_agx_event_drain_abort(&workspace->drain);
-        memset(workspace, 0, sizeof(*workspace));
+        memset(&workspace->drain, 0, sizeof(workspace->drain));
         return AGXW_COMPLETION_ERR_EVENT;
     }
     rc = ntasi_agx_event_completion_prepare_diagnostic_in_place(
@@ -295,19 +334,19 @@ int agxw_completion_event_prepare(
         &workspace->completion, NULL);
     if (rc != NTASI_AGX_EVENT_COMPLETION_OK) {
         (void)ntasi_agx_event_drain_abort(&workspace->drain);
-        memset(workspace, 0, sizeof(*workspace));
+        agxw_completion_clear_transaction(workspace);
         return AGXW_COMPLETION_ERR_EVENT;
     }
     rc = validate_completion_actions(store, &workspace->completion);
     if (rc != AGXW_COMPLETION_OK) {
         (void)ntasi_agx_event_completion_abort(&workspace->completion);
         (void)ntasi_agx_event_drain_abort(&workspace->drain);
-        memset(workspace, 0, sizeof(*workspace));
+        agxw_completion_clear_transaction(workspace);
         return rc;
     }
     workspace->state = AGXW_COMPLETION_TRANSACTION_PREPARED;
-    *transaction = *workspace;
-    memset(workspace, 0, sizeof(*workspace));
+    agxw_completion_copy_prepared(transaction, workspace);
+    agxw_completion_clear_transaction(workspace);
     return AGXW_COMPLETION_OK;
 }
 
@@ -356,7 +395,7 @@ int agxw_completion_event_apply(
         transaction->state = AGXW_COMPLETION_TRANSACTION_POISONED;
         return AGXW_COMPLETION_ERR_POISONED;
     }
-    memset(transaction, 0, sizeof(*transaction));
+    agxw_completion_clear_transaction(transaction);
     return AGXW_COMPLETION_OK;
 }
 
@@ -380,7 +419,7 @@ int agxw_completion_event_abort(
         transaction->state = AGXW_COMPLETION_TRANSACTION_POISONED;
         return AGXW_COMPLETION_ERR_POISONED;
     }
-    memset(transaction, 0, sizeof(*transaction));
+    agxw_completion_clear_transaction(transaction);
     return AGXW_COMPLETION_OK;
 }
 
@@ -798,4 +837,14 @@ int agxw_completion_notification_commit(
         return AGXW_COMPLETION_ERR_POISONED;
     memset(fence, 0, sizeof(*fence));
     return AGXW_COMPLETION_OK;
+}
+
+bool agxw_completion_reset_owns_halt(
+    bool g13, enum agxw_completion_timeout_decision decision,
+    const struct agxw_completion_timeout_identity *identity)
+{
+    return g13 && decision == AGXW_COMPLETION_TIMEOUT_WAIT &&
+           identity != NULL && identity->token != 0u &&
+           identity->pipe_mask == NTASI_AGX_QUEUE_PIPE_COMPUTE_BIT &&
+           (identity->reached_pipe_mask & identity->pipe_mask) == 0u;
 }

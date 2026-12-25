@@ -9,6 +9,7 @@
 #include "../AppleDart/AppleDartT8110HandoffMmioCore.h"
 
 #define APPLE_DISPLAY_DCP_DART_SID 5u
+#define APPLE_DISPLAY_T6000_DCP_DART_SID 0u
 #define APPLE_DISPLAY_SCANOUT_DART_SID 0u
 /* The piodma subdevice: disp0_dart stream 4 (t602x-die0.dtsi:640-643
  * `disp0_piodma: piodma { iommus = <&disp0_dart 4>; }`).  DCP's D201
@@ -32,6 +33,7 @@ typedef struct _APPLE_DISPLAY_DART_PLATFORM {
     struct ntasi_dart_handoff_runtime Runtime;
     ULONG Sid;
     BOOLEAN Attached;
+    BOOLEAN IsT6000;
 } APPLE_DISPLAY_DART_PLATFORM, *PAPPLE_DISPLAY_DART_PLATFORM;
 
 /* Read-only adoption: no stream or page-table register is rewritten. */
@@ -39,6 +41,18 @@ NTSTATUS AppleDisplayDartPlatformAttach(
     _Out_ PAPPLE_DISPLAY_DART_PLATFORM Platform,
     _In_reads_bytes_(RegisterLength) PUCHAR Registers,
     _In_ SIZE_T RegisterLength, _In_ ULONG Sid);
+
+NTSTATUS AppleDisplayDartPlatformAttachT6000Mmio(
+    _Out_ PAPPLE_DISPLAY_DART_PLATFORM Platform,
+    _In_reads_bytes_(RegisterLength) PUCHAR Registers,
+    _In_ SIZE_T RegisterLength, _In_ ULONG Sid);
+
+NTSTATUS AppleDisplayDartPlatformInitHandoff(
+    _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Platform,
+    _In_ uint64_t IovaBase, _In_ uint64_t IovaLength);
+
+int AppleDisplayDartPlatformInvalidate(
+    _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Platform);
 
 /* Fails if live mappings remain or a required TLB invalidation fails. */
 NTSTATUS AppleDisplayDartPlatformRelease(

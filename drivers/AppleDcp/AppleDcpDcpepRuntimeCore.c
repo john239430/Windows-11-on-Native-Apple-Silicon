@@ -347,7 +347,9 @@ int asi_dcp_dcpep_runtime_push(
     slot->input_len = input_len;
     slot->call_offset = call_offset;
     slot->deadline_us = runtime->ops.now_us(runtime->opaque);
-    if (slot->deadline_us > UINT64_MAX - ASI_DCP_DCPEP_ASYNC_TIMEOUT_US)
+    if (runtime->call_deadline_us != 0u)
+        slot->deadline_us = runtime->call_deadline_us;
+    else if (slot->deadline_us > UINT64_MAX - ASI_DCP_DCPEP_ASYNC_TIMEOUT_US)
         slot->deadline_us = UINT64_MAX;
     else
         slot->deadline_us += ASI_DCP_DCPEP_ASYNC_TIMEOUT_US;
@@ -513,14 +515,18 @@ static int dcpep_runtime_call_common(
     struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
     const void *input, uint32_t input_len, uint32_t output_len,
     uint8_t *output, size_t output_capacity,
-    asi_dcp_dcpep_runtime_input_builder builder, void *builder_opaque)
+    asi_dcp_dcpep_runtime_input_builder builder, void *builder_opaque,
+    bool oob)
 {
     uint8_t *channel;
     uint32_t data_size;
+    uint32_t ch_base;
     uint32_t output_offset;
     uint32_t call_offset;
+    uint32_t prev_command_offset;
     uint32_t quiet_limit;
     uint8_t call_ctx;
+    enum asi_dcpep_rx_route expected_ack;
     uint8_t ctx;
     bool ack;
     uint16_t message_offset;
@@ -566,6 +572,7 @@ static int dcpep_runtime_call_common(
     if (runtime == NULL || tag == NULL ||
         (output == NULL && output_len != 0) ||
         output_capacity < output_len || runtime->initialized == 0 ||
+        (oob && (runtime->call_pending != 0 || runtime->in_callback != 0)) ||
         (runtime->call_pending != 0 && runtime->in_callback == 0) ||
         runtime->call_pending >= ASI_DCP_DCPEP_MAX_CALL_DEPTH ||
         (input_len != 0 && input == NULL && builder == NULL) ||
@@ -576,12 +583,14 @@ static int dcpep_runtime_call_common(
     /* Stack this packet behind every outstanding call's packet, exactly as
      * m1n1's channel cursor does (dcpep.py:66 `assert (self.off + data_size)
      * <= self.bufsize`, :73 `self.off += align_up(data_size, 0x40)`). */
-    call_offset = runtime->command_offset;
+    prev_command_offset = runtime->command_offset;
+    ch_base = oob ? ASI_DCPEP_CH_OOBCMD_BASE : ASI_DCPEP_CH_CMD_BASE;
+    call_offset = oob ? 0u : runtime->command_offset;
     if (call_offset > UINT16_MAX ||
         !asi_dcpep_channel_offset_valid(call_offset, data_size)) {
         return ASI_DCP_DCPEP_RUNTIME_ERR_RANGE;
     }
-    channel = runtime->shmem + ASI_DCPEP_CH_CMD_BASE + call_offset;
+    channel = runtime->shmem + ch_base + call_offset;
     memset(channel, 0, data_size);
     asi_dcpep_call_hdr_pack(tag, input_len, output_len, channel);
     if (builder != NULL) {
@@ -598,11 +607,15 @@ static int dcpep_runtime_call_common(
      * (iomfb.c:96-107).  The two agree in every situation this runtime can
      * produce, because nested calls only ever originate in callback
      * handlers. */
-    call_ctx = runtime->in_callback != 0 ? (uint8_t)ASI_DCPEP_CTX_CB
-                                         : (uint8_t)ASI_DCPEP_CTX_CMD;
+    call_ctx = oob ? (uint8_t)ASI_DCPEP_CTX_OOBCMD
+                   : (runtime->in_callback != 0 ? (uint8_t)ASI_DCPEP_CTX_CB
+                                                : (uint8_t)ASI_DCPEP_CTX_CMD);
+    expected_ack = oob ? ASI_DCPEP_RX_ACK_OOBCMD : ASI_DCPEP_RX_ACK_CMD;
     runtime->call_pending++;
-    runtime->command_offset =
-        call_offset + asi_dcpep_call_stride(input_len, output_len);
+    if (!oob) {
+        runtime->command_offset =
+            call_offset + asi_dcpep_call_stride(input_len, output_len);
+    }
     if (ntasi_rtkit_runtime_send_application(
             runtime->rtkit, ASI_DCPEP_ENDPOINT,
             asi_dcpep_msg(call_ctx, false, (uint16_t)call_offset,
@@ -705,13 +718,13 @@ static int dcpep_runtime_call_common(
              * Both CMD and CB ACK contexts land here (m1n1 dcpep.py:135-137
              * folds them into one channel stack). */
             if (asi_dcpep_rx_classify(ctx, true, &route) != ASI_DCPEP_OK ||
-                route != ASI_DCPEP_RX_ACK_CMD || message_offset != 0 ||
+                route != expected_ack || message_offset != 0 ||
                 message_length != 0) {
                 status = ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
                 goto out;
             }
             output_offset = asi_dcpep_call_out_off(
-                ASI_DCPEP_CH_CMD_BASE + call_offset, input_len);
+                ch_base + call_offset, input_len);
             if ((uint64_t)output_offset + output_len > runtime->shmem_size) {
                 status = ASI_DCP_DCPEP_RUNTIME_ERR_RANGE;
                 goto out;
@@ -734,7 +747,7 @@ static int dcpep_runtime_call_common(
     }
     status = ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT;
 out:
-    runtime->command_offset = call_offset;
+    runtime->command_offset = prev_command_offset;
     runtime->call_pending--;
     return status;
 }
@@ -746,7 +759,17 @@ int asi_dcp_dcpep_runtime_call(
 {
     return dcpep_runtime_call_common(
         runtime, tag, input, input_len, output_len, output, output_capacity,
-        NULL, NULL);
+        NULL, NULL, false);
+}
+
+int asi_dcp_dcpep_runtime_call_oob(
+    struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
+    const void *input, uint32_t input_len, uint32_t output_len,
+    uint8_t *output, size_t output_capacity)
+{
+    return dcpep_runtime_call_common(
+        runtime, tag, input, input_len, output_len, output, output_capacity,
+        NULL, NULL, true);
 }
 
 int asi_dcp_dcpep_runtime_call_build(
@@ -759,7 +782,7 @@ int asi_dcp_dcpep_runtime_call_build(
         return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
     return dcpep_runtime_call_common(
         runtime, tag, NULL, input_len, output_len, output, output_capacity,
-        builder, builder_opaque);
+        builder, builder_opaque, false);
 }
 
 int asi_dcp_dcpep_runtime_poll(

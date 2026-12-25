@@ -14,9 +14,12 @@ by the battery driver.
 ## Safety and ownership
 
 The SMC GPIO namespace includes unrelated power rails. A target-specific
-allow-list must authorize every requested pin before any write occurs. The
-current target maps pins 25 and 26 to `gP19` and `gP1a`; all other pins are
-rejected.
+allow-list must authorize every requested pin before any write occurs. Pins
+25 and 26 map to `gP19` and `gP1a` (apple,smc-gpio); all other pins outside the
+allow-list are rejected. A board whose resets sit on apple,smc-low-gpio says so
+in the SMCG `_DSD` (`"ntasp,smc-gpio-key-format", "gp%02x"`, J514s), and the
+driver then writes `gp19`/`gp1a`; without that property, or with any other
+value, it keeps `gP`.
 
 The miniport is mailbox-backed and operates at PASSIVE_LEVEL. It never stops
 the system SMC, connects no interrupt, and uses bounded polling. Controller

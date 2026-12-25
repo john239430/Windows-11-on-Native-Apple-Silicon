@@ -13,6 +13,11 @@
 static VOID AppleIspT6031UnmapResources(_Inout_ PNTASI_ISP_DEVICE Device);
 static VOID AppleIspT6031Teardown(_Inout_ PNTASI_ISP_DEVICE Device);
 
+#define NTASI_ISP_T6030_COPROC_PA         0x2c8000000ULL
+#define NTASI_ISP_T6030_PMU_BASE          0x350704000ULL
+#define NTASI_ISP_T6030_CLOCK_SCRATCH     0x3503d0920ULL
+#define NTASI_ISP_T6030_BANDWIDTH_SCRATCH 0x3503d0980ULL
+
 #define NTASI_ISP_T6031_COPROC_PA         0x38c000000ULL
 #define NTASI_ISP_T6031_COPROC_LEN        0x02000000u
 #define NTASI_ISP_T6031_MBOX_PAGE_PA      0x38e4c4000ULL
@@ -55,6 +60,15 @@ static const PCWSTR g_T6031Imx558SetfilePaths[3] = {
 #define T6031_PS_SUB_SECURE        0x38u /* +0x4040 ps_isp_secure */
 #define T6031_PS_SUB_BE            0x40u /* +0x4048 ps_isp_be */
 #define T6031_PS_SUB_CLR           0x48u /* +0x4050 ps_isp_clr */
+
+static const ULONG g_T6030SubDomains[] = {
+    0x00u, /* +0x4000 ps_isp_cpu */
+    0x08u, /* +0x4008 ps_isp_fe */
+    0x10u, /* +0x4010 ps_dprx */
+    0x18u, /* +0x4018 ps_isp_secure */
+    0x20u, /* +0x4020 ps_isp_be */
+    0x28u, /* +0x4028 ps_isp_clr */
+};
 
 static const ULONG g_T6031SubDomains[] = {
     T6031_PS_SUB_CPU,
@@ -144,6 +158,23 @@ static BOOLEAN T6031SetfileIsImx558(_In_reads_bytes_(Len) const uint8_t *Buf,
 
 /* ----------------------------------------------------- Detection & Mapping */
 
+static BOOLEAN AppleIspT6030Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
+{
+    if (Translated == NULL || Translated->Count == 0u)
+        return FALSE;
+
+    PCM_PARTIAL_RESOURCE_LIST partial = &Translated->List[0].PartialResourceList;
+    for (ULONG i = 0; i < partial->Count; ++i) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
+        if (d->Type == CmResourceTypeMemory || d->Type == CmResourceTypeMemoryLarge) {
+            return ((ULONGLONG)d->u.Memory.Start.QuadPart == NTASI_ISP_T6030_COPROC_PA)
+                       ? TRUE
+                       : FALSE;
+        }
+    }
+    return FALSE;
+}
+
 static BOOLEAN AppleIspT6031Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
 {
     if (Translated == NULL || Translated->Count == 0u)
@@ -198,10 +229,12 @@ static NTSTATUS AppleIspT6031MapResources(_Inout_ PNTASI_ISP_DEVICE Device,
         NTASI_ISP_ERR("T6031: expected 9 memory windows in _CRS, got %lu", memCount);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    SIZE_T minPmgrSubLen = (Device->Backend && Device->Backend->ChipId == 0x6030u) ? 0x2cu : 0x4cu;
     if (memLen[0] < 0x1400b00u || memLen[1] < 0x500u ||
         memLen[2] < 0x2000u || memLen[3] < 0x2000u || memLen[4] < 0x2000u ||
-        memLen[5] < 0x400u || memLen[6] < 4u || memLen[7] < 0x4cu || memLen[8] < 4u) {
-        NTASI_ISP_ERR("T6031: _CRS window length too small");
+        memLen[5] < 0x400u || memLen[6] < 4u || memLen[7] < minPmgrSubLen || memLen[8] < 4u) {
+        NTASI_ISP_ERR("%s: _CRS window length too small",
+                      Device->Backend ? Device->Backend->Name : "T6031");
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -649,13 +682,15 @@ static NTSTATUS T6031ResetAndStage1(_Inout_ PNTASI_ISP_DEVICE Device)
     if (!NT_SUCCESS(st))
         return st;
 
-    /* 3. Raise the 6 T6031 ISP15 sub-domains in parent-first order */
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_T6031SubDomains); ++i) {
-        st = AppleIspDirectPmgrSet("T6031", s->PmgrSub, g_T6031SubDomains[i], NTASI_ISP_PMGR_PS_ACTIVE);
-        if (!NT_SUCCESS(st))
-            return st;
-    }
-    s->PmgrSubUp = TRUE;
+    /* 3. Raise the 6 T6030/T6031 ISP15 sub-domains in parent-first order */
+    const ULONG *subDomains = (Device->Backend && Device->Backend->ChipId == 0x6030u)
+                                  ? g_T6030SubDomains
+                                  : g_T6031SubDomains;
+    const CHAR *socTag = Device->Backend ? Device->Backend->Name : "T6031";
+    st = AppleIspDirectSubDomainsUp(Device, socTag, s->PmgrSub, subDomains,
+                                    RTL_NUMBER_OF(g_T6031SubDomains));
+    if (!NT_SUCCESS(st))
+        return st;
     AppleIspAdvancePhase(Device, NtasiIspPhasePowerDomainsUp);
 
     /* Re-apply DAPF after sub-domains come up */
@@ -891,8 +926,10 @@ static NTSTATUS T6031StartAndIdentify(_Inout_ PNTASI_ISP_DEVICE Device)
     if (!NT_SUCCESS(st))
         return st;
 
-    /* 2. SET_ISP_PMU_BASE (0x292284008, IN 0x10) */
-    len = ntasi_isp_cmd_set_isp_pmu_base(blk, spc, NTASI_ISP_T6031_PMU_BASE);
+    /* 2. SET_ISP_PMU_BASE (T6030: 0x350704000, T6031: 0x292284008, IN 0x10) */
+    BOOLEAN isT6030 = (Device->Backend && Device->Backend->ChipId == 0x6030u) ? TRUE : FALSE;
+    ULONGLONG pmuBase = isT6030 ? NTASI_ISP_T6030_PMU_BASE : NTASI_ISP_T6031_PMU_BASE;
+    len = ntasi_isp_cmd_set_isp_pmu_base(blk, spc, pmuBase);
     st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
@@ -905,7 +942,15 @@ static NTSTATUS T6031StartAndIdentify(_Inout_ PNTASI_ISP_DEVICE Device)
     if (!NT_SUCCESS(st))
         return st;
 
-    /* Note: PMP_CTRL_SET is skipped on T6031 (clock_scratch == 0) */
+    /* T6030 uses PMP clock/bandwidth scratch registers; skipped on T6031 (clock_scratch == 0). */
+    if (isT6030) {
+        len = ntasi_isp_cmd_pmp_ctrl_set(blk, spc,
+                                         NTASI_ISP_T6030_CLOCK_SCRATCH, 0ULL, 0u, 8u,
+                                         NTASI_ISP_T6030_BANDWIDTH_SCRATCH, 0ULL, 0u, 8u);
+        st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
 
     /* 4. START(0) (IN 0xc) */
     len = ntasi_isp_cmd_start(blk, spc, 0u);
@@ -1002,18 +1047,13 @@ static NTSTATUS AppleIspT6031ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!ntasi_isp_mode_geometry(ModeIndex, &geo))
         return STATUS_INVALID_PARAMETER;
 
-    /* Clean cold-restart if prior streams accumulated high SHAREDMALLOC or timed out */
-    if (Device->SharedSurfaceCount > 120u || Device->Telemetry.CommandTimeouts > 0u) {
-        PKSPIN savedPin = Device->CapturePin;
-        KIRQL irql;
-        AppleIspT6031Teardown(Device);
-        KeAcquireSpinLock(&Device->StateLock, &irql);
-        Device->CapturePin = savedPin;
-        KeReleaseSpinLock(&Device->StateLock, irql);
-        Device->Telemetry.Phase = (ULONG)NtasiIspPhaseResourcesMapped;
-        Device->Telemetry.FailureStatus = STATUS_SUCCESS;
-        Device->Telemetry.CommandTimeouts = 0u;
-        st = AppleIspT6031Bring(Device);
+    /* Clean cold-restart if prior streams accumulated high SHAREDMALLOC, leaked
+     * in-flight buffers on halt, or timed out (idle restarts normally happen
+     * asynchronously after KSSTATE_STOP at >100 surfaces). */
+    if (Device->Direct.NeedColdRestart ||
+        Device->SharedSurfaceCount > 180u ||
+        Device->Telemetry.CommandTimeouts > 0u) {
+        st = AppleIspDirectColdRestart(Device);
         if (!NT_SUCCESS(st))
             return st;
     }
@@ -1202,43 +1242,51 @@ static VOID AppleIspT6031Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
     if (Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive &&
-        Device->CommandBlock && s->Gpio) {
-        AppleIspWr32(s->Gpio, 0u, NTASI_ISP_FW_MAGIC_REQUEST);
+        Device->Telemetry.CommandTimeouts == 0u &&
+        Device->CommandBlock && s->Gpio && s->PmgrSubUp) {
         size_t len = ntasi_isp_cmd_stop(Device->CommandBlock, (size_t)Device->Layout.cmd_space, 0u);
         if (len)
-            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
+            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
 
+        /* POWER_DOWN is posted and answered in GPIO[0] == 0x8042006.
+         * Write the request marker AFTER CISP_CMD_STOP, right before POWER_DOWN. */
+        AppleIspWr32(s->Gpio, 0u, NTASI_ISP_FW_MAGIC_REQUEST);
         len = ntasi_isp_cmd_power_down(Device->CommandBlock, (size_t)Device->Layout.cmd_space);
         if (len && ntasi_isp_channel_for_role(&Device->Channels, NTASI_ISP_CHAN_IO)) {
             struct ntasi_isp_channel *mut =
                 &Device->Channels.channels[Device->Channels.role_index[NTASI_ISP_CHAN_IO]];
             struct ntasi_isp_message req;
-            ntasi_isp_cisp_request(&req, Device->CommandIova, (ULONG)len, (ULONG)len);
+            ntasi_isp_cisp_request(&req, Device->CommandIova, (ULONG)len, 0u);
             AppleIspDirectWriteMsg(Device, mut, mut->cursor, &req);
             AppleIspDirectRingDoorbell(Device, mut);
         }
-        (VOID)AppleIspDirectPollGpio("T6031", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
+        (VOID)AppleIspDirectPollGpio("T6031", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 500u);
     }
 
-    if (s->Mbox)
+    /*
+     * The mailbox, GPIO and coprocessor sit in the sub-domains.  Bring-up can
+     * stop before it raised them, and then there is no firmware to quiet.
+     */
+    if (s->PmgrSubUp) {
         AppleIspWr32(s->Mbox, T6031_MBOX_IRQ_ENABLE, 0u);
-    if (s->Gpio)
         AppleIspWr32(s->Gpio, 4u, NTASI_ISP_FW_MARKER_IRQ_TEARDOWN);
+    }
 
-    if (s->CoprocStarted && s->Coproc) {
+    if (s->CoprocStarted && s->PmgrSubUp) {
         for (ULONG i = 0; i < 200u; ++i) {
             if ((AppleIspRd32(s->Coproc, T6031_COPROC_STATUS) & T6031_COPROC_IN_WFI) != 0u)
                 break;
             AppleIspDelayMs(1);
         }
-        s->CoprocStarted = FALSE;
     }
+    s->CoprocStarted = FALSE;
 
-    if (s->PmgrSubUp && s->PmgrSub) {
-        for (ULONG i = RTL_NUMBER_OF(g_T6031SubDomains); i > 0u; --i)
-            (VOID)AppleIspDirectPmgrSet("T6031", s->PmgrSub, g_T6031SubDomains[i - 1u], NTASI_ISP_PMGR_PS_PWRGATE);
-        s->PmgrSubUp = FALSE;
-    }
+    const ULONG *subDomains = (Device->Backend && Device->Backend->ChipId == 0x6030u)
+                                  ? g_T6030SubDomains
+                                  : g_T6031SubDomains;
+    const CHAR *socTag = Device->Backend ? Device->Backend->Name : "T6031";
+    AppleIspDirectSubDomainsDown(Device, socTag, s->PmgrSub, subDomains,
+                                 RTL_NUMBER_OF(g_T6031SubDomains));
 
     AppleIspDirectStreamRelease(Device);
     for (ULONG i = 0; i < Device->SharedSurfaceCount; ++i) {
@@ -1272,10 +1320,9 @@ static VOID AppleIspT6031Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 
 /* ----------------------------------------------------- Backend Descriptor */
 
-const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031 = {
-    .Name                    = "T6031",
-    .ChipId                  = 0x6031u,
-    .AdtMapBytes             = APPLE_ADT_MAP_BYTES_LARGE,
+const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030 = {
+    .Name                    = "T6030",
+    .ChipId                  = 0x6030u,
     .DefaultPlatformId       = NTASI_ISP_T6031_PLATFORM_ID,
     .FwIovaMask              = ~0ULL,
     .CoprocStatusOff         = T6031_COPROC_STATUS,
@@ -1290,7 +1337,37 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031 = {
     .CapMetaStride           = 0u,
     .HasCapMeta              = FALSE,
     .DeferFramesUntilStart   = FALSE,
-    .RequirePmgrSubUpForMbox = TRUE,
+    .Detect                  = AppleIspT6030Detect,
+    .MapResources            = AppleIspT6031MapResources,
+    .UnmapResources          = AppleIspT6031UnmapResources,
+    .IsrAck                  = AppleIspT6031IsrAck,
+    .WdtKick                 = NULL,
+    .DartMapRange            = T6031DartMapRange,
+    .DartUnmapRange          = T6031DartUnmapRange,
+    .DartFlushSid0           = T6031DartFlushSid0,
+    .DartCaptureErrors       = T6031DartCaptureErrors,
+    .Bring                   = AppleIspT6031Bring,
+    .Teardown                = AppleIspT6031Teardown,
+    .ConfigureCapture        = AppleIspT6031ConfigureCapture,
+};
+
+const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031 = {
+    .Name                    = "T6031",
+    .ChipId                  = 0x6031u,
+    .DefaultPlatformId       = NTASI_ISP_T6031_PLATFORM_ID,
+    .FwIovaMask              = ~0ULL,
+    .CoprocStatusOff         = T6031_COPROC_STATUS,
+    .MboxIrqIntOff           = T6031_MBOX_IRQ_INT,
+    .Mbox2DoorbellOff        = T6031_MBOX2_DOORBELL,
+    .Mbox2AckOff             = T6031_MBOX2_ACK,
+    .MetaPoolType            = T6031_POOL_META,
+    .CapMetaPoolType         = 0u,
+    .RenderedPoolType        = T6031_POOL_RENDERED_SCL1,
+    .MetaStride              = NTASI_ISP_T6031_META_STRIDE,
+    .CapMetaBuffers          = 0u,
+    .CapMetaStride           = 0u,
+    .HasCapMeta              = FALSE,
+    .DeferFramesUntilStart   = FALSE,
     .Detect                  = AppleIspT6031Detect,
     .MapResources            = AppleIspT6031MapResources,
     .UnmapResources          = AppleIspT6031UnmapResources,

@@ -606,7 +606,7 @@ bool asi_disp_swap_presents_closed(
            tracker->quiesced != 0;
 }
 
-bool asi_disp_swap_has_live_ownership(
+bool asi_disp_swap_has_pending(
     const struct asi_disp_swap_tracker *tracker)
 {
     uint32_t i;
@@ -616,6 +616,44 @@ bool asi_disp_swap_has_live_ownership(
     for (i = 0u; i < ASI_DISP_SWAP_MAX_TRACKED; i++) {
         if (tracker->records[i].used != 0u &&
             !record_is_terminal(&tracker->records[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool asi_disp_swap_has_live_ownership(
+    const struct asi_disp_swap_tracker *tracker)
+{
+    uint32_t i;
+
+    if (asi_disp_swap_has_pending(tracker))
+        return true;
+    for (i = 0u; i < ASI_DISP_SWAP_MAX_SURFACES; i++) {
+        if (tracker->surfaces[i].used != 0u &&
+            tracker->surfaces[i].retired == 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool asi_disp_swap_has_external_ownership(
+    const struct asi_disp_swap_tracker *tracker)
+{
+    uint32_t i;
+
+    if (tracker == NULL)
+        return true;
+    if (tracker->active_surface_token != 0u ||
+        tracker->logical_surface_token != 0u) {
+        return true;
+    }
+    for (i = 0u; i < ASI_DISP_SWAP_MAX_TRACKED; i++) {
+        if (tracker->records[i].used != 0u &&
+            !record_is_terminal(&tracker->records[i]) &&
+            (tracker->records[i].new_surface_token != 0u ||
+             tracker->records[i].old_surface_token != 0u)) {
             return true;
         }
     }

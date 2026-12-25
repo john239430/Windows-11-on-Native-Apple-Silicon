@@ -3,7 +3,7 @@
 #define NTASI_APPLE_AOP_AUDIO_H
 
 /*
- * AppleAopAudio -- J414s (M2 Pro / T6020) internal PDM microphone array.
+ * AppleAopAudio -- J316s (T6000) and J414s (T6020) PDM microphone array.
  *
  * KMDF driver for ACPI\NTAS0081 with an ACX (AudioCodec class extension)
  * CAPTURE circuit on top.  It brings up the AOP coprocessor, drives the EPIC
@@ -22,7 +22,7 @@
  * ==========================================================================
  * FIRST LIGHT DOES NOT DEPEND ON AN INTERRUPT
  * ==========================================================================
- * The AOP's AIC lines are 613-616 (mailbox), 628 (DART) and 631 (ADMAC).  This
+ * The AOP has mailbox, DART and ADMAC interrupt lines. This
  * driver connects none of them: the RTKit/AFK handshake is pumped by bounded
  * polling of the ASC mailbox, and the capture ring is advanced by a WDF timer
  * that reads the ADMAC residue.  That is the same posture AppleMcaAudio takes,
@@ -87,20 +87,16 @@
 #define NTASI_AOP_ACPI_EVAL_TIMEOUT_SECONDS 5u
 
 /*
- * _CRS memory windows, in this exact order.  The order is a contract with
- * integration/hardware/m2-pro/aop-audio/AOPA.asl; a short list means the SSDT
- * and the driver disagree and the driver refuses to start rather than guess.
- *
- * The ASC mailbox is NOT a separate window.  /arm-io/aop-mbox is at
- * 0x2a6408000, which is ASC + 0x8000 and already inside window 0; publishing
- * it separately would be an overlapping resource for no gain.
+ * _CRS memory window order for the T6000 and T6020 AOPA SSDTs.
+ * The ASC mailbox is contained within window 0 at +0x8000.
  */
-#define NTASI_AOP_RES_ASC      0u /* 0x2a6400000 + 0x6c000 */
-#define NTASI_AOP_RES_SRAM     1u /* 0x2a6c00000 + 0x250000 */
-#define NTASI_AOP_RES_DART     2u /* 0x2a6808000 + 0x4000 */
-#define NTASI_AOP_RES_ADMAC    3u /* 0x2a6980000 + 0x34000 */
+#define NTASI_AOP_RES_ASC      0u
+#define NTASI_AOP_RES_SRAM     1u
+#define NTASI_AOP_RES_DART     2u
+#define NTASI_AOP_RES_ADMAC    3u
+#define NTASI_AOP_RES_DART_AUX 4u /* T6000 auxiliary bank, reserved by _CRS */
 #define NTASI_AOP_RES_REQUIRED 4u
-#define NTASI_AOP_RES_MAX      4u
+#define NTASI_AOP_RES_MAX      5u
 
 /* aop-mbox is ASC + 0x8000 on every SoC that has an ascwrap-v4 AOP. */
 #define NTASI_AOP_MBOX_OFFSET 0x8000u
@@ -153,11 +149,17 @@ typedef struct _NTASI_AOP_AFK_ENDPOINT_STATE {
 } NTASI_AOP_AFK_ENDPOINT_STATE, *PNTASI_AOP_AFK_ENDPOINT_STATE;
 
 typedef struct _NTASI_AOP_T8152_STATE NTASI_AOP_T8152_STATE, *PNTASI_AOP_T8152_STATE;
+typedef struct _NTASI_AOP_T6030_STATE NTASI_AOP_T6030_STATE, *PNTASI_AOP_T6030_STATE;
 
 typedef struct _NTASI_AOP_ADAPTER {
     WDFDEVICE Device;
+    BOOLEAN   IsT6000;
     BOOLEAN   IsT8152;
     PNTASI_AOP_T8152_STATE T8152;
+    EX_RUNDOWN_REF T8152Rundown;
+    BOOLEAN   T8152RundownActive;
+    BOOLEAN   IsT6030;
+    PNTASI_AOP_T6030_STATE T6030;
 
     PVOID  Mapped[NTASI_AOP_RES_MAX];
     ULONG  MappedLength[NTASI_AOP_RES_MAX];
@@ -208,6 +210,7 @@ typedef struct _NTASI_AOP_ADAPTER {
     ULONG      StreamPacketSize;
 
     BOOLEAN HardwareReady;
+    BOOLEAN HibernateExit; /* the last D0 exit went into hibernation */
     NTASI_AOP_TELEMETRY_REPORT Telemetry;
 } NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 
@@ -221,6 +224,7 @@ VOID     AppleAopWrite32(PVOID Base, ULONG Offset, ULONG Value);
 NTSTATUS AppleAopProbeBoot(PNTASI_AOP_ADAPTER Adapter);
 NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter);
 VOID     AppleAopTearDown(PNTASI_AOP_ADAPTER Adapter);
+VOID     AppleAopResume(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernated);
 
 NTSTATUS AppleAopReadPdmParams(PNTASI_AOP_ADAPTER Adapter);
 

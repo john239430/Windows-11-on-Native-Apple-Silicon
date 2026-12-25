@@ -151,9 +151,10 @@ void agxw_va_layout_g14(struct agxw_va_layout *out)
     out->internal2_end = 0u;
 }
 
-int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
-                               uint64_t vm_end, uint64_t vm_kernel_min_size,
-                               struct agxw_va_layout *out)
+int agxw_va_layout_from_params_ex(uint32_t gpu_generation, uint32_t gpu_variant,
+                                  uint64_t vm_start, uint64_t vm_end,
+                                  uint64_t vm_kernel_min_size,
+                                  struct agxw_va_layout *out)
 {
     uint64_t drv_start, drv_end, drv2_start = 0u, drv2_end = 0u;
 
@@ -164,16 +165,14 @@ int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
         return 0;
     }
 
-    if (gpu_generation == 15u) {
+    /* Gen 16 includes J715 (T8132 on the agx16 backend): its fixed driver ranges
+     * are these native-AGX3 windows (asserted below the function). */
+    if (gpu_generation == 15u || gpu_generation == 16u ||
+        (gpu_generation == 17u && gpu_variant == 0x50u /* 'P' (T8140 G17P) */)) {
         drv_start = AGXW_J516C_DRIVER_START;
         drv_end = AGXW_J516C_DRIVER_END;
         drv2_start = AGXW_J516C_DRIVER2_START;
         drv2_end = AGXW_J516C_DRIVER2_END;
-    } else if (gpu_generation == 16u) {
-        drv_start = AGXW_J715_DRIVER_START;
-        drv_end = AGXW_J715_DRIVER_END;
-        drv2_start = AGXW_J715_DRIVER2_START;
-        drv2_end = AGXW_J715_DRIVER2_END;
     } else {
         drv_start = AGXW_J813_DRIVER_START;
         drv_end = AGXW_J813_DRIVER_END;
@@ -197,6 +196,22 @@ int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
     out->internal2_start = drv2_start;
     out->internal2_end = drv2_end;
     return 0;
+}
+
+/* J715's GET_PARAMS (gen 16) is described by the native-AGX3 windows above; the
+ * agx16 core keeps every object at the fixed J715 VAs, so the two must agree. */
+_Static_assert(AGXW_J715_DRIVER_START == AGXW_J516C_DRIVER_START &&
+                   AGXW_J715_DRIVER_END == AGXW_J516C_DRIVER_END &&
+                   AGXW_J715_DRIVER2_START == AGXW_J516C_DRIVER2_START &&
+                   AGXW_J715_DRIVER2_END == AGXW_J516C_DRIVER2_END,
+               "J715 driver ranges are the gen-16 native AGX3 windows");
+
+int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
+                               uint64_t vm_end, uint64_t vm_kernel_min_size,
+                               struct agxw_va_layout *out)
+{
+    return agxw_va_layout_from_params_ex(gpu_generation, 0u, vm_start, vm_end,
+                                         vm_kernel_min_size, out);
 }
 
 int agxw_va_layout_range_is_user(const struct agxw_va_layout *layout,
@@ -315,8 +330,17 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
              (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE) ||
          (alloc->flags &
           (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE |
-           AGXW_ALLOC_PITCH_ALIGN128 |
            AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING)) != 0)) {
+        return -1;
+    }
+    /* Explicit CPU shadow sync applies only to VM-private, CPU-visible
+     * command-memory BOs; never shared, primary, or non-CPU-mapped ones. */
+    if ((alloc->flags & AGXW_ALLOC_EXPLICIT_CPU_SYNC) != 0 &&
+        ((alloc->flags & AGXW_ALLOC_VM_PRIVATE) == 0 ||
+         (alloc->flags &
+          (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_NO_CPU_MAP |
+           AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SCANOUT_DONOR |
+           AGXW_ALLOC_ADOPT_EXISTING | AGXW_ALLOC_DIRECT_SCANOUT)) != 0)) {
         return -1;
     }
     if (alloc->align_log2 != 0 && alloc->align_log2 < AGXW_PAGE_BITS) {
@@ -584,8 +608,10 @@ static int agxw_submit_primary_validate(
     if (blob_size < sizeof(*v6) || submit->struct_size != sizeof(*v6) ||
         submit->in_sync_count != 0u || submit->out_sync_count != 0u ||
         submit->result_allocation != 0u ||
-        submit->flags != (AGXW_SUBMIT_READ_SET_COMPLETE |
-                          AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE) ||
+        (submit->flags & ~(AGXW_SUBMIT_HOST_WRITES_RELEASED |
+                           AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS)) !=
+            (AGXW_SUBMIT_READ_SET_COMPLETE |
+             AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE) ||
         v6->read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
         v6->primary_write_range_count > AGXW_MAX_PRIMARY_WRITE_RANGES)
         return -1;
@@ -852,9 +878,17 @@ int agxw_submit_private_host_writes_released(
     const uint32_t required = AGXW_SUBMIT_READ_SET_COMPLETE |
                               AGXW_SUBMIT_CLEAN_SET_COMPLETE |
                               AGXW_SUBMIT_HOST_WRITES_RELEASED;
+    const uint32_t required_v6 = AGXW_SUBMIT_READ_SET_COMPLETE |
+                                 AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE |
+                                 AGXW_SUBMIT_HOST_WRITES_RELEASED;
 
-    return submit != NULL &&
-           submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+    if (submit == NULL)
+        return 0;
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+        submit->struct_size == sizeof(struct agxw_submit_private_v6) &&
+        (submit->flags & ~AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS) == required_v6)
+        return 1;
+    return submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
            submit->struct_size == sizeof(struct agxw_submit_private_v5) &&
            (submit->flags & ~AGXW_SUBMIT_V5_FLAGS_ALL) == 0u &&
            (submit->flags & required) == required;
@@ -1085,6 +1119,15 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
     case AGXW_ESC_QUERY_ALLOCATION:
         required = (uint32_t)sizeof(struct agxw_allocation_info);
         break;
+    case AGXW_ESC_G13_PRESENT_FB:
+        required = (uint32_t)sizeof(struct agxw_g13_present_fb);
+        break;
+    case AGXW_ESC_G13_PERF:
+        required = (uint32_t)sizeof(struct agxw_g13_perf_info);
+        break;
+    case AGXW_ESC_VIDEO_COMPLETE:
+        required = (uint32_t)sizeof(struct agxw_video_complete);
+        break;
     default:
         return -1;
     }
@@ -1098,6 +1141,18 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
     }
 
     *out_required_payload = required;
+    return 0;
+}
+
+int agxw_video_complete_validate(const struct agxw_video_complete *req)
+{
+    if (req == NULL) {
+        return -1;
+    }
+    if (req->node_ordinal < 1u || req->node_ordinal >= AGXW_NODE_COUNT ||
+        req->flags != 0u || req->tag == 0u) {
+        return -1;
+    }
     return 0;
 }
 

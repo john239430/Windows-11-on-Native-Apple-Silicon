@@ -29,8 +29,10 @@ may use the complete wildcard recipe while retaining the caller's nonzero time
 limit (capped at the engine's 30-second bound). Unsupported obligations fail
 before any ACI command. Expiration initiates bounded firmware-stop cleanup and
 completes with a timeout, never success; the replay does not establish a hardware
-wall-clock stop guarantee. Directed probes, hidden-network discovery, and custom
-vendor IE transmission remain unsupported.
+wall-clock stop guarantee. With Rev 92 and later firmware up to four names are
+sent as directed probes, which is how hidden networks are found, and passive-only
+requests are honored; older firmware refuses both. Custom vendor IE transmission
+remains unsupported.
 
 Contract references: [scan task](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/oid-wdi-task-scan),
 [scan mode](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/wdi-tlv-scan-mode),

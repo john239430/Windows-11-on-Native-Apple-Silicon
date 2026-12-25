@@ -33,6 +33,7 @@ typedef struct _CEN_WIFI_BSS {
 #define CEN_BSS_AKM_8021X 0x01u  /* 00-0f-ac:1, WPA2-Enterprise */
 #define CEN_BSS_AKM_SAE 0x02u    /* 00-0f-ac:8 (informational: SAE is not implemented) */
 #define CEN_BSS_AKM_PSK256 0x04u /* 00-0f-ac:6 (informational) */
+#define CEN_BSS_OPEN 0x08u       /* Privacy bit clear, no RSN and no WPA element */
 #define CEN_BSS_PHY_HT 0x10u
 #define CEN_BSS_PHY_VHT 0x20u
 #define CEN_BSS_PHY_HE 0x40u

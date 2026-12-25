@@ -130,7 +130,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * mismatch that produced STATUS_REVISION_MISMATCH when the two last
      * disagreed in the other direction.
      */
-    caps->WDDMVersion = DXGKDDI_WDDMv2_1;
+    caps->WDDMVersion = DXGKDDI_WDDMv2_4;
 
     /* --- memory management: the load-bearing block --- */
     caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
@@ -158,7 +158,8 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     caps->InternalGpuVirtualAddressRangeStart = 0u;
     caps->InternalGpuVirtualAddressRangeEnd = 0u;
 
-    /* --- engine topology: one node, 3D and compute (CONTRACT.md SS5.3) --- */
+    /* --- engine topology: 3D/Compute (0), Video Decode (1), Video Encode (2),
+     *     Copy (3), Video Processing (4) --- */
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = AGXW_NODE_COUNT;
 
 #if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
@@ -167,7 +168,9 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     if (AppleDisplayLibraryHardwareCursorReady(&Adapter->Display)) {
         caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
         caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
+        caps->PointerCaps.Monochrome = 1;
         caps->PointerCaps.Color = 1;
+        caps->PointerCaps.MaskedColor = 1;
     }
 #endif
     caps->MaxOverlays = 1;
@@ -600,8 +603,10 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
         } else if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) == 0 ||
-                   Adapter->BackingPoolPartition.vidmm_local_size !=
+                   Adapter->BackingPoolPartition.vidmm_local_size <
                        AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE ||
+                   Adapter->BackingPoolPartition.vidmm_local_size >
+                       AGXW_BACKING_POOL_V1_MAX_DATA_SIZE ||
                    (Adapter->BackingPoolPartition.vidmm_local_base &
                     (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
                    Adapter->BackingPoolPartition.vidmm_local_base >
@@ -666,7 +671,7 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
 static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     struct agxw_unified_runtime_capabilities *Output)
 {
-    BOOLEAN isJ516c;
+    const struct agxw_hardware_profile *profile;
     BOOLEAN completionOk;
     uint32_t expectedChipId;
     uint32_t expectedGen;
@@ -675,19 +680,31 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     RtlZeroMemory(Output, sizeof(*Output));
     if (!AgxwIsUnifiedOwner(Adapter))
         return STATUS_NOT_SUPPORTED;
-    isJ516c = AgxwIsJ516cUnifiedOwner(Adapter);
-    completionOk = isJ516c
-        ? (Adapter->DisplayScanoutCaps.completion_source ==
-               APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
-           Adapter->DisplayScanoutCaps.completion_source ==
-               APPLE_DISPLAY_COMPLETION_V27_D594_IRQ)
-        : (Adapter->DisplayScanoutCaps.completion_source ==
-               APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
-           Adapter->DisplayScanoutCaps.completion_source ==
-               APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
-    expectedChipId = isJ516c ? 0x6031u : 0x8142u;
-    expectedGen = isJ516c ? 15u : 17u;
-    expectedVariant = isJ516c ? (uint32_t)'C' : (uint32_t)'G';
+    profile = AgxwHardwareProfile(Adapter);
+    if (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J704) {
+        completionOk = (Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
+    } else if (profile->id == AGXW_PROFILE_J516C || profile->id == AGXW_PROFILE_J514S ||
+               profile->id == AGXW_PROFILE_J313 || profile->id == AGXW_PROFILE_J804) {
+        completionOk = (Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_V27_D594_IRQ);
+    } else {
+        completionOk = (Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_V27_D594_IRQ ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
+    }
+    expectedChipId = agxw_profile_chip_id(profile);
+    expectedGen = agxw_profile_gpu_generation(profile);
+    expectedVariant = agxw_profile_chip_variant(profile);
     if (!Adapter->Started || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->DisplayStarted || !Adapter->G17PrimaryWriteContract ||
         Adapter->G17Session == NULL || Adapter->G17PrimaryPool == NULL ||
@@ -4329,8 +4346,9 @@ static NTSTATUS AgxwQueryPhysicalAdapterCaps(
     caps = (DXGK_PHYSICALADAPTERCAPS *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
 
-    /* This is one physical adapter with one execution/paging node.  The
-     * physical-adapter handle is the DeviceHandle dxgkrnl supplied through
+    /* One physical adapter exposing 3D/Compute (0, also the paging node),
+     * Video Decode (1), Video Encode (2), Copy (3), and Video Processing (4).
+     * The physical-adapter handle is the DeviceHandle dxgkrnl supplied through
      * DXGKRNL_INTERFACE at StartDevice; synthesising any other handle would
      * break VidMm's physical-adapter identity. */
     caps->NumExecutionNodes = (WORD)AGXW_NODE_COUNT;
@@ -4341,9 +4359,11 @@ static NTSTATUS AgxwQueryPhysicalAdapterCaps(
 }
 
 static NTSTATUS AgxwQuery64BitOnlyCaps(
+    PAGXW_ADAPTER Adapter,
     const DXGKARG_QUERYADAPTERINFO *Query)
 {
     DXGK_64_BIT_ONLY_CAPS *caps;
+    ULONG enableWow64 = 0u;
 
     if (Query->OutputDataSize < sizeof(DXGK_64_BIT_ONLY_CAPS)) {
         return STATUS_BUFFER_TOO_SMALL;
@@ -4352,10 +4372,17 @@ static NTSTATUS AgxwQuery64BitOnlyCaps(
     caps = (DXGK_64_BIT_ONLY_CAPS *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
 
-    /* The kernel driver and UMD are native ARM64-only.  Do not invite the OS
-     * to load an x86 or 32-bit userspace driver that this package cannot
-     * provide. */
-    caps->SupportsOnly64Bit = 1;
+    /* Default to native 64-bit-only for upstream multi-Mac kits that do not
+     * stage a 32-bit x86 WoW64 UMD; enable 32-bit WoW64 only when the driver
+     * package explicitly opts in via AgxwEnableWow64=1. */
+    if (Adapter != NULL && Adapter->PhysicalDeviceObject != NULL &&
+        AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                               L"AgxwEnableWow64", &enableWow64) &&
+        enableWow64 != 0u) {
+        caps->SupportsOnly64Bit = 0;
+    } else {
+        caps->SupportsOnly64Bit = 1;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -4388,12 +4415,26 @@ static NTSTATUS AgxwQueryNodePerfData(
 {
     struct agxw_node_perfdata_wire *data;
     struct agxw_g17_perf_snapshot perf;
+    UINT32 nodeOrdinal = AGXW_NODE_3D;
 
+    if (Query->pInputData != NULL) {
+        if (Query->InputDataSize < sizeof(UINT32)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlCopyMemory(&nodeOrdinal, Query->pInputData, sizeof(nodeOrdinal));
+        nodeOrdinal &= 0xFFFFu;
+        if (nodeOrdinal >= AGXW_NODE_COUNT) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
     if (Query->OutputDataSize < sizeof(*data)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     data = (struct agxw_node_perfdata_wire *)Query->pOutputData;
     RtlZeroMemory(data, Query->OutputDataSize);
+    if (nodeOrdinal != AGXW_NODE_3D) {
+        return STATUS_SUCCESS;
+    }
     if (AgxwUsesAgx3Backend(Adapter) && AgxwG17SessionReadPerf(Adapter, &perf)) {
         data->Frequency = (ULONGLONG)perf.freq_mhz * 1000000ULL;
         data->MaxFrequency = (ULONGLONG)(perf.max_freq_mhz ? perf.max_freq_mhz : 1578u) * 1000000ULL;
@@ -4401,6 +4442,32 @@ static NTSTATUS AgxwQueryNodePerfData(
         data->Voltage = perf.voltage_mv;
         data->VoltageMax = perf.max_voltage_mv ? perf.max_voltage_mv : 1010u;
         data->VoltageMaxOC = data->VoltageMax;
+    } else if (!AgxwUsesAgx3Backend(Adapter) && Adapter->InitdataPublished &&
+               Adapter->InitdataAllocationCount > NTASI_AGX_INITDATA_ALLOC_HWDATA_A) {
+        const PAGXW_INITDATA_ALLOCATION rec =
+            &Adapter->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_HWDATA_A];
+        if (rec->Backing.CpuAddress != NULL && rec->Backing.Size >= 0x1d4u) {
+            static const uint32_t kT6000FreqMhz[7] = { 0u, 389u, 486u, 648u, 778u, 972u, 1296u };
+            static const uint32_t kT6000VoltMv[7]  = { 400u, 612u, 634u, 662u, 706u, 768u, 875u };
+            const uint8_t *base = (const uint8_t *)rec->Backing.CpuAddress;
+            uint32_t act_ps = 0u;
+            uint32_t freq_mhz = 389u;
+            uint32_t volt_mv = 612u;
+            KeMemoryBarrier();
+            RtlCopyMemory(&act_ps, base + 0x2cu, sizeof(act_ps));
+            if (act_ps < ARRAYSIZE(kT6000FreqMhz)) {
+                freq_mhz = kT6000FreqMhz[act_ps];
+                volt_mv = kT6000VoltMv[act_ps];
+            }
+            data->Frequency = (ULONGLONG)freq_mhz * 1000000ULL;
+            data->MaxFrequency = (ULONGLONG)(Adapter->MeasuredParams.max_frequency_khz
+                                             ? Adapter->MeasuredParams.max_frequency_khz
+                                             : 1296000u) * 1000ULL;
+            data->MaxFrequencyOC = data->MaxFrequency;
+            data->Voltage = volt_mv;
+            data->VoltageMax = 875u;
+            data->VoltageMaxOC = 875u;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -4448,8 +4515,13 @@ static NTSTATUS AgxwQueryAdapterPerfDataCaps(
 {
     struct agxw_adapter_perfdata_caps_wire *caps;
 
+    /* dxgkrnl passes sizeof(DXGK_ADAPTER_PERFDATACAPS) == 28 bytes (packed by
+     * pshpack1.h in d3dkmdt.h), without the 4-byte trailing padding of our
+     * naturally aligned wire struct (32 bytes). Validate the exact wire prefix
+     * through TemperatureWarning, matching AgxwQueryAdapterPerfData above. */
     if (Query->OutputDataSize <
-        sizeof(struct agxw_adapter_perfdata_caps_wire)) {
+        FIELD_OFFSET(struct agxw_adapter_perfdata_caps_wire, TemperatureWarning) +
+            sizeof(caps->TemperatureWarning)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     caps = (struct agxw_adapter_perfdata_caps_wire *)Query->pOutputData;
@@ -4512,7 +4584,7 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
     case DXGKQAITYPE_64BITONLYCAPS:
         agxw_probe_note_query(
             &Adapter->Probe, AGXW_PROBE_QAI_64BITONLYCAPS);
-        status = AgxwQuery64BitOnlyCaps(Query);
+        status = AgxwQuery64BitOnlyCaps(Adapter, Query);
         break;
     case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
         agxw_probe_note_query(

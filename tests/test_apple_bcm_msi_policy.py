@@ -46,14 +46,19 @@ class AppleBcmMsiPolicyTests(unittest.TestCase):
                 # So BOTH install sections must carry the policy, and there is
                 # one shared [Device_InterruptPolicy] section: 3 references
                 # total (two AddReg uses + the section header).
-                self.assertEqual(source.count("Device_InterruptPolicy"), 3)
+                hw_sections = [
+                    line.strip()
+                    for line in source.splitlines()
+                    if line.strip().startswith("[") and line.strip().endswith(".NT.HW]")
+                ]
+                self.assertGreaterEqual(len(hw_sections), 2)
+                self.assertEqual(
+                    source.count("Device_InterruptPolicy"), len(hw_sections) + 1
+                )
                 self.assertEqual(source.count("[Device_InterruptPolicy]"), 1)
-                physical = source.split("[Physical_Install.NT.HW]", 1)[1].split(
-                    "[", 1)[0]
-                synthetic = source.split("[Synthetic_Install.NT.HW]", 1)[1].split(
-                    "[", 1)[0]
-                self.assertIn("Device_InterruptPolicy", physical)
-                self.assertIn("Device_InterruptPolicy", synthetic)
+                for sec in hw_sections:
+                    body = source.split(sec, 1)[1].split("[", 1)[0]
+                    self.assertIn("Device_InterruptPolicy", body)
                 self.assertIn(
                     '"Interrupt Management\\MessageSignaledInterruptProperties",'
                     '"MSISupported",0x00010001,1',

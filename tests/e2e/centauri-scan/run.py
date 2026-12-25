@@ -74,11 +74,13 @@ def main():
         HERE / "replay.cpp",
         ROOT / "drivers/AppleCentauriWifi/CentauriWifiScanTlv.cpp",
         ROOT / "drivers/AppleCentauriWifi/CentauriWifiWdi.cpp",
+        ROOT / "drivers/AppleWifiCommon/WifiCountry.c",
     ]
     bound = (
         set(sources + [pathlib.Path(__file__), HERE / "replay.h"])
         | set((ROOT / "drivers/AppleCentauriWifi").glob("*.[ch]"))
         | set((ROOT / "drivers/AppleCentauriCommon").glob("*.h"))
+        | set((ROOT / "drivers/AppleWifiCommon").glob("WifiCountry*.[ch]"))
         | {ROOT / "drivers/AppleCentauriCommon/Centauri.c"}
     )
     report = {
@@ -181,6 +183,8 @@ def main():
             "-m",
             "256M",
             "-display",
+            "none",
+            "-nic",
             "none",
             "-monitor",
             "none",

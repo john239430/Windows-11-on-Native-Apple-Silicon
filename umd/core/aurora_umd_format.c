@@ -78,6 +78,7 @@ static const struct aurora_umd_format_info kFormats[] = {
     { AURORA_FMT_R8_UINT,              1, 1, 1, COLOR_INTEGER },
     { AURORA_FMT_R8_SNORM,             1, 1, 1, COLOR_BLENDABLE },
     { AURORA_FMT_R8_SINT,              1, 1, 1, COLOR_INTEGER },
+    { AURORA_FMT_A8_UNORM,             1, 1, 1, COLOR_BLENDABLE },
 
     /* Block compressed.  Sample-only: BCn is never a render target in D3D. */
     { AURORA_FMT_BC1_UNORM,            8, 4, 4, SAMP },

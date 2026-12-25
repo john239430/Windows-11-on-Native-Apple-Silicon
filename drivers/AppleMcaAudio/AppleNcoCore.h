@@ -41,6 +41,8 @@
 #define NTASI_NCO_T6020_CHANNELS  5u
 /* nco_clkref on J314/J416/J414 */
 #define NTASI_NCO_J414S_REF_HZ    1068000000u
+/* nco_clkref on T8103 / J313 (linux/arch/arm64/boot/dts/apple/t8103.dtsi) */
+#define NTASI_NCO_T8103_REF_HZ    900000000u
 
 /* -- per-channel registers, clk-apple-nco.c:23-29 ---------------------- */
 

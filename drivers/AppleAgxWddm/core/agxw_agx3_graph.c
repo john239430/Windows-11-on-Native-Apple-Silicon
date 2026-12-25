@@ -4,6 +4,7 @@
 #include "agxw_agx3_graph.h"
 #include "agxw_agx3_generated.h"
 #include "agxw_agx3_generated_26b123.h"
+#include "agxw_agx3_generated_boards.h"
 #include <string.h>
 #define PAGE UINT64_C(0x4000)
 #define PHYSICAL_END (UINT64_C(1) << 42)
@@ -26,6 +27,28 @@ static const struct g17_plan g17_plans[] = {
      g17_objects, g17_words, g17_mappings},
     {AGXW_G17_PROFILE_26B123, COUNT(g17c_objects), COUNT(g17c_mappings), COUNT(g17c_words),
      g17c_objects, g17c_words, g17c_mappings},
+    {AGXW_G17_PROFILE_J700_26B123, COUNT(g17_j700_objects), COUNT(g17_j700_mappings),
+     COUNT(g17_j700_words), g17_j700_objects, g17_j700_words, g17_j700_mappings},
+    {AGXW_G17_PROFILE_J704_26B123, COUNT(g17_j704_objects), COUNT(g17_j704_mappings),
+     COUNT(g17_j704_words), g17_j704_objects, g17_j704_words, g17_j704_mappings},
+    {AGXW_G17_PROFILE_J714_26B123, COUNT(g17_j714_objects), COUNT(g17_j714_mappings),
+     COUNT(g17_j714_words), g17_j714_objects, g17_j714_words, g17_j714_mappings},
+    {AGXW_G17_PROFILE_J716C_26B123, COUNT(g17_j716c_objects), COUNT(g17_j716c_mappings),
+     COUNT(g17_j716c_words), g17_j716c_objects, g17_j716c_words, g17_j716c_mappings},
+    {AGXW_G17_PROFILE_J775D_26B123, COUNT(g17_j775d_objects), COUNT(g17_j775d_mappings),
+     COUNT(g17_j775d_words), g17_j775d_objects, g17_j775d_words, g17_j775d_mappings},
+    {AGXW_G17_PROFILE_26C62, COUNT(g17c_objects), COUNT(g17c_mappings), COUNT(g17c_words),
+     g17c_objects, g17c_words, g17c_mappings},
+    {AGXW_G17_PROFILE_J700_26C62, COUNT(g17_j700_objects), COUNT(g17_j700_mappings),
+     COUNT(g17_j700_words), g17_j700_objects, g17_j700_words, g17_j700_mappings},
+    {AGXW_G17_PROFILE_J704_26C62, COUNT(g17_j704_objects), COUNT(g17_j704_mappings),
+     COUNT(g17_j704_words), g17_j704_objects, g17_j704_words, g17_j704_mappings},
+    {AGXW_G17_PROFILE_J714_26C62, COUNT(g17_j714_objects), COUNT(g17_j714_mappings),
+     COUNT(g17_j714_words), g17_j714_objects, g17_j714_words, g17_j714_mappings},
+    {AGXW_G17_PROFILE_J716C_26C62, COUNT(g17_j716c_objects), COUNT(g17_j716c_mappings),
+     COUNT(g17_j716c_words), g17_j716c_objects, g17_j716c_words, g17_j716c_mappings},
+    {AGXW_G17_PROFILE_J775D_26C62, COUNT(g17_j775d_objects), COUNT(g17_j775d_mappings),
+     COUNT(g17_j775d_words), g17_j775d_objects, g17_j775d_words, g17_j775d_mappings},
 };
 static const struct g17_plan *plan_for(uint32_t profile)
 {
@@ -98,13 +121,19 @@ static int buffer_valid(const struct agxw_g17_graph *g, uint32_t id)
     const struct agxw_g17_buffer *b = &g->buffers[id];
     const struct g17_plan *plan = plan_for(g->profile);
     const struct agxw_g17_object_info *objs = plan ? plan->objects : NULL;
-    if (!plan || id >= plan->object_count || !b->cpu || !b->pages || !b->cookie ||
+    if (!plan || id >= plan->object_count)
+        return 0;
+    if (objs[id].bytes == 0u)
+        return !b->cpu && !b->pages && !b->cookie && b->page_count == 0u;
+    if (!b->cpu || !b->pages || !b->cookie ||
         b->page_count != objs[id].bytes / PAGE ||
         objs[id].bytes > UINTPTR_MAX - (uintptr_t)b->cpu)
         return 0;
     for (uint32_t j = 0; j < id; j++)
     {
         const struct agxw_g17_buffer *p = &g->buffers[j];
+        if (objs[j].bytes == 0u)
+            continue;
         if (b->cookie == p->cookie || overlap((uintptr_t)b->cpu, objs[id].bytes,
                                               (uintptr_t)p->cpu, objs[j].bytes))
             return 0;
@@ -114,9 +143,13 @@ static int buffer_valid(const struct agxw_g17_graph *g, uint32_t id)
         if (!b->pages[n] || (b->pages[n] & (PAGE - 1)) || b->pages[n] >= PHYSICAL_END)
             return 0;
         for (uint32_t j = 0; j <= id; j++)
+        {
+            if (objs[j].bytes == 0u)
+                continue;
             for (uint32_t k = 0; k < (j == id ? n : g->buffers[j].page_count); k++)
                 if (b->pages[n] == g->buffers[j].pages[k])
                     return 0;
+        }
     }
     return 1;
 }
@@ -141,6 +174,12 @@ int agxw_g17_graph_build(struct agxw_g17_graph *g, const struct agxw_g17_ops *op
     for (uint32_t i = 0; i < plan->object_count; i++)
     {
         struct agxw_g17_buffer *b = &g->buffers[i];
+        if (objs[i].bytes == 0u)
+        {
+            memset(b, 0, sizeof(*b));
+            g->owned_count = i + 1;
+            continue;
+        }
         int status =
             ops->allocate(ops->context, i, (uint32_t)(objs[i].bytes / PAGE), b);
         if (status)
@@ -165,11 +204,24 @@ int agxw_g17_graph_build(struct agxw_g17_graph *g, const struct agxw_g17_ops *op
         }
         memset(b->cpu, 0, objs[i].bytes);
     }
+    const int is_26c62 = agxw_g17_profile_is_26c62(profile);
+    const int is_m5g = agxw_g17_profile_is_m5_graph(profile);
+    const uint32_t hw_shift_lo = is_m5g ? 0x2720u : 0x2718u;
+    const uint32_t root_ver_delta = is_m5g ? UINT32_C(0x00060000) : UINT32_C(0x00040000);
     for (size_t i = 0; i < plan->word_count; i++)
     {
         const struct g17_word_run *w = &plan->words[i];
+        size_t off = w->offset;
+        uint32_t val = w->value;
+        if (is_26c62)
+        {
+            if (w->object <= 1u && off == 0u)
+                val += root_ver_delta;
+            else if (w->object == 3u && off >= hw_shift_lo && off < 0x2880u)
+                off += 4u;
+        }
         for (uint32_t n = 0; n < w->count; n++)
-            put32(g->buffers[w->object].cpu, w->offset + (size_t)n * 4, w->value);
+            put32(g->buffers[w->object].cpu, off + (size_t)n * 4, val);
     }
     /* Public M5PolicyBindings.boot_timestamp, not a captured boot's value.
      * common26 encodes boot_timestamp 0, as the Linux m5 encoder does. */
@@ -271,6 +323,8 @@ int agxw_g17_graph_bind(struct agxw_g17_graph *g, struct agxw_kernel_uat_mapper 
             g->state = AGXW_G17_RETAINED;
             return AGXW_G17_OWNERSHIP;
         }
+        if (plan->objects[i].bytes == 0u)
+            continue;
         int status = g->ops.sync(g->ops.context, &g->buffers[i]);
         if (status)
         {
@@ -338,11 +392,14 @@ int agxw_g17_graph_release(struct agxw_g17_graph *g,
     while (g->owned_count)
     {
         struct agxw_g17_buffer *b = &g->buffers[g->owned_count - 1];
-        int status = g->ops.release(g->ops.context, b);
-        if (status)
+        if (b->cookie != 0u || b->cpu != NULL)
         {
-            g->platform_error = status;
-            return AGXW_G17_CLEANUP;
+            int status = g->ops.release(g->ops.context, b);
+            if (status)
+            {
+                g->platform_error = status;
+                return AGXW_G17_CLEANUP;
+            }
         }
         memset(b, 0, sizeof(*b));
         g->owned_count--;

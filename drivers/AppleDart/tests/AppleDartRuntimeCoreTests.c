@@ -161,6 +161,23 @@ int main(void)
                                   0x100004000ull, 0x20000000ull, used) ==
               NTASI_DART_RUNTIME_ERR_ARGUMENT,
           "root and wireless L2 physical alias rejected");
+    /* The OS and hardware page sizes differ. Adjacent tables may start
+     * on a 4 KiB virtual boundary, but overlaps must fail before clearing. */
+    {
+        uint64_t *first = inherited_carveout + 4096 / sizeof(uint64_t);
+        uint64_t *second = first + NTASI_DART_TABLE_ENTRIES;
+        first[0] = UINT64_C(0xfeedface);
+        check(ntasi_dart_runtime_init(&runtime, first, first + 512,
+                  0x100000000ull, 0x100004000ull, 0x20000000ull, used) ==
+                  NTASI_DART_RUNTIME_ERR_ARGUMENT &&
+                  first[0] == UINT64_C(0xfeedface), "reject partial overlap");
+        check(ntasi_dart_runtime_init(&runtime, first, second,
+                  0x100000000ull, 0x100004000ull, 0x20000000ull, used) ==
+                  NTASI_DART_RUNTIME_OK, "adjacent tables at 4 KiB VA");
+        check(ntasi_dart_runtime_install_msi_doorbell(
+                  &runtime, second - 512, 0x100008000ull) ==
+                  NTASI_DART_RUNTIME_ERR_ARGUMENT, "reject overlapping MSI");
+    }
     printf("apple-dart-runtime: bounded T8110 mapping passed\n");
     return 0;
 }

@@ -43,7 +43,7 @@ Provider = %ProviderName%
 ; GUID_DEVINTERFACE_APPLE_SMC interface instead of mapping anything itself.
 ; The devnode is published by AcpiPlatformDxe only when the Mu build carries
 ; NTASI_ENABLE_POWER_BUTTON=1; see README.md for the exact DSDT stanza.
-DriverVer = 08/14/2026,0.1.0.0
+DriverVer = 12/16/2026,0.4.3.0
 CatalogFile = AppleSmcButtons.cat
 PnpLockdown = 1
 

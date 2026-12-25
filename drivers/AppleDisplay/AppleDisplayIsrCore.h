@@ -58,6 +58,10 @@
 
 /* Power of two: the mask arithmetic below depends on it. */
 #define ASI_DISP_ISR_RING_CAPACITY 32u
+/* Expanded SPSC ring used at file scope by the runtime ISR/worker path so
+ * 120 Hz ProMotion login bursts and A401/A412 storms never drop A407/A408 ACKs
+ * without growing APPLE_DISPLAY_DEVICE ahead of AGXW_ADAPTER anchors. */
+#define ASI_DISP_ISR_LARGE_RING_CAPACITY 512u
 /* Messages one ISR invocation may take before returning. Chosen to bound
  * DIRQL residency, not to empty the FIFO -- see the contract above. */
 #define ASI_DISP_ISR_DRAIN_BUDGET 8u
@@ -74,6 +78,15 @@ struct asi_disp_isr_ring {
     /* Written only by the consumer. */
     uint32_t tail;
     /* Diagnostics. dropped != 0 means the DPC fell behind the ISR. */
+    uint32_t pushed;
+    uint32_t popped;
+    uint32_t dropped;
+};
+
+struct asi_disp_isr_large_ring {
+    struct asi_disp_isr_message entries[ASI_DISP_ISR_LARGE_RING_CAPACITY];
+    uint32_t head;
+    uint32_t tail;
     uint32_t pushed;
     uint32_t popped;
     uint32_t dropped;
@@ -112,6 +125,16 @@ bool asi_disp_isr_ring_empty(const struct asi_disp_isr_ring *ring);
  * can starve the PASSIVE consumer. A full ring therefore records a drop and
  * the transaction deadline forces a fail-closed physical quiesce. */
 bool asi_disp_isr_ring_full(const struct asi_disp_isr_ring *ring);
+
+void asi_disp_isr_large_ring_init(struct asi_disp_isr_large_ring *ring);
+bool asi_disp_isr_large_ring_push(struct asi_disp_isr_large_ring *ring,
+                                  uint64_t payload, uint32_t endpoint);
+bool asi_disp_isr_large_ring_pop(struct asi_disp_isr_large_ring *ring,
+                                 struct asi_disp_isr_message *out);
+uint32_t asi_disp_isr_large_ring_used(
+    const struct asi_disp_isr_large_ring *ring);
+bool asi_disp_isr_large_ring_empty(const struct asi_disp_isr_large_ring *ring);
+bool asi_disp_isr_large_ring_full(const struct asi_disp_isr_large_ring *ring);
 
 /*
  * Classify one ISR invocation from what it observed. `drained` is how many

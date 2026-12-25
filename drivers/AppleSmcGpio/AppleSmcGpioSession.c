@@ -525,6 +525,61 @@ int ntasi_smc_session_write_u32(struct ntasi_smc_session *session,
                        &result);
 }
 
+int ntasi_smc_session_write_u64(struct ntasi_smc_session *session,
+                                uint32_t key, uint64_t value)
+{
+    uint8_t bytes[8];
+    uint64_t result;
+
+    if (session == NULL)
+        return NTASI_SMC_SESSION_ERR_ARGUMENT;
+    if (session->crashed)
+        return NTASI_SMC_SESSION_ERR_CRASHED;
+    if (!session->booted || !session->shmem_valid)
+        return NTASI_SMC_SESSION_ERR_NOT_BOOTED;
+
+    for (unsigned i = 0u; i < 8u; ++i)
+        bytes[i] = (uint8_t)((value >> (8u * i)) & 0xFFu);
+    session->shmem_ops.write(session->opaque, session->shmem_address, 0,
+                             bytes, sizeof(bytes));
+
+    return smc_command(session,
+                       ntasi_smc_build_write_key(key, sizeof(bytes)),
+                       &result);
+}
+
+int ntasi_smc_session_rw_u32(struct ntasi_smc_session *session,
+                             uint32_t key, uint32_t wvalue, uint32_t *out)
+{
+    uint8_t bytes[4];
+    uint64_t result;
+    int status;
+
+    if (session == NULL || out == NULL)
+        return NTASI_SMC_SESSION_ERR_ARGUMENT;
+    if (session->crashed)
+        return NTASI_SMC_SESSION_ERR_CRASHED;
+    if (!session->booted || !session->shmem_valid)
+        return NTASI_SMC_SESSION_ERR_NOT_BOOTED;
+
+    bytes[0] = (uint8_t)(wvalue & 0xFFu);
+    bytes[1] = (uint8_t)((wvalue >> 8) & 0xFFu);
+    bytes[2] = (uint8_t)((wvalue >> 16) & 0xFFu);
+    bytes[3] = (uint8_t)((wvalue >> 24) & 0xFFu);
+    session->shmem_ops.write(session->opaque, session->shmem_address, 0,
+                             bytes, sizeof(bytes));
+
+    status = smc_command(session,
+                         ntasi_smc_build_rw_key(key, sizeof(bytes), sizeof(bytes)),
+                         &result);
+    if (status != 0)
+        return status;
+    if (ntasi_smc_result_size(result) != sizeof(bytes))
+        return NTASI_SMC_SESSION_ERR_PROTOCOL;
+    *out = ntasi_smc_result_value(result);
+    return NTASI_SMC_SESSION_OK;
+}
+
 int ntasi_smc_session_write_small(struct ntasi_smc_session *session,
                                   uint32_t key, const uint8_t *data,
                                   uint8_t size)
@@ -548,11 +603,12 @@ int ntasi_smc_session_write_small(struct ntasi_smc_session *session,
 int ntasi_smc_session_read(struct ntasi_smc_session *session,
                            uint32_t key, uint8_t size, uint8_t *out)
 {
+    unsigned int transfer_size = size;
     uint64_t result;
     int status;
 
-    if (session == NULL || out == NULL || size == 0 ||
-        size > NTASI_SMC_MAX_XFER)
+    if (session == NULL || out == NULL || transfer_size == 0u ||
+        transfer_size > NTASI_SMC_MAX_XFER)
         return NTASI_SMC_SESSION_ERR_ARGUMENT;
 
     status = smc_command(session, ntasi_smc_build_read_key(key, size),

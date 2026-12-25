@@ -139,7 +139,8 @@ int ntasi_afk_runtime_start(struct ntasi_afk_runtime *runtime)
 {
     int status;
 
-    if (runtime == NULL || runtime->state != NTASI_AFK_STATE_RESET) {
+    if (runtime == NULL || runtime->ops.send == NULL ||
+        runtime->state != NTASI_AFK_STATE_RESET) {
         return NTASI_AFK_RUNTIME_ERR_STATE;
     }
     status = send_payload(runtime, ntasi_afk_msg_init());
@@ -273,25 +274,61 @@ int ntasi_afk_runtime_tx(struct ntasi_afk_runtime *runtime, uint32_t channel,
     if (runtime->state != NTASI_AFK_STATE_STARTED || !runtime->tx.ready) {
         return NTASI_AFK_RUNTIME_ERR_STATE;
     }
-    /* ntasi_afk_tx_plan() places entries on 0x40 boundaries. A wider stride
-     * is refused rather than written at offsets the firmware does not read;
-     * the J813 system endpoint never transmits (Linux sends nothing on it). */
-    if (ring_stride(&runtime->tx) != NTASI_AFK_BLOCK_SIZE) {
+    uint32_t stride = ring_stride(&runtime->tx);
+    if (stride == 0 || (stride & (stride - 1u)) != 0) {
         return NTASI_AFK_RUNTIME_ERR_STATE;
     }
-    rptr = load_u32(runtime->tx.header + NTASI_AFK_RB_HDR_RPTR_OFF);
-    wptr = load_u32(runtime->tx.header + NTASI_AFK_RB_HDR_WPTR_OFF);
-    if (((rptr | wptr) & (NTASI_AFK_BLOCK_SIZE - 1u)) != 0) {
+    rptr = ring_rptr(&runtime->tx);
+    wptr = ring_wptr(&runtime->tx);
+    if (rptr >= runtime->tx.size || wptr >= runtime->tx.size ||
+        ((rptr | wptr) & (stride - 1u)) != 0) {
         runtime->state = NTASI_AFK_STATE_FAILED;
         return NTASI_AFK_RUNTIME_ERR_BUFFER;
     }
-    status = ntasi_afk_tx_plan(rptr, wptr, runtime->tx.size, payload_size,
-                               &slot);
-    if (status == NTASI_AFK_ERR_FULL) {
-        return NTASI_AFK_RUNTIME_ERR_FULL;
-    }
-    if (status != NTASI_AFK_OK) {
-        return NTASI_AFK_RUNTIME_ERR_BUFFER;
+    if (stride == NTASI_AFK_BLOCK_SIZE) {
+        status = ntasi_afk_tx_plan(rptr, wptr, runtime->tx.size, payload_size,
+                                   &slot);
+        if (status == NTASI_AFK_ERR_FULL) {
+            return NTASI_AFK_RUNTIME_ERR_FULL;
+        }
+        if (status != NTASI_AFK_OK) {
+            return NTASI_AFK_RUNTIME_ERR_BUFFER;
+        }
+    } else {
+        uint32_t bufsz = runtime->tx.size;
+        uint32_t total = NTASI_AFK_QE_SIZE + payload_size;
+        uint32_t buf_adv = (total + stride - 1u) & ~(stride - 1u);
+        uint32_t hdr_off = wptr;
+        uint32_t cursor = wptr + NTASI_AFK_QE_SIZE;
+        bool wrapped = false;
+
+        if (bufsz <= NTASI_AFK_QE_SIZE || total >= bufsz) {
+            return NTASI_AFK_RUNTIME_ERR_BUFFER;
+        }
+        if (wptr < rptr && buf_adv >= (rptr - wptr)) {
+            return NTASI_AFK_RUNTIME_ERR_FULL;
+        }
+        if (wptr >= rptr) {
+            bool fits_above = (buf_adv < bufsz - wptr) ||
+                              (buf_adv == bufsz - wptr && rptr != 0);
+            if (!fits_above && buf_adv >= rptr) {
+                return NTASI_AFK_RUNTIME_ERR_FULL;
+            }
+        }
+        if (payload_size > bufsz - cursor) {
+            hdr_off = 0;
+            cursor = NTASI_AFK_QE_SIZE;
+            wrapped = true;
+        }
+        slot.hdr_off = hdr_off;
+        slot.data_off = cursor;
+        cursor += payload_size;
+        cursor = (cursor + stride - 1u) & ~(stride - 1u);
+        if (cursor >= bufsz) {
+            cursor = 0;
+        }
+        slot.new_wptr = cursor;
+        slot.wrapped = wrapped;
     }
     (void)ntasi_afk_qe_pack(channel, type, payload_size, header);
     if (slot.wrapped) {
@@ -307,8 +344,7 @@ int ntasi_afk_runtime_tx(struct ntasi_afk_runtime *runtime, uint32_t channel,
     if (runtime->ops.write_barrier != NULL) {
         runtime->ops.write_barrier(runtime->opaque);
     }
-    store_u32(runtime->tx.header + NTASI_AFK_RB_HDR_WPTR_OFF,
-              slot.new_wptr);
+    store_u32(runtime->tx.header + 2u * stride, slot.new_wptr);
     if (runtime->ops.write_barrier != NULL) {
         runtime->ops.write_barrier(runtime->opaque);
     }

@@ -30,6 +30,11 @@
 
 #define APPLE_KBL_DEFAULT_BRIGHTNESS 128u
 #define APPLE_KBL_PARAMETER_NAME     L"DefaultBrightness"
+/* Seconds without key/trackpad activity before the backlight goes dark;
+ * 0 keeps it on.  The screen turning off always darkens it. */
+#define APPLE_KBL_DEFAULT_IDLE_OFF_SECONDS 30u
+#define APPLE_KBL_IDLE_PARAMETER_NAME      L"IdleOffSeconds"
+#define APPLE_KBL_MAX_IDLE_OFF_SECONDS     3600u
 
 typedef struct _APPLE_KBL_MMIO {
     PUCHAR Base;
@@ -64,6 +69,15 @@ typedef struct _APPLE_KBL_DEVICE_CONTEXT {
     /* Set only after the PMGR chain has settled ACTIVE; every FPWM MMIO
      * access is gated on it. */
     BOOLEAN PoweredOn;
+    /* Set when GUID_CONSOLE_DISPLAY_STATE reports monitor off (0), forcing
+     * PWM stopped during Modern Standby / display sleep without losing the
+     * user's saved brightness. */
+    BOOLEAN DisplayOff;
+    /* Dark after IdleOffSeconds without input; only overrides what is shown. */
+    BOOLEAN Idle;
+    ULONG IdleOffSeconds;
+    WDFTIMER IdleTimer;
+    PVOID DisplayPowerCallback;
 } APPLE_KBL_DEVICE_CONTEXT, *PAPPLE_KBL_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(
@@ -81,3 +95,4 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleKblEvtIoDeviceControl;
 EVT_WDF_DEVICE_CONTEXT_CLEANUP AppleKblEvtDeviceCleanup;
 EVT_VHF_ASYNC_OPERATION AppleKblEvtVhfGetFeature;
 EVT_VHF_ASYNC_OPERATION AppleKblEvtVhfSetFeature;
+EVT_WDF_TIMER AppleKblEvtIdleTimer;

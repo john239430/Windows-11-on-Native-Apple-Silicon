@@ -69,7 +69,9 @@ def main():
         build = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                  "-fno-omit-frame-pointer", "-I", core, "-I", uat, HERE / "replay.c",
-                 core / "agxw_agx3_boot.c", core / "agxw_agx3_graph.c", core / "agxw_kernel_uat.c",
+                 core / "agxw_agx3_boot.c", core / "agxw_g14_v27_2_boot.c", core / "agxw_g15_boot.c",
+                 core / "agxw_g16x_boot.c", core / "agxw_g18_boot.c",
+                 core / "agxw_agx3_graph.c", core / "agxw_kernel_uat.c",
                  uat / "agx_uat.c", "-o", out / "replay"]
         assert run(build, "build.log") == 0, "build failed"
         rc = run([out / "replay", out], "replay.log")

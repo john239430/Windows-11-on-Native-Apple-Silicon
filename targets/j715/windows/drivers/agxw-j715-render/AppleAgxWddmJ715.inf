@@ -12,7 +12,7 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 12/11/2026,0.2.715.1
+DriverVer   = 12/24/2026,0.2.715.2
 CatalogFile = AppleAgxWddmJ715.cat
 PnpLockdown = 1
 
@@ -42,7 +42,7 @@ AppleAgxWddm.sys
 ; One memory segment: no local pool and no reporting-only segment (FAILURE-MODEL S1).
 [AgxwJ715_Settings]
 HKR,, AgxwStartMode, %REG_DWORD%, 0x47313752
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 3
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 23
 HKR,, AgxwUmaDedicatedVramMb, %REG_DWORD%, 0
 ; No user-mode driver: a placeholder in every D3D slot, so no runtime opens the adapter (AppleAgxWddmG17Render.inx).
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AgxwNoUmd,AgxwNoUmd,AgxwNoUmd

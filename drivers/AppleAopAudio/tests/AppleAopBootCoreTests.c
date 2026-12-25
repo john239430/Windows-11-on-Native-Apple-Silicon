@@ -277,12 +277,26 @@ static void test_boot_plan(void)
           NTASI_AOP_ERR_ARGUMENT);
 }
 
+static void test_resume_plan(void)
+{
+    /* Modern Standby, and a hibernation that was aborted: the AOP ran on. */
+    check(ntasi_aop_resume_plan(NTASI_AOP_CPU_RUN, false) == NTASI_AOP_RESUME_LIVE);
+    check(ntasi_aop_resume_plan(NTASI_AOP_CPU_RUN, true) == NTASI_AOP_RESUME_LIVE);
+    check(ntasi_aop_resume_plan(0xffffffffu, true) == NTASI_AOP_RESUME_LIVE);
+
+    /* Only hibernation explains a halted AOP that may be started again. */
+    check(ntasi_aop_resume_plan(0u, true) == NTASI_AOP_RESUME_RESTART);
+    check(ntasi_aop_resume_plan(~NTASI_AOP_CPU_RUN, true) == NTASI_AOP_RESUME_RESTART);
+    check(ntasi_aop_resume_plan(0u, false) == NTASI_AOP_RESUME_LOST);
+}
+
 int main(void)
 {
     test_bootargs_index();
     test_bootargs_patch();
     test_cpu_control();
     test_boot_plan();
+    test_resume_plan();
 
     if (failures != 0) {
         printf("apple-aop-boot-core: %d failure(s)\n", failures);

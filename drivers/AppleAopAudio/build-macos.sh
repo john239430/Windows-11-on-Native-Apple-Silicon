@@ -65,8 +65,12 @@ sources=(
     "$driver/AppleAopBootCore.c"
     "$driver/AppleAopCaptureCore.c"
     "$driver/AppleAopT8152Core.c"
+    "$driver/AppleAopT8142Core.c"
     "$driver/AppleAopT8152Hw.c"
     "$driver/AppleAopT8152Acx.c"
+    "$driver/AppleAopT6030Core.c"
+    "$driver/AppleAopT6030Hw.c"
+    "$driver/AppleAopT6030Acx.c"
     "$driver/AppleAopHw.c"
     "$driver/AppleAopAcx.c"
     "$driver/AppleAopAudio.c"
@@ -77,6 +81,7 @@ sources=(
     "$driver/../AppleMcaAudio/AppleTas2764Core.c"
     "$driver/../AppleMcaAudio/AppleCs42l84Core.c"
     "$driver/../AppleMcaAudio/AppleSpeakerSafetyCore.c"
+    "$driver/../AppleMcaAudio/AppleMcaSgv2Core.c"
 )
 objects=()
 for source in $sources; do
@@ -120,7 +125,8 @@ fi
 # 2026-01-01, field 4 is minutes since midnight, both well inside the 65535
 # limit Windows imposes on each field.
 driver_date=$(date -u +%m/%d/%Y)
-epoch_days=$(( ( $(date -u +%s) - $(date -u -j -f %Y-%m-%d 2026-01-01 +%s) ) / 86400 ))
+epoch_2026=$(date -u -j -f %Y-%m-%d 2026-01-01 +%s 2>/dev/null || date -u -d 2026-01-01 +%s)
+epoch_days=$(( ( $(date -u +%s) - epoch_2026 ) / 86400 ))
 minute_of_day=$(( 10#$(date -u +%H) * 60 + 10#$(date -u +%M) ))
 driver_ver="${driver_date},0.1.${epoch_days}.${minute_of_day}"
 (( epoch_days >= 0 && epoch_days <= 65535 && minute_of_day <= 65535 )) || {

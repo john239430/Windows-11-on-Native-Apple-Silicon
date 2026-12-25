@@ -62,6 +62,188 @@
 #define IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT                                              \
     CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS)
 
+/* ------------------------------------------- speakerguardd v2 interlock -- */
+
+/*
+ * speakerguardd v2 Windows kernel interlock surface (0x810..0x815).
+ *
+ * Mirrors Linux macaudio's "Speaker Protection" contract:
+ *   - GET_INFO (read-only): live board/unit-id hash (never raw serial), amp
+ *     gain/DVC/fault/temp readbacks, render stream demand, and lease state.
+ *   - ACQUIRE: exclusive single-owner lock on this WDFFILEOBJECT; closing the
+ *     handle withdraws ownership and mutes amplifiers immediately.
+ *   - PROVISION_ATSP: supplies verified per-slot ATSP thermal parameters from
+ *     the owner's compiled SGV2PRM parameter blob (no manual registry keys).
+ *   - SET_CROSSOVER: declares whether the userspace sgv2 engine runs the Mac's
+ *     voicing/crossover ahead of the amps (refused while granted).
+ *   - RENEW_LEASE / RELEASE_LEASE: bounded monotonic lease (10..500 ms).
+ *     Hardware output remains muted unless BOTH the lease requests audible
+ *     output AND the device's SpeakerAudible registry opt-in is 1.
+ */
+#define IOCTL_NTASI_MCA_SGV2_GET_INFO                                                    \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x810, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define IOCTL_NTASI_MCA_SGV2_PROVISION_ATSP                                              \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x811, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+#define IOCTL_NTASI_MCA_SGV2_ACQUIRE                                                     \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x812, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+#define IOCTL_NTASI_MCA_SGV2_SET_CROSSOVER                                               \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x813, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+#define IOCTL_NTASI_MCA_SGV2_RENEW_LEASE                                                 \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x814, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+#define IOCTL_NTASI_MCA_SGV2_RELEASE_LEASE                                               \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x815, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+/*
+ * Register a verified non-ATSP protection profile (e.g. LSM2 or SPP3 running
+ * in userspace sgv2_apo.dll on J813 AppleAopAudio) with the kernel interlock.
+ * Binds Board, ParamsCrc, UnitKind, Channels, and SampleRate; refused while
+ * a lease is active or amplifiers are unmuted.
+ */
+#define IOCTL_NTASI_MCA_SGV2_PROVISION_PROFILE                                           \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x816, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+#define NTASI_MCA_SGV2_UNIT_ATSP          1u
+#define NTASI_MCA_SGV2_UNIT_SPP3          2u
+#define NTASI_MCA_SGV2_UNIT_LSM2          3u
+
+#define NTASI_MCA_SGV2_VERSION            1u
+#define NTASI_MCA_SGV2_MAX_AMPS           6u
+#define NTASI_MCA_SGV2_BOARD_LEN          8u
+#define NTASI_MCA_SGV2_UNIT_ID_LEN        32u
+
+#define NTASI_MCA_SGV2_AMP_UNKNOWN        0u
+#define NTASI_MCA_SGV2_AMP_SN012776       1u
+#define NTASI_MCA_SGV2_AMP_TAS2770        2u
+
+#define NTASI_MCA_SGV2_LEASE_FLAG_AUDIBLE (1u << 0)
+
+#define NTASI_MCA_SGV2_DVC_MUTED_CDB      (-2147483647 - 1) /* INT32_MIN: locked/muted */
+
+typedef struct _NTASI_MCA_SGV2_AMP_STATUS {
+    ULONG Index;
+    ULONG Probed;
+    ULONG GainRaw;
+    LONG  GainCentiDb;       /* e.g. +1600 (+16.0 dBV) on J313 TAS5770L */
+    LONG  GainStepCentiDb;   /* 50 (0.5 dB/step) */
+    ULONG DvcRaw;            /* 0xC8 (~-100 dB locked), 0x28 (-20.0 dB floor) */
+    LONG  DvcCentiDb;        /* current DVC in cdB, or NTASI_MCA_SGV2_DVC_MUTED_CDB */
+    LONG  DvcCeilingCentiDb; /* active operating ceiling in cdB (e.g. -2000) */
+    LONG  DvcStepCentiDb;    /* 50 (0.5 dB/step) */
+    ULONG LatchedFaultBits;  /* INT_LTCH0 raw bits */
+    ULONG TempRaw;           /* raw die temp register */
+    ULONG GroupOff;          /* 1 if shared reset/SDZ line dropped */
+} NTASI_MCA_SGV2_AMP_STATUS, *PNTASI_MCA_SGV2_AMP_STATUS;
+
+typedef struct _NTASI_MCA_SGV2_INFO {
+    ULONG   Version;
+    ULONG   Size;
+    UCHAR   Board[NTASI_MCA_SGV2_BOARD_LEN];
+    UCHAR   UnitIdSha256[NTASI_MCA_SGV2_UNIT_ID_LEN];
+    ULONG   BoardValid;
+    ULONG   UnitIdValid;
+    ULONG   SpeakerId;
+    ULONG   SpeakerIdValid;
+    ULONG   AmpFamily;
+    ULONG   AmpCount;
+    ULONG   AmpProbeMask;
+    ULONG   Channels;
+    ULONG   SampleRate;
+    ULONG   HardwareReady;
+    ULONG   AmpsInitialised;
+    ULONG   AmpsOutputActive;
+    ULONG   RenderPortConnected;
+    ULONG   RenderPermitted;
+    ULONG   SpeakerAudibleOptIn;
+    ULONG   StreamDemand;
+    ULONG   OwnerConnected;
+    ULONG   LeaseActive;
+    ULONG   LeaseAudible;
+    ULONG   LeaseLapsed;
+    ULONG   LeaseRemainingMs;
+    ULONG   CrossoverDeclared;
+    ULONG   AtspProvisioned;
+    ULONG   HardFaultLatched;
+    ULONG   ProvisionedCrc;
+    LONG    GrantedCeilingCdb;
+    ULONG   DvcFloorRaw;
+    ULONG   DvcLockedRaw;
+    ULONG   AmpGainCeilingRaw;
+    ULONG   Reserved0;
+    ULONG64 RenewCount;
+    ULONG64 ReleaseCount;
+    ULONG64 LapseCount;
+    ULONG64 RenderFramesWritten;
+    ULONG   RenderAuthDenied;
+    ULONG   RenderUnderruns;
+    NTASI_MCA_SGV2_AMP_STATUS Amps[NTASI_MCA_SGV2_MAX_AMPS];
+} NTASI_MCA_SGV2_INFO, *PNTASI_MCA_SGV2_INFO;
+
+typedef struct _NTASI_MCA_SGV2_ATSP_SLOT {
+    LONG VfsMv;
+    LONG RdcMohm;
+    LONG RthVcMdegPerW;
+    LONG TauVcMs;
+    LONG RthMgMdegPerW;
+    LONG TauMgMs;
+    LONG AmbientMdeg;
+    LONG TempLimitMdeg;
+    LONG HardHeadroomMdeg;
+    LONG AttackMs;
+    LONG ReleaseMs;
+    LONG Reserved;
+} NTASI_MCA_SGV2_ATSP_SLOT, *PNTASI_MCA_SGV2_ATSP_SLOT;
+
+typedef struct _NTASI_MCA_SGV2_ATSP_PROVISION {
+    ULONG Version;
+    ULONG Size;
+    UCHAR Board[NTASI_MCA_SGV2_BOARD_LEN];
+    ULONG ParamsCrc;
+    ULONG Channels;
+    ULONG SampleRate;
+    ULONG GainLinkAll;
+    NTASI_MCA_SGV2_ATSP_SLOT Slots[2];
+} NTASI_MCA_SGV2_ATSP_PROVISION, *PNTASI_MCA_SGV2_ATSP_PROVISION;
+
+typedef struct _NTASI_MCA_SGV2_PROFILE_PROVISION {
+    ULONG Version;
+    ULONG Size;
+    UCHAR Board[NTASI_MCA_SGV2_BOARD_LEN];
+    ULONG ParamsCrc;
+    ULONG UnitKind;
+    ULONG Channels;
+    ULONG SampleRate;
+} NTASI_MCA_SGV2_PROFILE_PROVISION, *PNTASI_MCA_SGV2_PROFILE_PROVISION;
+
+typedef struct _NTASI_MCA_SGV2_CROSSOVER_REQ {
+    ULONG Version;
+    ULONG Size;
+    ULONG Declared;
+    ULONG Reserved;
+} NTASI_MCA_SGV2_CROSSOVER_REQ, *PNTASI_MCA_SGV2_CROSSOVER_REQ;
+
+typedef struct _NTASI_MCA_SGV2_LEASE_REQ {
+    ULONG Version;
+    ULONG Size;
+    ULONG LeaseMs;
+    ULONG Flags;
+    ULONG ParamsCrc;
+    LONG  CeilingCentiDb;
+} NTASI_MCA_SGV2_LEASE_REQ, *PNTASI_MCA_SGV2_LEASE_REQ;
+
+typedef struct _NTASI_MCA_SGV2_LEASE_RESP {
+    ULONG Version;
+    ULONG Size;
+    ULONG LeaseActive;
+    ULONG LeaseAudible;
+    ULONG LeaseRemainingMs;
+    LONG  ActiveCeilingCentiDb;
+} NTASI_MCA_SGV2_LEASE_RESP, *PNTASI_MCA_SGV2_LEASE_RESP;
+
 #define NTASI_MCA_TELEMETRY_VERSION 1u
 #define NTASI_MCA_AMP_COUNT 6u
 
@@ -184,7 +366,7 @@ typedef struct _NTASI_MCA_CAPTURE_REPORT {
  */
 #define NTASI_MCA_RENDER_SNAPSHOT_VERSION 1u
 #define NTASI_MCA_RENDER_SNAPSHOT_CHANNELS 6u
-#define NTASI_MCA_RENDER_SNAPSHOT_FRAMES 512u
+#define NTASI_MCA_RENDER_SNAPSHOT_FRAMES 480u
 
 typedef struct _NTASI_MCA_RENDER_SNAPSHOT {
     ULONG Version;              /* NTASI_MCA_RENDER_SNAPSHOT_VERSION */

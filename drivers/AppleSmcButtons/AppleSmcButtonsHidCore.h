@@ -54,6 +54,10 @@
 #include <stdint.h>
 
 #define NTASI_SMCBTN_HID_REPORT_ID_INPUT 1u
+#define NTASI_SMCBTN_HID_REPORT_ID_SYSTEM 2u
+#define NTASI_SMCBTN_HID_SYS_POWER 0x01u /* System Power Down */
+#define NTASI_SMCBTN_HID_SYS_SLEEP 0x02u /* System Sleep */
+#define NTASI_SMCBTN_HID_SYS_WAKE  0x04u /* System Wake Up */
 
 /* report id byte + modifier byte + one keycode byte. */
 #define NTASI_SMCBTN_HID_INPUT_REPORT_LEN 3u
@@ -73,7 +77,7 @@
  * mis-edited item table is a build failure, not a collection that enumerates
  * wrong.
  */
-#define NTASI_SMCBTN_HID_DESCRIPTOR_LEN 41u
+#define NTASI_SMCBTN_HID_DESCRIPTOR_LEN 68u
 
 enum {
     NTASI_SMCBTN_HID_OK = 0,

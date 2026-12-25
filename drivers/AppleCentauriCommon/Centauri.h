@@ -67,6 +67,8 @@ typedef struct _CEN_PLATFORM_INTERFACE {
 #define CEN_RECOVERY_FAULT 1u /* session fault seen by the consumer's poll */
 #define CEN_RECOVERY_START 2u /* D0 entry failed with a session fault */
 #define CEN_RECOVERY_TEST  3u /* admin-armed one-shot test fault */
+#define CEN_RECOVERY_REUSE 4u /* owner only: a function started again in the same firmware session */
+#define CEN_RECOVERY_RESUME 5u /* D0 after D3: the firmware load cannot start this function again */
 
 /* New interface, deliberately distinct from AppleBcmCommon's v1 ABI. */
 extern const GUID GUID_CENTAURI_PLATFORM_INTERFACE;

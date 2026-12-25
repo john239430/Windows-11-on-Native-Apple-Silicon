@@ -115,6 +115,18 @@ LONG AppleDisplayInterfaceCloseAdmission(
     return Desired & APPLE_DISPLAY_INTERFACE_REFERENCE_MASK;
 }
 
+BOOLEAN AppleDisplayInterfaceAdmissionOpen(
+    _In_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device == NULL)
+        return FALSE;
+    return (InterlockedCompareExchange(
+                &Device->InterfaceReferenceCount, 0, 0) &
+            APPLE_DISPLAY_INTERFACE_CLOSED) == 0
+               ? TRUE
+               : FALSE;
+}
+
 LONG AppleDisplayInterfaceReferenceCount(
     _In_ PAPPLE_DISPLAY_DEVICE Device)
 {
@@ -196,6 +208,12 @@ NTSTATUS AppleDisplayGetPossibleBrightness(
     return Status;
 }
 
+static BOOLEAN AdbRampRequest(_Inout_ PAPPLE_DISPLAY_DEVICE Device,
+                              _In_ uint32_t Target, _In_ uint32_t TransitionMs,
+                              _In_ uint32_t ReportPercent);
+static VOID AdbRampCancel(VOID);
+static BOOLEAN AdbRampReportPercent(_Out_ uint32_t *Percent);
+
 NTSTATUS AppleDisplaySetBrightness(_In_ PVOID Context,
                                            _In_ UCHAR Brightness)
 {
@@ -212,6 +230,23 @@ NTSTATUS AppleDisplaySetBrightness(_In_ PVOID Context,
         Brightness, ASI_DISP_J414S_MAX_SDR_NITS, &Nits, &Dac);
     if (CoreStatus != ASI_DISP_BRIGHTNESS_OK)
         return STATUS_INVALID_PARAMETER;
+
+    /* v1/v2 ramp too (Windows 11 drives the J815 panel through v2 percent
+     * levels: boot 39 measured one DCP write per call and Windows' own
+     * 5-6 coarse steps per change).  The ramp keeps the readiness rules; when
+     * it cannot start, the direct path below caches or applies as before. */
+    if (AdbRampRequest(Device, Nits, 0u, Brightness)) {
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        Device->RuntimeTelemetry.brightness_set_calls++;
+        Device->RuntimeTelemetry.last_brightness_status = (int32_t)STATUS_SUCCESS;
+        Device->RuntimeTelemetry.sampled |=
+            APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
+        AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot, TRUE);
+        return STATUS_SUCCESS;
+    }
+    AdbRampCancel();
 
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Device->RuntimeTelemetry.brightness_set_calls++;
@@ -272,7 +307,15 @@ NTSTATUS AppleDisplayGetBrightness(_In_ PVOID Context,
      * WmiMonitorBrightness still "Not supported").  A cached level always
      * exists: it is seeded at start and re-applied on every D0, so reporting it
      * is accurate even while the firmware epoch is briefly down. */
-    *Brightness = (UCHAR)Device->DesiredBrightnessPercent;
+    {
+        /* Mid-ramp the panel is between levels; v1/v2 callers get the level
+         * they asked for, as with an instant set. */
+        uint32_t Target;
+
+        *Brightness = AdbRampReportPercent(&Target)
+                          ? (UCHAR)Target
+                          : (UCHAR)Device->DesiredBrightnessPercent;
+    }
     Status = STATUS_SUCCESS;
     Device->RuntimeTelemetry.last_brightness_status = (int32_t)Status;
     Device->RuntimeTelemetry.sampled |=
@@ -362,10 +405,11 @@ static VOID AppleDisplayBrightnessFillCaps(
     _In_ BOOLEAN Nits, _Out_ DXGK_BRIGHTNESS_CAPS *Caps)
 {
     RtlZeroMemory(Caps, sizeof(*Caps));
-    /* No ramp engine: a level change is one DAC write, so smooth transitions
-     * are not claimed.  No ambient light sensor is wired to this path either,
-     * so adaptive brightness stays off.  Only v3 speaks millinits. */
-    Caps->SmoothBrightness = 0u;
+    /* Every level ramps in the driver (AdbRamp*, v1/v2 and v3), so smooth
+     * transitions are claimed on both and Windows sends one target per change
+     * instead of its own coarse steps.  No ambient light sensor is wired to
+     * this path, so adaptive brightness stays off.  Only v3 speaks millinits. */
+    Caps->SmoothBrightness = 1u;
     Caps->AdaptiveBrightness = 0u;
     Caps->NitsBrightness = Nits ? 1u : 0u;
 }
@@ -516,6 +560,295 @@ NTSTATUS AppleDisplayGetBacklightReduction(
     return STATUS_SUCCESS;
 }
 
+/* ---------------------------------------------------------------------------
+ * Smooth brightness for v3.
+ *
+ * Windows hands every v3 level a transition time; the DCP takes one level per
+ * call and jumps to it.  A ramp thread walks from the level now on the panel
+ * to the target in 16 ms steps, evenly in sqrt(nits) (close to perceived
+ * lightness), as the desktop's own brightness animation does on Linux.  A
+ * transition time of 0 still gets a short ramp, so the slider and the
+ * brightness keys never jump.  A step that cannot be applied (stopping,
+ * quiescing, firmware epoch down) ends the ramp; the cached level is replayed
+ * at D0 like any other.  The thread is created on the first ramp and stopped
+ * in AppleDisplayRemoveDeviceCommon before the device storage goes away.
+ * ------------------------------------------------------------------------- */
+#define ADB_RAMP_STEP_MS     16u
+#define ADB_RAMP_DEFAULT_MS 200u
+#define ADB_RAMP_MAX_MS    2000u
+
+typedef struct _ADB_RAMP {
+    KSPIN_LOCK Lock;
+    KEVENT Wake;
+    FAST_MUTEX Control;
+    PKTHREAD Thread;
+    volatile LONG Stop;
+    PAPPLE_DISPLAY_DEVICE Device;
+    BOOLEAN Active;
+    uint32_t FromNits;
+    uint32_t ToNits;
+    uint64_t StartMs;
+    uint32_t DurationMs;
+    uint32_t Generation;
+    uint32_t ReportPercent; /* v1/v2 target percent, ADB_NO_PERCENT for v3 */
+} ADB_RAMP;
+
+#define ADB_NO_PERCENT 0xFFFFFFFFu
+
+static ADB_RAMP g_AdbRamp;
+static volatile LONG g_AdbRampInit;
+
+static BOOLEAN AdbRampEnsureInit(VOID)
+{
+    LONG State = InterlockedCompareExchange(&g_AdbRampInit, 1, 0);
+
+    if (State == 0) {
+        KeInitializeSpinLock(&g_AdbRamp.Lock);
+        KeInitializeEvent(&g_AdbRamp.Wake, SynchronizationEvent, FALSE);
+        ExInitializeFastMutex(&g_AdbRamp.Control);
+        InterlockedExchange(&g_AdbRampInit, 2);
+        return TRUE;
+    }
+    while (State == 1) {
+        YieldProcessor();
+        State = InterlockedCompareExchange(&g_AdbRampInit, 1, 1);
+    }
+    return State == 2;
+}
+
+static uint64_t AdbNowMs(VOID)
+{
+    return KeQueryInterruptTime() / 10000ULL;
+}
+
+static uint64_t AdbIsqrt(uint64_t V)
+{
+    uint64_t Root = 0, Bit = 1ULL << 62;
+
+    while (Bit > V)
+        Bit >>= 2;
+    while (Bit != 0) {
+        if (V >= Root + Bit) {
+            V -= Root + Bit;
+            Root = (Root >> 1) + Bit;
+        } else {
+            Root >>= 1;
+        }
+        Bit >>= 2;
+    }
+    return Root;
+}
+
+/* Level at Elapsed ms of Duration, evenly in sqrt(nits); fixed point << 10. */
+static uint32_t AdbRampLevel(uint32_t From, uint32_t To, uint64_t Elapsed,
+                             uint32_t Duration)
+{
+    int64_t S0 = (int64_t)AdbIsqrt((uint64_t)From << 20);
+    int64_t S1 = (int64_t)AdbIsqrt((uint64_t)To << 20);
+    int64_t S = S0 + ((S1 - S0) * (int64_t)Elapsed) / (int64_t)Duration;
+    uint64_t N = ((uint64_t)(S * S) + (1ULL << 19)) >> 20;
+
+    if (N < ASI_DISP_BRIGHTNESS_MIN_NITS)
+        N = ASI_DISP_BRIGHTNESS_MIN_NITS;
+    if (N > ASI_DISP_J414S_MAX_SDR_NITS)
+        N = ASI_DISP_J414S_MAX_SDR_NITS;
+    return (uint32_t)N;
+}
+
+/* A step computed before a newer request or a direct set took the runtime
+ * lock is dropped, so a stale level never lands after the newer one. */
+static NTSTATUS AdbRampApply(_Inout_ PAPPLE_DISPLAY_DEVICE Device,
+                             _In_ uint32_t Nits, _In_ uint32_t Generation,
+                             _In_ uint32_t FinalPercent)
+{
+    NTSTATUS Status;
+    BOOLEAN Current;
+    KIRQL Irql;
+
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    KeAcquireSpinLock(&g_AdbRamp.Lock, &Irql);
+    Current = g_AdbRamp.Generation == Generation;
+    KeReleaseSpinLock(&g_AdbRamp.Lock, Irql);
+    if (!Current) {
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        return STATUS_SUCCESS;
+    }
+    Status = AppleDisplayBrightnessApplyNitsLocked(Device, Nits);
+    if (!NT_SUCCESS(Status))
+        Device->RuntimeTelemetry.brightness_set_failures++;
+    /* The last step of a v1/v2 ramp reports exactly the percent Windows set
+     * (nits -> percent can round one off). */
+    else if (FinalPercent != ADB_NO_PERCENT)
+        Device->DesiredBrightnessPercent = FinalPercent;
+    return AppleDisplayBrightnessRecord(Device, Status, FALSE);
+}
+
+static BOOLEAN AdbRampReportPercent(_Out_ uint32_t *Percent)
+{
+    BOOLEAN Have = FALSE;
+    KIRQL Irql;
+
+    *Percent = 0u;
+    if (InterlockedCompareExchange(&g_AdbRampInit, 2, 2) != 2)
+        return FALSE;
+    KeAcquireSpinLock(&g_AdbRamp.Lock, &Irql);
+    if (g_AdbRamp.Active && g_AdbRamp.ReportPercent != ADB_NO_PERCENT) {
+        *Percent = g_AdbRamp.ReportPercent;
+        Have = TRUE;
+    }
+    KeReleaseSpinLock(&g_AdbRamp.Lock, Irql);
+    return Have;
+}
+
+static VOID AdbRampThread(_In_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+
+    for (;;) {
+        LARGE_INTEGER Timeout;
+        PAPPLE_DISPLAY_DEVICE Device;
+        uint32_t Nits, Generation, FinalPercent = ADB_NO_PERCENT;
+        uint64_t Elapsed;
+        BOOLEAN Active;
+        KIRQL Irql;
+
+        KeAcquireSpinLock(&g_AdbRamp.Lock, &Irql);
+        Active = g_AdbRamp.Active;
+        KeReleaseSpinLock(&g_AdbRamp.Lock, Irql);
+        Timeout.QuadPart = -(LONGLONG)ADB_RAMP_STEP_MS * 10000LL;
+        (VOID)KeWaitForSingleObject(&g_AdbRamp.Wake, Executive, KernelMode,
+                                    FALSE, Active ? &Timeout : NULL);
+        if (InterlockedCompareExchange(&g_AdbRamp.Stop, 0, 0) != 0)
+            break;
+
+        KeAcquireSpinLock(&g_AdbRamp.Lock, &Irql);
+        if (!g_AdbRamp.Active || g_AdbRamp.Device == NULL) {
+            KeReleaseSpinLock(&g_AdbRamp.Lock, Irql);
+            continue;
+        }
+        Device = g_AdbRamp.Device;
+        Elapsed = AdbNowMs() - g_AdbRamp.StartMs;
+        if (Elapsed >= g_AdbRamp.DurationMs) {
+            Nits = g_AdbRamp.ToNits;
+            FinalPercent = g_AdbRamp.ReportPercent;
+            g_AdbRamp.Active = FALSE;
+        } else {
+            Nits = AdbRampLevel(g_AdbRamp.FromNits, g_AdbRamp.ToNits,
+                                Elapsed, g_AdbRamp.DurationMs);
+        }
+        Generation = g_AdbRamp.Generation;
+        KeReleaseSpinLock(&g_AdbRamp.Lock, Irql);
+
+        if (!NT_SUCCESS(AdbRampApply(Device, Nits, Generation, FinalPercent))) {
+            KeAcquireSpinLock(&g_AdbRamp.Lock, &Irql);
+            if (g_AdbRamp.Generation == Generation)
+                g_AdbRamp.Active = FALSE;
+            KeReleaseSpinLock(&g_AdbRamp.Lock, Irql);
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID AdbRampCancel(VOID)
+{
+    KIRQL Irql;
+
+    if (InterlockedCompareExchange(&g_AdbRampInit, 2, 2) != 2)
+        return;
+    KeAcquireSpinLock(&g_AdbRamp.Lock, &Irql);
+    g_AdbRamp.Active = FALSE;
+    g_AdbRamp.Generation++;
+    KeReleaseSpinLock(&g_AdbRamp.Lock, Irql);
+}
+
+/* TRUE when the level was handed to the ramp; FALSE = apply it directly. */
+static BOOLEAN AdbRampRequest(_Inout_ PAPPLE_DISPLAY_DEVICE Device,
+                              _In_ uint32_t Target, _In_ uint32_t TransitionMs,
+                              _In_ uint32_t ReportPercent)
+{
+    uint32_t Current = Device->DesiredBrightnessNits;
+    uint32_t Diff;
+    KIRQL Irql;
+
+    if (!AdbRampEnsureInit())
+        return FALSE;
+    /* Same readiness as AppleDisplayBrightnessApplyNitsLocked, so a ramp is
+     * only started where its steps can land; otherwise the direct call reports
+     * the failure to Windows as before. */
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        (!Device->DcpTakeoverActive && !APPLE_DISPLAY_DIRECT_BRIGHTNESS()) ||
+        !Device->BrightnessInterfaceEnabled ||
+        Current < ASI_DISP_BRIGHTNESS_MIN_NITS)
+        return FALSE;
+    Diff = Current > Target ? Current - Target : Target - Current;
+    if (Diff < 2u)
+        return FALSE;
+
+    ExAcquireFastMutex(&g_AdbRamp.Control);
+    if (g_AdbRamp.Thread == NULL) {
+        HANDLE Handle;
+        OBJECT_ATTRIBUTES Attributes;
+        NTSTATUS Status;
+
+        InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL,
+                                   NULL);
+        InterlockedExchange(&g_AdbRamp.Stop, 0);
+        Status = PsCreateSystemThread(&Handle, THREAD_ALL_ACCESS, &Attributes,
+                                      NULL, NULL, AdbRampThread, NULL);
+        if (NT_SUCCESS(Status)) {
+            Status = ObReferenceObjectByHandle(Handle, THREAD_ALL_ACCESS,
+                                               *PsThreadType, KernelMode,
+                                               (PVOID *)&g_AdbRamp.Thread,
+                                               NULL);
+            ZwClose(Handle);
+            if (!NT_SUCCESS(Status)) {
+                /* Cannot wait for it later: stop it now and fall back. */
+                g_AdbRamp.Thread = NULL;
+                InterlockedExchange(&g_AdbRamp.Stop, 1);
+                KeSetEvent(&g_AdbRamp.Wake, IO_NO_INCREMENT, FALSE);
+            }
+        }
+        if (g_AdbRamp.Thread == NULL) {
+            ExReleaseFastMutex(&g_AdbRamp.Control);
+            return FALSE;
+        }
+    }
+    KeAcquireSpinLock(&g_AdbRamp.Lock, &Irql);
+    g_AdbRamp.Device = Device;
+    g_AdbRamp.FromNits = Current;
+    g_AdbRamp.ToNits = Target;
+    g_AdbRamp.StartMs = AdbNowMs();
+    g_AdbRamp.DurationMs = TransitionMs == 0u ? ADB_RAMP_DEFAULT_MS
+                         : TransitionMs > ADB_RAMP_MAX_MS ? ADB_RAMP_MAX_MS
+                         : TransitionMs;
+    g_AdbRamp.ReportPercent = ReportPercent;
+    g_AdbRamp.Generation++;
+    g_AdbRamp.Active = TRUE;
+    KeReleaseSpinLock(&g_AdbRamp.Lock, Irql);
+    KeSetEvent(&g_AdbRamp.Wake, IO_NO_INCREMENT, FALSE);
+    ExReleaseFastMutex(&g_AdbRamp.Control);
+    return TRUE;
+}
+
+/* PASSIVE_LEVEL, no AppleDisplay lock held. */
+VOID AppleDisplayBrightnessRampShutdown(VOID)
+{
+    if (InterlockedCompareExchange(&g_AdbRampInit, 2, 2) != 2)
+        return;
+    ExAcquireFastMutex(&g_AdbRamp.Control);
+    AdbRampCancel();
+    if (g_AdbRamp.Thread != NULL) {
+        InterlockedExchange(&g_AdbRamp.Stop, 1);
+        KeSetEvent(&g_AdbRamp.Wake, IO_NO_INCREMENT, FALSE);
+        (VOID)KeWaitForSingleObject(g_AdbRamp.Thread, Executive, KernelMode,
+                                    FALSE, NULL);
+        ObDereferenceObject(g_AdbRamp.Thread);
+        g_AdbRamp.Thread = NULL;
+    }
+    g_AdbRamp.Device = NULL;
+    ExReleaseFastMutex(&g_AdbRamp.Control);
+}
+
 NTSTATUS AppleDisplaySetBrightness3(
     _In_ PVOID Context, _In_ ULONG ChildUid,
     _In_ PDXGK_BRIGHTNESS_SET_IN pIn)
@@ -537,6 +870,12 @@ NTSTATUS AppleDisplaySetBrightness3(
     if (Nits > ASI_DISP_J414S_MAX_SDR_NITS)
         Nits = ASI_DISP_J414S_MAX_SDR_NITS;
 
+    if (AdbRampRequest(Device, Nits, pIn->TransitionTimeMs, ADB_NO_PERCENT)) {
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        Device->RuntimeTelemetry.brightness_set_calls++;
+        return AppleDisplayBrightnessRecord(Device, STATUS_SUCCESS, TRUE);
+    }
+    AdbRampCancel();
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Device->RuntimeTelemetry.brightness_set_calls++;
     Status = AppleDisplayBrightnessApplyNitsLocked(Device, Nits);
@@ -677,7 +1016,10 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV2(
     OutCaps->supports_present_completion = 0;
     OutCaps->supports_vsync = 0;
     OutCaps->requires_quiesce_for_retirement = 1;
-    OutCaps->dva_window_base = APPLE_DISPLAY_DART_IOVA_BASE;
+    OutCaps->dva_window_base =
+        Device->DcpPlatform.DcpDart.Runtime.iova_base != 0u
+            ? Device->DcpPlatform.DcpDart.Runtime.iova_base
+            : APPLE_DISPLAY_DART_IOVA_BASE;
     OutCaps->dva_window_size = APPLE_DISPLAY_DART_IOVA_LENGTH;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     return STATUS_SUCCESS;
@@ -963,7 +1305,8 @@ static NTSTATUS AppleDisplayPresentScanout(
     }
     Status = AppleDisplayRtkitPlatformPublishSurface(
         &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height);
-    AppleDisplayQueueRingWorkerLocked(Device);
+    if (Device->DcpPlatform.Rtkit.IomfbClientOpen)
+        AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status)) {
         AppleDisplayBrightnessRecordAcceptedLocked(Device);
         if (Scanout == NULL) {
@@ -982,79 +1325,33 @@ PresentExit:
     return Status;
 }
 
-/*
- * One-shot probe: does this firmware ever emit a D589 swap-complete?
- *
- * The whole display architecture hangs on that one fact, and until now it was
- * unanswerable by construction: QueryScanoutCaps refuses to advertise a
- * completion source without one, so the miniport never selects DIRECT_V3, so
- * PresentScanout is never called, so no A408 is ever submitted, so no D589 can
- * arrive. The counters then read "swaps submitted 0 completed 0", which looks
- * like a delivery failure but is really "nobody ever asked".
- *
- * Break the circle here. A NULL handle republishes the inherited framebuffer
- * that is ALREADY being scanned out, so nothing on screen changes and no DWM
- * allocation is involved; the call then awaits the completion through the
- * existing bounded polling pump. Afterwards swaps_submitted/swaps_completed in
- * the start record answer it outright:
- *
- *   submitted 0            -> the A408 submit itself failed; read the status.
- *   submitted 1 completed 0 -> A408 works, D589 never arrives. Exact-swap
- *                             retirement is unavailable and the flip path must
- *                             retire by vblank cadence and buffer count.
- *   submitted 1 completed 1 -> exact-swap retirement is real; advertise it.
- *
- * Failure is deliberately non-fatal: the driver keeps whatever scanout mode it
- * already had, so a firmware that cannot complete a swap still boots exactly as
- * it does today.
- */
-VOID AppleDisplayProbeSwapCompletion(
+/* Start holds DcpRuntimeLock. Prove completion on the inherited buffer
+ * before selecting the Windows timing or admitting external surfaces.
+ * The polling pump owns the mailbox until the miniport arms the ISR. */
+NTSTATUS AppleDisplayProbeSwapCompletionLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
-    uint32_t swapId = 0;
-    NTSTATUS status;
+    uint32_t SwapId = 0;
+    NTSTATUS Status;
 
-    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return;
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (!Device->Started || Device->ScanoutQuiescing ||
-        !Device->DcpTakeoverActive ||
-        !Device->DcpPlatform.Rtkit.IbootReady ||
-        !Device->DcpPlatform.Rtkit.DcpepReady ||
-        !Device->DcpPlatform.Rtkit.IomfbClientOpen ||
-        !Device->DcpPlatform.Rtkit.PanelPowered ||
+    if (!Device->DcpTakeoverActive || Device->ScanoutQuiescing ||
         !Device->DcpPlatform.InheritedFramebufferReady ||
-        AppleDisplayRtkitPlatformHasCrashed(&Device->DcpPlatform.Rtkit)) {
-        ExReleaseFastMutex(&Device->DcpRuntimeLock);
-        return;
-    }
-    status = AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
+        !Device->DcpPlatform.Rtkit.IomfbClientOpen ||
+        !Device->DcpPlatform.Rtkit.DcpepReady)
+        return STATUS_DEVICE_NOT_READY;
+    Status = AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
         &Device->DcpPlatform.Rtkit,
         Device->DcpPlatform.InheritedFramebufferDva,
         Device->FrameBuffer.stride, Device->FrameBuffer.width,
-        Device->FrameBuffer.height, 0u, &swapId);
-    AppleDisplayQueueRingWorkerLocked(Device);
-    ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    AppleDisplayDrainPresentCallbacks(Device);
-    /* The platform returns success only after this exact probe token reaches
-     * D589. A global completion count can be stale or belong to another swap. */
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (NT_SUCCESS(status) && Device->Started &&
-        !Device->ScanoutQuiescing) {
-        asi_disp_swap_set_completion_source(
-            &Device->DcpPlatform.Rtkit.Swap, true);
-        Device->D589CompletionProven = TRUE;
-    }
-    ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
-               "AppleDisplay: swap-completion probe swap_id=%u status=%x "
-               "submitted=%u completed=%u proven=%u\n",
-               swapId, (unsigned)status,
-               Device->DcpPlatform.Rtkit.Swap.submitted_count,
-               Device->DcpPlatform.Rtkit.Swap.completed_count,
-               Device->D589CompletionProven ? 1u : 0u);
-    AppleDisplayPublishStartTelemetry(
-        Device, APPLE_DISPLAY_START_STAGE_COMPLETE, STATUS_SUCCESS, TRUE);
+        Device->FrameBuffer.height, 0u, &SwapId);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (asi_disp_swap_presents_closed(&Device->DcpPlatform.Rtkit.Swap) ||
+        AppleDisplayRtkitPlatformHasCrashed(&Device->DcpPlatform.Rtkit))
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    asi_disp_swap_set_completion_source(&Device->DcpPlatform.Rtkit.Swap, true);
+    Device->D589CompletionProven = TRUE;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AppleDisplayQueryScanoutCapsV3(
@@ -1127,6 +1424,14 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
             HasCompletion = false;
             Retirement = ASI_DISP_SWAP_RETIREMENT_QUIESCE;
         }
+    } else if (Device->DcpTakeoverActive &&
+               !Device->ScanoutQuiescing &&
+               Device->DcpPlatform.Rtkit.IbootReady &&
+               Device->DcpPlatform.Rtkit.PanelPowered &&
+               HasCompletion) {
+        /* Pure iBoot endpoint 0x23 takeover retires surfaces via pipelined
+         * synchronous SET_SURFACE acknowledgements. */
+        CompletionSource = APPLE_DISPLAY_COMPLETION_IBOOT_SYNC;
     } else {
         CompletionSource = APPLE_DISPLAY_COMPLETION_NONE;
         HasCompletion = false;
@@ -1166,7 +1471,10 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
     OutCaps->max_outstanding_presents = 1;
     OutCaps->frame_period_ns =
         Device->DcpPlatform.Rtkit.Swap.frame_period_ns;
-    OutCaps->dva_window_base = APPLE_DISPLAY_DART_IOVA_BASE;
+    OutCaps->dva_window_base =
+        Device->DcpPlatform.DcpDart.Runtime.iova_base != 0u
+            ? Device->DcpPlatform.DcpDart.Runtime.iova_base
+            : APPLE_DISPLAY_DART_IOVA_BASE;
     OutCaps->dva_window_size = APPLE_DISPLAY_DART_IOVA_LENGTH;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     return STATUS_SUCCESS;
@@ -1290,10 +1598,20 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         Height = Scanout->Height;
         SurfaceToken = (uint64_t)(ULONG_PTR)Scanout;
     }
-    Status = AppleDisplayRtkitPlatformPublishSurfaceV3(
-        &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height,
-        SurfaceToken, OutSwapId);
-    AppleDisplayQueueRingWorkerLocked(Device);
+    {
+        uint64_t StagedCursorGen = 0u;
+
+        AppleDisplayFoldCursorForPrimarySwapLocked(Device, &StagedCursorGen);
+        Status = AppleDisplayRtkitPlatformPublishSurfaceV3(
+            &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height,
+            SurfaceToken, OutSwapId);
+        if (NT_SUCCESS(Status))
+            AppleDisplayNotePrimaryPresent(KeQueryInterruptTime());
+        AppleDisplayCommitFoldedCursorLocked(
+            Device, StagedCursorGen, NT_SUCCESS(Status) ? TRUE : FALSE);
+    }
+    if (Device->DcpPlatform.Rtkit.IomfbClientOpen)
+        AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status))
         AppleDisplayBrightnessRecordAcceptedLocked(Device);
 
@@ -2064,15 +2382,16 @@ NTSTATUS AppleDisplaySetPointerShape(
 #if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     return STATUS_NOT_IMPLEMENTED;
 #else
-    /* DCP's blend surface consumes premultiplied 32-bpp ARGB only. Never
-     * claim monochrome or XOR/masked cursors that this path cannot express. */
-    if (pSetPointerShape->Flags.Value != 0x2u)
+    if (pSetPointerShape->Flags.Value != ASI_DISP_CURSOR_FLAG_MONOCHROME &&
+        pSetPointerShape->Flags.Value != ASI_DISP_CURSOR_FLAG_COLOR &&
+        pSetPointerShape->Flags.Value != ASI_DISP_CURSOR_FLAG_MASKED_COLOR)
         return STATUS_NOT_SUPPORTED;
     if (!Device->Committed)
         return STATUS_SUCCESS;
 #if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayDirectOwnerActive()) {
         return AppleDisplayDirectCursorSetShape(
+            pSetPointerShape->Flags.Value,
             pSetPointerShape->pPixels, pSetPointerShape->Width,
             pSetPointerShape->Height, pSetPointerShape->Pitch,
             pSetPointerShape->XHot, pSetPointerShape->YHot);
@@ -2095,12 +2414,12 @@ NTSTATUS AppleDisplaySetPointerShape(
     ShadowAddress = Cursor->Shadows[ShadowIndex].CpuAddress;
     KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
     __try {
-        CoreStatus = asi_disp_cursor_copy_argb(
+        CoreStatus = asi_disp_cursor_copy_shape(
+            pSetPointerShape->Flags.Value,
             pSetPointerShape->pPixels, pSetPointerShape->Width,
             pSetPointerShape->Height, pSetPointerShape->Pitch,
             pSetPointerShape->XHot, pSetPointerShape->YHot,
-            ShadowAddress,
-            ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+            ShadowAddress, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
         ExReleasePushLockExclusive(&AppleDisplayCursorShapeLock);

@@ -190,3 +190,149 @@ int agxkmd_t6020_params_publish(
     *out = *measured;
     return AGXKMD_T6020_PARAMS_MEASURED;
 }
+
+
+void agxkmd_t6000_params_provisional(struct ntasi_kmd_uapi_params_global *out)
+{
+    agxkmd_t6020_params_provisional(out);
+    if (out == NULL)
+        return;
+    out->gpu_generation = 13;
+    out->gpu_variant = (uint32_t)'S';
+    out->chip_id = 0x6000;
+    out->num_dies = 1;
+}
+
+int agxkmd_t6000_identity_decode(
+    const struct agxkmd_t6000_id_registers *registers,
+    struct agxkmd_t6000_identity *out)
+{
+    uint64_t packed;
+    uint32_t hardware_generation;
+    uint32_t hardware_variant;
+    uint32_t revision;
+    uint32_t num_clusters;
+    uint32_t num_cores;
+    uint32_t core_mask;
+
+    if (registers == NULL || out == NULL)
+        return AGXKMD_T6020_ID_ERR_ARGUMENT;
+    hardware_generation = (registers->id_version >> 24) & 0xffu;
+    hardware_variant = (registers->id_version >> 16) & 0xffu;
+    revision = (registers->id_version >> 8) & 0xffu;
+    if (hardware_generation != 4u || hardware_variant != 3u ||
+        !valid_revision(revision))
+        return AGXKMD_T6020_ID_ERR_VERSION;
+
+    num_cores = registers->id_counts_1 & 0xffu;
+    num_clusters = (registers->id_clusters >> 12) & 0xffu;
+    if (num_clusters == 0u || num_clusters > 2u ||
+        num_cores == 0u || num_cores > 8u)
+        return AGXKMD_T6020_ID_ERR_TOPOLOGY;
+
+    packed = (uint64_t)registers->core_masks[0] |
+             ((uint64_t)registers->core_masks[1] << 32);
+    core_mask = (1u << num_cores) - 1u;
+    memset(out, 0, sizeof(*out));
+    out->gpu_revision = revision;
+    out->num_clusters = num_clusters;
+    out->num_cores = num_cores;
+    out->num_gps = (registers->id_counts_2 >> 16) & 0xffu;
+    for (uint32_t cluster = 0; cluster < num_clusters; cluster++) {
+        uint32_t mask = (uint32_t)(packed & core_mask);
+
+        if (mask == 0)
+            return AGXKMD_T6020_ID_ERR_CORE_MASK;
+        out->core_masks[cluster] = mask;
+        packed >>= num_cores;
+        out->total_active_cores += popcount32(mask);
+    }
+    if (packed != 0)
+        return AGXKMD_T6020_ID_ERR_CORE_MASK;
+    return AGXKMD_T6020_ID_OK;
+}
+
+int agxkmd_t6000_params_measured(
+    const struct agxkmd_t6000_id_registers *registers,
+    uint32_t max_frequency_khz, bool soft_faults,
+    struct ntasi_kmd_uapi_params_global *out)
+{
+    struct agxkmd_t6000_identity identity;
+    int rc;
+
+    if (out == NULL)
+        return AGXKMD_T6020_ID_ERR_ARGUMENT;
+    if (max_frequency_khz == 0)
+        return AGXKMD_T6020_ID_ERR_FREQUENCY;
+    rc = agxkmd_t6000_identity_decode(registers, &identity);
+    if (rc != AGXKMD_T6020_ID_OK)
+        return rc;
+
+    agxkmd_t6000_params_provisional(out);
+    out->features = soft_faults ? NTASI_KMD_UAPI_FEATURE_SOFT_FAULTS : 0;
+    out->gpu_revision = identity.gpu_revision;
+    out->num_clusters_total = identity.num_clusters;
+    out->num_cores_per_cluster = identity.num_cores;
+    out->max_frequency_khz = max_frequency_khz;
+    for (uint32_t cluster = 0; cluster < identity.num_clusters; cluster++)
+        out->core_masks[cluster] = identity.core_masks[cluster];
+    return AGXKMD_T6020_ID_OK;
+}
+
+static bool params_measurement_complete_for(
+    const struct ntasi_kmd_uapi_params_global *p,
+    const struct ntasi_kmd_uapi_params_global *reference,
+    uint32_t max_cores_per_cluster)
+{
+    uint64_t mask_limit;
+
+    if (p == NULL)
+        return false;
+    if (p->gpu_generation != reference->gpu_generation ||
+        p->gpu_variant != reference->gpu_variant ||
+        p->chip_id != reference->chip_id ||
+        p->num_dies != reference->num_dies ||
+        p->vm_start != reference->vm_start ||
+        p->vm_end != reference->vm_end ||
+        p->vm_kernel_min_size != reference->vm_kernel_min_size ||
+        p->max_commands_per_submission !=
+            reference->max_commands_per_submission ||
+        p->max_attachments != reference->max_attachments ||
+        p->command_timestamp_frequency_hz !=
+            reference->command_timestamp_frequency_hz)
+        return false;
+    if (p->num_clusters_total == 0u || p->num_clusters_total > 2u ||
+        p->num_cores_per_cluster == 0u ||
+        p->num_cores_per_cluster > max_cores_per_cluster ||
+        p->max_frequency_khz == 0u)
+        return false;
+    mask_limit = (UINT64_C(1) << p->num_cores_per_cluster) - UINT64_C(1);
+    for (uint32_t i = 0; i < NTASI_KMD_UAPI_MAX_CLUSTERS; i++) {
+        if (i < p->num_clusters_total) {
+            if (p->core_masks[i] == 0 || p->core_masks[i] > mask_limit)
+                return false;
+        } else if (p->core_masks[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int agxkmd_t6000_params_publish(
+    bool measured_valid,
+    const struct ntasi_kmd_uapi_params_global *measured,
+    struct ntasi_kmd_uapi_params_global *out)
+{
+    struct ntasi_kmd_uapi_params_global reference;
+
+    if (out == NULL)
+        return AGXKMD_T6020_PARAMS_PROVISIONAL;
+    agxkmd_t6000_params_provisional(&reference);
+    if (!measured_valid ||
+        !params_measurement_complete_for(measured, &reference, 8u)) {
+        agxkmd_t6000_params_provisional(out);
+        return AGXKMD_T6020_PARAMS_PROVISIONAL;
+    }
+    *out = *measured;
+    return AGXKMD_T6020_PARAMS_MEASURED;
+}

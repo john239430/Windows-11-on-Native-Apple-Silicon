@@ -81,6 +81,31 @@ AppleSmcButtonsSubmitChord(
  * what freezes all keyboard/trackpad input, so this invariant is the point.
  * The ~60 ms gap also reads as a clean, human-scale keystroke to the OS.
  */
+/* One System Control press and release (report id 2). */
+static NTSTATUS
+AppleSmcButtonsSubmitSystem(PAPPLE_SMC_BUTTONS_CONTEXT Context, UCHAR Bits)
+{
+    HID_XFER_PACKET transfer;
+    UCHAR report[2];
+    NTSTATUS status;
+    int pass;
+
+    if (Context->Vhf == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    for (pass = 0; pass < 2; pass++) {
+        report[0] = (UCHAR)NTASI_SMCBTN_HID_REPORT_ID_SYSTEM;
+        report[1] = pass == 0 ? Bits : 0u;
+        RtlZeroMemory(&transfer, sizeof(transfer));
+        transfer.reportId = report[0];
+        transfer.reportBuffer = report;
+        transfer.reportBufferLen = sizeof(report);
+        status = VhfReadReportSubmit(Context->Vhf, &transfer);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return STATUS_SUCCESS;
+}
+
 static VOID
 AppleSmcButtonsBeginTap(
     PAPPLE_SMC_BUTTONS_CONTEXT Context,
@@ -165,9 +190,17 @@ AppleSmcButtonsProcessButton(
         ULONGLONG heldMs = (now - Context->PressStart) / 10000ULL;
 
         if (!Context->LongFired && heldMs >= APPLE_SMC_BUTTONS_DEBOUNCE_MS) {
-            /* Win+L -> lock the session. */
-            AppleSmcButtonsBeginTap(Context, (UCHAR)NTASI_SMCBTN_HID_MOD_LGUI,
-                                    (UCHAR)NTASI_SMCBTN_HID_KEY_L);
+            if (Context->PowerButtonMode == 0u) {
+                /* System Power Down: Windows' power-button action (sleep,
+                 * shut down or nothing, by power policy). */
+                if (NT_SUCCESS(AppleSmcButtonsSubmitSystem(
+                        Context, (UCHAR)NTASI_SMCBTN_HID_SYS_POWER)))
+                    Context->PressCount++;
+            } else {
+                /* Win+L -> lock the session. */
+                AppleSmcButtonsBeginTap(Context, (UCHAR)NTASI_SMCBTN_HID_MOD_LGUI,
+                                        (UCHAR)NTASI_SMCBTN_HID_KEY_L);
+            }
         }
         Context->PressActive = FALSE;
     }
@@ -318,6 +351,22 @@ AppleSmcButtonsPublishTelemetry(
     (VOID)WdfRegistryAssignULong(key, &name, Context->LidTransitions);
     RtlInitUnicodeString(&name, L"LidPollCount");
     (VOID)WdfRegistryAssignULong(key, &name, Context->LidPollCount);
+    RtlInitUnicodeString(&name, L"PowerButtonModeActive");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->PowerButtonMode);
+    RtlInitUnicodeString(&name, L"LidSwitchActive");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidSwitchEnabled ? 1u : 0u);
+    RtlInitUnicodeString(&name, L"LidEventsReported");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidEventsReported);
+    RtlInitUnicodeString(&name, L"LidLastEvent");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidLastEvent);
+    RtlInitUnicodeString(&name, L"LidQueries");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidQueries);
+    RtlInitUnicodeString(&name, L"LidCapsQueries");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidCapsQueries);
+    RtlInitUnicodeString(&name, L"LidEventRequests");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidEventRequests);
+    RtlInitUnicodeString(&name, L"LidEventsDelivered");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidEventsDelivered);
     RtlInitUnicodeString(&name, L"LastNotification");
     (VOID)WdfRegistryAssignULong(key, &name, Context->LastNotificationSeen);
     RtlInitUnicodeString(&name, L"NotificationCount");
@@ -368,11 +417,15 @@ AppleSmcButtonsPollOnce(
     if (Context->PressCount != prevPresses)
         Context->TelemetryDirty = TRUE;
 
-    /* Poll MSLD (lid switch) immediately on first tick and every ~480 ms. */
-    if (!Context->LidStateKnown || (Context->LidPollTick % 8u) == 0u) {
+    /* Poll MSLD (lid switch) immediately on first tick, every ~480 ms when display
+     * is on (8 x 60 ms), or every 250 ms tick when display is off so lid-open wakes promptly. */
+    if (!Context->LidStateKnown ||
+        InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0 ||
+        (Context->LidPollTick % 8u) == 0u) {
         BOOLEAN closed = FALSE;
         if (NT_SUCCESS(AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed))) {
             Context->LidPollCount++;
+            AppleSmcButtonsLidReport(Context, closed);
             if (!Context->LidStateKnown) {
                 Context->LidStateKnown = TRUE;
                 Context->LidClosed = closed;
@@ -381,6 +434,18 @@ AppleSmcButtonsPollOnce(
                         closed ? "closed" : "open");
             } else if (closed != Context->LidClosed) {
                 Context->LidClosed = closed;
+                /* HID has no lid usage: closed is System Sleep, opened is
+                 * System Wake Up, which Windows' modern standby acts on.
+                 * With LidSwitch=1 and the power manager reading the
+                 * GUID_DEVICE_LID switch (it has asked for an event), the lid
+                 * already reaches Windows there and honours the lid-close
+                 * action; a second report here would sleep the machine twice.
+                 * Until it asks, the HID report is the only path. */
+                if (Context->PowerButtonMode == 0u &&
+                    !(Context->LidSwitchEnabled && Context->LidEventRequests != 0u))
+                    (VOID)AppleSmcButtonsSubmitSystem(
+                        Context, (UCHAR)(closed ? NTASI_SMCBTN_HID_SYS_SLEEP
+                                                : NTASI_SMCBTN_HID_SYS_WAKE));
                 Context->LidTransitions++;
                 Context->TelemetryDirty = TRUE;
                 BTN_LOG(DPFLTR_INFO_LEVEL, "lid transition: %s (count=%u)\n",
@@ -406,15 +471,21 @@ AppleSmcButtonsPollRoutine(
     )
 {
     PAPPLE_SMC_BUTTONS_CONTEXT context = (PAPPLE_SMC_BUTTONS_CONTEXT)StartContext;
+    PVOID waitObjects[2] = { &context->PollStop, &context->PollWake };
     LARGE_INTEGER interval;
 
-    /* Negative == relative, in 100 ns units. */
-    interval.QuadPart = -((LONGLONG)APPLE_SMC_BUTTONS_POLL_INTERVAL_MS * 10000);
-
     for (;;) {
-        NTSTATUS wait = KeWaitForSingleObject(&context->PollStop, Executive,
-                                              KernelMode, FALSE, &interval);
-        if (wait == STATUS_SUCCESS)
+        ULONG periodMs =
+            (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
+                ? APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS
+                : APPLE_SMC_BUTTONS_POLL_INTERVAL_MS;
+        NTSTATUS wait;
+
+        /* Negative == relative, in 100 ns units. */
+        interval.QuadPart = -((LONGLONG)periodMs * 10000LL);
+        wait = KeWaitForMultipleObjects(2, waitObjects, WaitAny, Executive,
+                                        KernelMode, FALSE, &interval, NULL);
+        if (wait == STATUS_WAIT_0)
             break; /* stop event signalled */
         AppleSmcButtonsPollOnce(context);
     }

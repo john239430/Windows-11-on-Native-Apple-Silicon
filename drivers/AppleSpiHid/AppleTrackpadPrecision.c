@@ -49,6 +49,16 @@
 #define APPLE_TRACKPAD_FALLBACK_RAW_MAX_X 6500
 #define APPLE_TRACKPAD_FALLBACK_RAW_MIN_Y (-200)
 #define APPLE_TRACKPAD_FALLBACK_RAW_MAX_Y 7400
+/* J316s/J316c (16-inch MacBook Pro M1 Pro/Max, PID 0x0343) hardware Sensor
+ * Surface Descriptor: 157.80 x 97.80 mm, raw X=[-7456..7976], Y=[-163..9283].
+ * Prevents top/left/right edge deadzones if GetFeature(0xD9) races on reboot. */
+#define APPLE_TRACKPAD_PID_J316 0x0343U
+#define APPLE_TRACKPAD_J316_WIDTH_HUNDREDTHS_MM 15780U
+#define APPLE_TRACKPAD_J316_HEIGHT_HUNDREDTHS_MM 9780U
+#define APPLE_TRACKPAD_J316_RAW_MIN_X (-7456)
+#define APPLE_TRACKPAD_J316_RAW_MAX_X 7976
+#define APPLE_TRACKPAD_J316_RAW_MIN_Y (-163)
+#define APPLE_TRACKPAD_J316_RAW_MAX_Y 9283
 #define APPLE_TRACKPAD_LOGICAL_MAX 32767U
 
 #define PTP_CONTACT_COLLECTION                                                \
@@ -597,6 +607,25 @@ AppleTrackpadPrecisionReset(APPLE_TRACKPAD_PRECISION_STATE *State)
 }
 
 void
+AppleTrackpadPrecisionResetContacts(APPLE_TRACKPAD_PRECISION_STATE *State)
+{
+    if (State == NULL)
+        return;
+    memset(State->Slots, 0, sizeof(State->Slots));
+    State->TapCandidate = 0U;
+    State->TapPreviousContactCount = 0U;
+    State->TapReleasePending = 0U;
+    State->TapStartScanTime100us = 0U;
+    State->TapStartRawX = 0;
+    State->TapStartRawY = 0;
+    State->PhysicalButtonHeld = 0U;
+    State->LastConfidentCount = 0U;
+    memset(State->PalmLatchedBitmap, 0, sizeof(State->PalmLatchedBitmap));
+    memset(State->PalmClassedBitmap, 0, sizeof(State->PalmClassedBitmap));
+    memset(State->ConfidentSeenBitmap, 0, sizeof(State->ConfidentSeenBitmap));
+}
+
+void
 AppleTrackpadPrecisionConfigureTap(
     APPLE_TRACKPAD_PRECISION_STATE *State,
     int Enabled,
@@ -729,6 +758,24 @@ AppleTrackpadPrecisionTakeTapRelease(
     pending = State->TapReleasePending != 0U;
     State->TapReleasePending = 0U;
     return pending;
+}
+
+void
+AppleTrackpadPrecisionApplyProductDefaults(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    uint16_t ProductId
+    )
+{
+    if (State == NULL)
+        return;
+    if (ProductId == APPLE_TRACKPAD_PID_J316) {
+        State->WidthHundredthsMm = APPLE_TRACKPAD_J316_WIDTH_HUNDREDTHS_MM;
+        State->HeightHundredthsMm = APPLE_TRACKPAD_J316_HEIGHT_HUNDREDTHS_MM;
+        State->RawMinX = APPLE_TRACKPAD_J316_RAW_MIN_X;
+        State->RawMaxX = APPLE_TRACKPAD_J316_RAW_MAX_X;
+        State->RawMinY = APPLE_TRACKPAD_J316_RAW_MIN_Y;
+        State->RawMaxY = APPLE_TRACKPAD_J316_RAW_MAX_Y;
+    }
 }
 
 APPLE_TRACKPAD_PRECISION_STATUS
@@ -1183,7 +1230,7 @@ AppleTrackpadPrecisionTranslateLayout(
     for (index = 0U; index < APPLE_TRACKPAD_PRECISION_MAX_CONTACTS; index++) {
         APPLE_TRACKPAD_PRECISION_SLOT *slot = &State->Slots[index];
         uint8_t *contact = PrecisionReport + 1U +
-            index * APPLE_TRACKPAD_PRECISION_CONTACT_LENGTH;
+            reportedCount * APPLE_TRACKPAD_PRECISION_CONTACT_LENGTH;
 
         if (!slot->Active)
             continue;
@@ -1192,6 +1239,11 @@ AppleTrackpadPrecisionTranslateLayout(
              * fingers; Confidence=0|TipSwitch=1 (0x02) for palms so win32k
              * cancels any prior cursor/tap state cleanly without a lift. */
             contact[0] |= slot->IsPalm ? 0x02U : 0x03U;
+        } else if (!slot->IsPalm && State->SurfaceEnabled) {
+            /* Valid finger lift-off: keep Confidence=1 with TipSwitch=0 (0x01)
+             * per Windows PTP spec so win32k recognizes 1/2/3/4-finger taps
+             * and tap-and-drag instead of rejecting the release as a palm. */
+            contact[0] |= 0x01U;
         }
         AppleTrackpadWrite32(contact + 1U, (uint32_t)index);
         AppleTrackpadWrite16(contact + 5U,

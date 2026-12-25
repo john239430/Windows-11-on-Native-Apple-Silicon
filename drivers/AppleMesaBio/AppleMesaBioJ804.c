@@ -96,11 +96,38 @@
 #define MESA_J804_SENSOR_ON_MS          7U
 #define MESA_J804_FW_MAX_BYTES          (2U * 1024U * 1024U)
 
-/* Firmware paths loaded at runtime (never embedded) */
-static const WCHAR g_FwCalibPath[] =
-    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\mesacal-j804.bin";
-static const WCHAR g_FwMsrkPath[] =
-    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\msrk-j804.bin";
+/*
+ * Per-Mac calibration files, loaded at runtime (never embedded):
+ * aurora-firmware\apple\<kind>-<board>.bin. The board comes from the EL2
+ * handoff's board_tag (0 = j804).
+ */
+#define MESA_J804_FW_DIR L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\"
+
+static VOID MesaJ804BoardName(const mesa_j804_handoff_t *H, WCHAR Out[5])
+{
+    uint32_t tag = (H != NULL) ? H->board_tag : 0U;
+    ULONG i;
+
+    Out[0] = L'j'; Out[1] = L'8'; Out[2] = L'0'; Out[3] = L'4'; Out[4] = L'\0';
+    if (tag == 0U)
+        return;
+    for (i = 0U; i < 4U; i++) {
+        char c = (char)((tag >> (8U * i)) & 0xFFU);
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')))
+            return;
+    }
+    for (i = 0U; i < 4U; i++)
+        Out[i] = (WCHAR)((tag >> (8U * i)) & 0xFFU);
+}
+
+static NTSTATUS MesaJ804FwPath(PMESA_J804_BACKEND B, PCWSTR Kind,
+                               WCHAR *Out, size_t Cch)
+{
+    WCHAR board[5];
+
+    MesaJ804BoardName(&B->Handoff, board);
+    return RtlStringCchPrintfW(Out, Cch, MESA_J804_FW_DIR L"%ws-%ws.bin", Kind, board);
+}
 
 /* Per-boot one-shot guard: EP_SHMEM (0xFE) must never be sent twice in one boot. */
 static volatile LONG g_J804WarmShmemSent = 0;
@@ -1870,13 +1897,16 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
     if (rc != MESA_BIO_OK)
         return rc;
 
-    /* SENSOR_ROOT_KEY (0x86) loaded at runtime from aurora-firmware\apple\msrk-j804.bin */
+    /* SENSOR_ROOT_KEY (0x86) loaded at runtime from aurora-firmware\apple\msrk-<board>.bin */
     B->DiagSepStep = 24U;
     if (!B->SensorKeyLoaded) {
         PVOID msrkBuf = NULL;
         SIZE_T msrkLen = 0U;
-        if (!NT_SUCCESS(MesaJ804LoadFirmwareFile(g_FwMsrkPath, &msrkBuf, &msrkLen))) {
-            MesaJ804LogMsg(B, "j804: msrk-j804.bin not found; sensor not calibrated");
+        WCHAR msrkPath[128];
+
+        if (!NT_SUCCESS(MesaJ804FwPath(B, L"msrk", msrkPath, RTL_NUMBER_OF(msrkPath))) ||
+            !NT_SUCCESS(MesaJ804LoadFirmwareFile(msrkPath, &msrkBuf, &msrkLen))) {
+            MesaJ804LogMsg(B, "j804: msrk-<board>.bin not found; sensor not calibrated");
             B->SensorState = MESA_BIO_SENSOR_NOT_CALIBRATED;
             return MESA_BIO_ENOENT;
         }
@@ -2078,15 +2108,17 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
         if (rc != MESA_BIO_OK) return rc;
     }
 
-    /* LOAD_CALIBRATION (0x5B, source=6) from aurora-firmware\apple\mesacal-j804.bin */
+    /* LOAD_CALIBRATION (0x5B, source=6) from aurora-firmware\apple\mesacal-<board>.bin */
     B->DiagSepStep = 30U;
     {
         PVOID calBuf = NULL;
         SIZE_T calLen = 0U;
         uint8_t *payload = NULL;
+        WCHAR calPath[128];
 
-        if (!NT_SUCCESS(MesaJ804LoadFirmwareFile(g_FwCalibPath, &calBuf, &calLen))) {
-            MesaJ804LogMsg(B, "j804: mesacal-j804.bin not found; sensor not calibrated");
+        if (!NT_SUCCESS(MesaJ804FwPath(B, L"mesacal", calPath, RTL_NUMBER_OF(calPath))) ||
+            !NT_SUCCESS(MesaJ804LoadFirmwareFile(calPath, &calBuf, &calLen))) {
+            MesaJ804LogMsg(B, "j804: mesacal-<board>.bin not found; sensor not calibrated");
             B->SensorState = MESA_BIO_SENSOR_NOT_CALIBRATED;
             return MESA_BIO_ENOENT;
         }

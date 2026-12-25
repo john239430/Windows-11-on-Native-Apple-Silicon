@@ -1,6 +1,6 @@
 # AppleCentauriWifi
 
-J813/N1 Windows kernel driver: Alpha ACIPC, a WiFiCx extensible station over
+N1 (J813, J815) Windows kernel driver: Alpha ACIPC, a WiFiCx extensible station over
 the firmware's Ethernet-framed packet DMA, and NetAdapterCx packet queues.
 
 Read [the source-port status and platform prerequisites](../AppleCentauriCommon/WINDOWS.md)
@@ -22,8 +22,13 @@ only in two stack buffers and the command's DMA slot, each scrubbed with
 recorded in the device key as `AppleCentauriWifiConnectV2` and
 `AppleCentauriWifiPortV1` (slot meanings in `AppleCentauriWifi.c`; slots 37-40
 report the privacy probe, host authorization and key-install count). See
-[KEY-INSTALL.md](KEY-INSTALL.md) for the exact bytes and the two behaviours still
-unproven on hardware.
+[KEY-INSTALL.md](KEY-INSTALL.md) for the exact bytes.
+
+On J815 (T8142, Windows 11 ARM64 26100) WPA2-PSK networks join and carry
+internet traffic at a link rate of 290-390 Mbit/s. Implemented but not tried on
+hardware: open networks (a separate join case without keys), hidden networks
+(directed probes with the SSID in the scan request), stopping a running scan
+and WPA2-Enterprise.
 
 The scan backend has nonblocking begin/step/cancel operations and retains
 bounded raw beacon/probe frames for the real WDK scan TLV encoder. The
@@ -81,6 +86,17 @@ where the driver relays Commit/Confirm authentication frames; the firmware
 protocol for host-built authentication frames is not known, and the Linux and
 macOS paths hand the password to the firmware, which Windows never gives a
 driver), and therefore 6 GHz; PMF-required networks (IGTK install opcode not
-known); GCMP/Suite-B; MLO; hidden networks (directed probes need the TLV scan
-form, which J813 firmware is not known to accept); fast roaming (Windows
-roams by disconnect and connect).
+known); GCMP/Suite-B; MLO; fast roaming (Windows
+roams by disconnect and connect); networks that offer only PSK-SHA256; networks
+with a TKIP group key. An IGTK that Windows hands over is accepted and ignored;
+networks that require PMF are refused.
+
+## Restarting the driver
+
+The radio firmware starts once per firmware load. When this driver is
+restarted or updated, or the device is disabled and enabled, it finds the
+firmware already started and asks `AppleCentauriBus` to reload the chip. Both
+radios drop for a few seconds; on J815 Wi-Fi was back online 11.5 s after a
+restart. The bus reloads the chip once per start and at most three times per
+hour. Reloading after a firmware fault is not proven: on J815 an injected fault
+hung the machine (see [bus ownership](../AppleCentauriCommon/BUS.md)).

@@ -27,11 +27,23 @@ enum asi_dcp_board_id {
     ASI_DCP_BOARD_J813 = 0,
     ASI_DCP_BOARD_J516C = 1,
     ASI_DCP_BOARD_J815 = 2,
+    ASI_DCP_BOARD_J313 = 3,
+    ASI_DCP_BOARD_J514S = 4,
+    ASI_DCP_BOARD_J804 = 5,
 };
 
 enum asi_dcp_proto_kind {
     ASI_DCP_PROTO_H17G_26 = 0, /* J813 (T8142, macOS 26.x) */
-    ASI_DCP_PROTO_V27_2 = 1,   /* J516c (T6031, macOS 27.2) */
+    ASI_DCP_PROTO_V27_2 = 1,   /* macOS 27.2 (26B123/26B131) */
+    ASI_DCP_PROTO_V27_3 = 2,   /* macOS 27.3 (26C60/26C62) */
+};
+
+/* Optional session-level protocol override (0 = use board->proto). */
+enum asi_dcp_proto_override {
+    ASI_DCP_PROTO_OVERRIDE_NONE = 0,
+    ASI_DCP_PROTO_OVERRIDE_H17G_26 = 1,
+    ASI_DCP_PROTO_OVERRIDE_V27_2 = 2,
+    ASI_DCP_PROTO_OVERRIDE_V27_3 = 3,
 };
 
 enum asi_direct_role {
@@ -85,6 +97,92 @@ enum asi_direct_role {
 #define ASI_J516C_EDR_CEILING_X1000 16000u    /* ADT EDRPotentialHeadroom = 16.0x */
 #define ASI_J516C_PREFERRED_REFRESH_HZ 120u   /* ProMotion 120 Hz */
 
+/* J514s (Mac15,6, T6030) internal display windows (GPUF.asl indices 9..15). */
+#define ASI_J514S_DISP_0_BASE UINT64_C(0x28c000000)
+#define ASI_J514S_DISP_0_LENGTH UINT64_C(0x690000)
+#define ASI_J514S_DISP_0_D411_LENGTH UINT64_C(0x4000000)
+#define ASI_J514S_DISP_1_BASE UINT64_C(0x28d320000)
+#define ASI_J514S_DISP_1_LENGTH UINT64_C(0x4000)
+#define ASI_J514S_DISP0_DART_BASE UINT64_C(0x28d304000)
+#define ASI_J514S_DISP0_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J514S_DCP_DART_BASE UINT64_C(0x28d30c000)
+#define ASI_J514S_DCP_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J514S_DISP_2_BASE UINT64_C(0x28d344000)
+#define ASI_J514S_DISP_2_LENGTH UINT64_C(0x4000)
+#define ASI_J514S_DISP_3_BASE UINT64_C(0x28e800000)
+#define ASI_J514S_DISP_3_LENGTH UINT64_C(0x800000)
+#define ASI_J514S_DISP_4_BASE UINT64_C(0x3503d0000)
+#define ASI_J514S_DISP_4_LENGTH UINT64_C(0x4000)
+#define ASI_J514S_ASC_OFFSET UINT32_C(0x400000)
+#define ASI_J514S_MAILBOX_OFFSET UINT32_C(0x408000)
+#define ASI_J514S_SCANOUT_SID 0u
+#define ASI_J514S_PIODMA_SID 4u
+#define ASI_J514S_DCP_SID 5u
+#define ASI_J514S_DVA_BASE UINT64_C(0x10000000000)
+#define ASI_J514S_ARENA_BASE UINT64_C(0x10010000000)
+#define ASI_J514S_ARENA_LENGTH UINT64_C(0x10000000)
+/* PTD SOC-DEV-BWR[1] entry 305 in disp-4 (0x3503d0000 + 0x988), verified
+ * against live J514s ADT iop-pmp-nub ptd-range and Linux t6030-dcp.dtsi. */
+#define ASI_J514S_BW_SCRATCH_BASE UINT64_C(0x3503d0988)
+#define ASI_J514S_CLOCK0_HZ UINT64_C(712000000)
+#define ASI_J514S_PRIMARY_SLOT 0u
+#define ASI_J514S_CURSOR_SLOT 1u
+#define ASI_J514S_PANEL_WIDTH 3024u
+#define ASI_J514S_PANEL_HEIGHT 1964u
+#define ASI_J514S_PANEL_STRIDE 12096u
+#define ASI_J514S_PANEL_WIDTH_MM 302u
+#define ASI_J514S_PANEL_HEIGHT_MM 196u
+#define ASI_J514S_PANEL_MAX_NITS 500u
+#define ASI_J514S_PANEL_PEAK_NITS 1600u
+#define ASI_J514S_EDR_CEILING_X1000 16000u
+#define ASI_J514S_PREFERRED_REFRESH_HZ 120u
+
+/* J313 (MacBookAir10,1, T8103 / Apple M1, macOS 27.2.1 26B131) internal display
+ * windows (live 27.2 ADT t8103-j313.txt, Linux t8103.dtsi, GPUF.asl 9..15).
+ * T8020 DART uses a 32-bit DVA space [0x0, 0xfc000000) (126 L1 slots of 32 MiB
+ * in TTBR[0]). iBoot maps low DVAs and Aura uses [0x10000000, 0x20000000);
+ * reserve 256 MiB at [0xc0000000, 0xd0000000) (root slots 96..103). */
+#define ASI_J313_DISP_0_BASE UINT64_C(0x230000000)
+#define ASI_J313_DISP_0_LENGTH UINT64_C(0x3e8000)
+#define ASI_J313_DISP_1_BASE UINT64_C(0x231320000)
+#define ASI_J313_DISP_1_LENGTH UINT64_C(0x4000)
+#define ASI_J313_DISP0_DART_BASE UINT64_C(0x231304000)
+#define ASI_J313_DISP0_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J313_DCP_DART_BASE UINT64_C(0x23130c000)
+#define ASI_J313_DCP_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J313_DISP_2_BASE UINT64_C(0x231344000)
+#define ASI_J313_DISP_2_LENGTH UINT64_C(0x4000)
+#define ASI_J313_DISP_3_BASE UINT64_C(0x231800000)
+#define ASI_J313_DISP_3_LENGTH UINT64_C(0x800000)
+#define ASI_J313_DISP_4_BASE UINT64_C(0x23b3d0000)
+#define ASI_J313_DISP_4_LENGTH UINT64_C(0x4000)
+#define ASI_J313_BW_SCRATCH_REG_BASE UINT64_C(0x23b738000)
+#define ASI_J313_BW_SCRATCH_REG_LENGTH UINT64_C(0x1000)
+#define ASI_J313_BW_SCRATCH_BASE UINT64_C(0x23b738014)
+#define ASI_J313_BW_DOORBELL_REG_BASE UINT64_C(0x23bc3c000)
+#define ASI_J313_BW_DOORBELL_REG_LENGTH UINT64_C(0x1000)
+#define ASI_J313_ASC_OFFSET UINT32_C(0x400000)
+#define ASI_J313_MAILBOX_OFFSET UINT32_C(0x408000)
+#define ASI_J313_SCANOUT_SID 0u
+#define ASI_J313_PIODMA_SID 4u
+#define ASI_J313_DCP_SID 0u
+#define ASI_J313_DVA_BASE UINT64_C(0x0)
+#define ASI_J313_DVA_LIMIT UINT64_C(0xfc000000)
+#define ASI_J313_ARENA_BASE UINT64_C(0xc0000000)
+#define ASI_J313_ARENA_LENGTH UINT64_C(0x10000000)
+#define ASI_J313_CLOCK0_HZ UINT64_C(533333328)
+#define ASI_J313_PRIMARY_SLOT 0u
+#define ASI_J313_CURSOR_SLOT 1u
+#define ASI_J313_PANEL_WIDTH 2560u
+#define ASI_J313_PANEL_HEIGHT 1600u
+#define ASI_J313_PANEL_STRIDE 10240u
+#define ASI_J313_PANEL_WIDTH_MM 286u
+#define ASI_J313_PANEL_HEIGHT_MM 179u
+#define ASI_J313_PANEL_MAX_NITS 420u
+#define ASI_J313_PANEL_PEAK_NITS 420u
+#define ASI_J313_EDR_CEILING_X1000 1000u
+#define ASI_J313_PREFERRED_REFRESH_HZ 60u
+
 #define ASI_J813_DISP_0_BASE UINT64_C(0x284000000)
 #define ASI_J813_DISP_0_LENGTH UINT64_C(0xb1c000)
 #define ASI_J813_DISP_1_BASE UINT64_C(0x286240000)
@@ -127,6 +225,45 @@ enum asi_direct_role {
  * scanout streams ends below slot 5 on J815. */
 #define ASI_J815_ARENA_BASE UINT64_C(0x10010000000)
 #define ASI_J815_ARENA_LENGTH UINT64_C(0x10000000)
+
+/* J804 (MacBook Pro 14", T8152 / Apple M6, macOS 27.2) internal display
+ * windows (live 27.2 ADT t8152-j804.txt, GPUF.asl indices 9..15).
+ * Gen3 DART (dart,gen3) with external 128-bit TLBI aperture (routed via EL2
+ * HVC) and ASCWrap v8 external post-office mailbox #5 at 0x316020500+0x80. */
+#define ASI_J804_DISP_0_BASE UINT64_C(0x284000000)
+#define ASI_J804_DISP_0_LENGTH UINT64_C(0xd14000)
+#define ASI_J804_DISP_1_BASE UINT64_C(0x286240000)
+#define ASI_J804_DISP_1_LENGTH UINT64_C(0x10000)
+#define ASI_J804_DISP0_DART_BASE UINT64_C(0x286300000)
+#define ASI_J804_DISP0_DART_LENGTH UINT64_C(0xc000)
+#define ASI_J804_DCP_DART_BASE UINT64_C(0x286340000)
+#define ASI_J804_DCP_DART_LENGTH UINT64_C(0x20000)
+#define ASI_J804_DISP_2_BASE UINT64_C(0x2863ac000)
+#define ASI_J804_DISP_2_LENGTH UINT64_C(0x4000)
+#define ASI_J804_DISP_3_BASE UINT64_C(0x286800000)
+#define ASI_J804_DISP_3_LENGTH UINT64_C(0x7f4000)
+#define ASI_J804_DISP_4_BASE UINT64_C(0x302800000)
+#define ASI_J804_DISP_4_LENGTH UINT64_C(0x1d4000)
+#define ASI_J804_ASC_OFFSET UINT32_C(0x600000)
+#define ASI_J804_POSTOFFICE_MBOX_BASE UINT64_C(0x316020500)
+#define ASI_J804_POSTOFFICE_MBOX_LENGTH UINT32_C(0x80)
+#define ASI_J804_SCANOUT_SID 0u
+#define ASI_J804_PIODMA_SID 16u
+#define ASI_J804_DCP_SID 23u
+#define ASI_J804_DVA_BASE UINT64_C(0x10000000000)
+#define ASI_J804_ARENA_BASE UINT64_C(0x10010000000)
+#define ASI_J804_ARENA_LENGTH UINT64_C(0x10000000)
+#define ASI_J804_PANEL_WIDTH 3024u
+#define ASI_J804_PANEL_HEIGHT 1964u
+#define ASI_J804_PANEL_STRIDE 12096u
+#define ASI_J804_PANEL_WIDTH_MM 302u
+#define ASI_J804_PANEL_HEIGHT_MM 196u
+#define ASI_J804_PANEL_MAX_NITS 600u
+#define ASI_J804_PANEL_PEAK_NITS 1600u
+#define ASI_J804_EDR_CEILING_X1000 16000u
+#define ASI_J804_PREFERRED_REFRESH_HZ 120u
+#define ASI_J804_DISP_TLBI_HVC_CALL UINT64_C(0x445350544c420001) /* "DSPTLB\0\1" */
+#define ASI_J804_DISP_TLBI_HVC_ACK  UINT64_C(0x445350544c420002) /* "DSPTLB\0\2" */
 #define ASI_DIRECT_ROOT_SLOT_SPAN UINT64_C(0x2000000)
 #define ASI_DIRECT_ROOT_ENTRIES 2048u
 
@@ -200,11 +337,19 @@ struct asi_dcp_board_config {
     uint32_t preferred_refresh_hz;
     uint64_t crashlog_iova;
     uint32_t crashlog_size;
+    uint8_t dart_t8020; /* 0 = T8110/T6031 DART, 1 = T8020 (T8103) DART */
+    uint8_t dart_gen3;  /* 1 = Gen3 DART (T8152): 37:10 PTEs + EL2 TLBI HVC */
+    uint8_t asc_v8_postoffice; /* 1 = ASCWrap v8 external post-office mailbox */
+    uint64_t postoffice_mbox_pa;
+    uint32_t postoffice_mbox_length;
 };
 
 extern const struct asi_dcp_board_config asi_dcp_board_j813;
 extern const struct asi_dcp_board_config asi_dcp_board_j815;
 extern const struct asi_dcp_board_config asi_dcp_board_j516c;
+extern const struct asi_dcp_board_config asi_dcp_board_j514s;
+extern const struct asi_dcp_board_config asi_dcp_board_j313;
+extern const struct asi_dcp_board_config asi_dcp_board_j804;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(

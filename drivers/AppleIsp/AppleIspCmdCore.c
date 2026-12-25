@@ -479,6 +479,179 @@ size_t ntasi_isp_cmd_apple_ch_ae_fd_scene_metering_config_set(uint8_t *buf,
     return NTASI_ISP_CMD_SIZE_AE_FD_SCENE_METERING;
 }
 
+size_t ntasi_isp_cmd_ipc_endpoint_set2(uint8_t *buf, size_t len, bool set,
+                                       uint64_t read_ring, uint64_t write_ring,
+                                       uint32_t ring_size, uint64_t doorbell,
+                                       uint32_t doorbell_value)
+{
+    uint32_t op = set ? NTASI_ISP_CMD_IPC_ENDPOINT_SET2
+                      : NTASI_ISP_CMD_IPC_ENDPOINT_UNSET2;
+
+    if (!isp_cmd_begin(buf, len, NTASI_ISP_CMD_SIZE_IPC_ENDPOINT_SET2, op))
+        return 0u;
+    isp_put32(buf + 0x08u, 0u);
+    isp_put64(buf + 0x0cu, read_ring);
+    isp_put32(buf + 0x14u, ring_size);
+    isp_put64(buf + 0x18u, write_ring);
+    isp_put32(buf + 0x20u, ring_size);
+    isp_put64(buf + 0x24u, doorbell);
+    isp_put32(buf + 0x2cu, doorbell_value);
+    return NTASI_ISP_CMD_SIZE_IPC_ENDPOINT_SET2;
+}
+
+size_t ntasi_isp_cmd_ch_camera_config_get_h17(uint8_t *buf, size_t len,
+                                              uint32_t chan, uint32_t preset)
+{
+    if (!isp_cmd_begin(buf, len, NTASI_ISP_CMD_SIZE_CAMERA_CONFIG_H17,
+                       NTASI_ISP_CMD_CH_CAMERA_CONFIG_GET))
+        return 0u;
+    isp_put32(buf + 0x08u, chan);
+    isp_put32(buf + 0x0cu, preset);
+    return NTASI_ISP_CMD_SIZE_CAMERA_CONFIG_H17;
+}
+
+bool ntasi_isp_cmd_ch_camera_config_decode_h17(
+    const uint8_t *buf, size_t len, uint32_t expected_chan,
+    uint32_t expected_preset, struct ntasi_isp_camera_config_result *out)
+{
+    uint64_t opcode;
+    uint32_t chan;
+
+    if (buf == NULL || out == NULL || len < NTASI_ISP_CMD_SIZE_CAMERA_CONFIG_H17)
+        return false;
+
+    opcode = (uint64_t)isp_get32(buf + 0x00u) |
+             ((uint64_t)isp_get32(buf + 0x04u) << 32);
+    chan   = isp_get32(buf + 0x08u);
+
+    if (opcode != ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_CAMERA_CONFIG_GET) ||
+        chan != expected_chan)
+        return false;
+
+    if (!ntasi_isp_cmd_camera_config_decode(buf, NTASI_ISP_CMD_SIZE_CH_CAMERA_CONFIG, out))
+        return false;
+    if (out->preset != expected_preset)
+        return false;
+    if (out->out_width == 0u || out->out_height == 0u ||
+        out->out_width > 16384u || out->out_height > 16384u ||
+        (out->out_width & 1u) != 0u || (out->out_height & 1u) != 0u)
+        return false;
+    return true;
+}
+
+bool ntasi_isp_mlvnr_scale_crop(uint32_t base_w, uint32_t base_h,
+                                uint32_t mlvnr_w, uint32_t mlvnr_h,
+                                uint32_t crop_x, uint32_t crop_y,
+                                uint32_t crop_w, uint32_t crop_h,
+                                uint32_t *out_x, uint32_t *out_y,
+                                uint32_t *out_w, uint32_t *out_h)
+{
+    uint32_t sx, sy, sw, sh;
+
+    if (base_w == 0u || base_h == 0u || mlvnr_w == 0u || mlvnr_h == 0u ||
+        !out_x || !out_y || !out_w || !out_h)
+        return false;
+
+    sx = (uint32_t)(((uint64_t)crop_x * mlvnr_w) / base_w) & ~1u;
+    sy = (uint32_t)(((uint64_t)crop_y * mlvnr_h) / base_h) & ~1u;
+    sw = (uint32_t)(((uint64_t)crop_w * mlvnr_w) / base_w) & ~1u;
+    sh = (uint32_t)(((uint64_t)crop_h * mlvnr_h) / base_h) & ~1u;
+
+    if (sw == 0u || sh == 0u || sx + sw > mlvnr_w || sy + sh > mlvnr_h)
+        return false;
+
+    *out_x = sx;
+    *out_y = sy;
+    *out_w = sw;
+    *out_h = sh;
+    return true;
+}
+
+/*
+ * The J813/J815 ultra-wide lens draws an image circle smaller than the sensor,
+ * dark outside it. Scale each crop about its centre, keeping aspect ratio,
+ * until its corners fit inside a circle of radius circle_permille/1000 of the
+ * input width about the input centre (matching Linux apple,lens-circle).
+ */
+static bool isp_crop_in_circle(int64_t ox, int64_t oy, uint64_t w, uint64_t h, int64_t r)
+{
+    int64_t dx = (ox < 0 ? -ox : ox) + (int64_t)(w / 2u);
+    int64_t dy = (oy < 0 ? -oy : oy) + (int64_t)(h / 2u);
+
+    return dx * dx + dy * dy <= r * r;
+}
+
+bool ntasi_isp_crop_fit_circle(uint32_t in_w, uint32_t in_h, uint32_t circle_permille,
+                               uint32_t *crop_x, uint32_t *crop_y,
+                               uint32_t *crop_w, uint32_t *crop_h)
+{
+    uint32_t w, h, lo = 0u, hi = 1024u, nw, nh;
+    int64_t r, ox, oy;
+
+    if (!crop_x || !crop_y || !crop_w || !crop_h || circle_permille == 0u ||
+        in_w == 0u || in_h == 0u || in_w > 16384u || in_h > 16384u)
+        return false;
+    w = *crop_w;
+    h = *crop_h;
+    if (w == 0u || h == 0u || *crop_x > in_w || *crop_y > in_h ||
+        w > in_w - *crop_x || h > in_h - *crop_y)
+        return false;
+
+    r = (int64_t)circle_permille * (int64_t)in_w / 1000;
+    ox = 2 * (int64_t)*crop_x + (int64_t)w - (int64_t)in_w;
+    oy = 2 * (int64_t)*crop_y + (int64_t)h - (int64_t)in_h;
+    if (isp_crop_in_circle(ox, oy, 2ull * w, 2ull * h, 2 * r))
+        return false;
+    while (hi - lo > 1u) {
+        uint32_t s = (lo + hi) / 2u;
+        if (isp_crop_in_circle(ox, oy, 2ull * w * s / 1024u, 2ull * h * s / 1024u, 2 * r))
+            lo = s;
+        else
+            hi = s;
+    }
+    nw = (uint32_t)((uint64_t)w * lo / 1024u) & ~1u;
+    nh = (uint32_t)((uint64_t)h * lo / 1024u) & ~1u;
+    if (nw < 64u || nh < 64u)
+        return false;
+    *crop_x = (*crop_x + (w - nw) / 2u) & ~1u;
+    *crop_y = (*crop_y + (h - nh) / 2u) & ~1u;
+    *crop_w = nw;
+    *crop_h = nh;
+    return true;
+}
+
+size_t ntasi_isp_cmd_apple_ch_mlvnr_mode_config_set(uint8_t *buf, size_t len,
+                                                    uint32_t chan, uint32_t mode,
+                                                    uint32_t enter_gain,
+                                                    uint32_t exit_gain,
+                                                    uint32_t fps,
+                                                    uint32_t ramp_frames)
+{
+    if (!isp_cmd_begin(buf, len, NTASI_ISP_CMD_SIZE_MLVNR_MODE_CONFIG_SET,
+                       NTASI_ISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET))
+        return 0u;
+    isp_put32(buf + 0x08u, chan);
+    isp_put32(buf + 0x0cu, mode);
+    isp_put32(buf + 0x10u, enter_gain);
+    isp_put32(buf + 0x14u, exit_gain);
+    isp_put32(buf + 0x18u, fps);
+    isp_put32(buf + 0x1cu, fps);
+    isp_put32(buf + 0x20u, ramp_frames);
+    return NTASI_ISP_CMD_SIZE_MLVNR_MODE_CONFIG_SET;
+}
+
+size_t ntasi_isp_cmd_ch_sharpness_set(uint8_t *buf, size_t len, uint32_t chan,
+                                      uint32_t strength)
+{
+    if (!isp_cmd_begin(buf, len, NTASI_ISP_CMD_SIZE_SHARPNESS_SET,
+                       NTASI_ISP_CMD_CH_SHARPNESS_SET))
+        return 0u;
+    isp_put32(buf + 0x08u, chan);
+    isp_put32(buf + 0x0cu, 0u);
+    isp_put32(buf + 0x10u, strength);
+    return NTASI_ISP_CMD_SIZE_SHARPNESS_SET;
+}
+
 size_t ntasi_isp_cmd_apple_ch_temporal_filter_start(uint8_t *buf, size_t len,
                                                     uint32_t chan, uint32_t arg)
 {

@@ -1,7 +1,16 @@
 /* SPDX-License-Identifier: MIT */
-/* KMDF shell for Apple SIO. The portable firmware-data codec lives in
- * AppleSioCore; hardware bring-up still needs an ACPI/ADT contract and an
- * RTKit transport. */
+/* KMDF shell for Apple SIO (NTAS0013). The portable firmware-data and SIO-DMA
+ * wire codecs live in AppleSioCore and AppleSioDmaCore.
+ *
+ * Current SIO ASC ownership:
+ *   This driver is presently a non-functional KMDF shell that returns
+ *   STATUS_NOT_IMPLEMENTED from PrepareHardware and does not map or start the
+ *   SIO coprocessor. Until AppleSio implements full hardware bring-up and a
+ *   shared channel-broker interface, AppleDpAudio's SIO-DMA backend
+ *   (drivers/AppleDpAudio/AppleDpSio.c) is the sole owner of the SIO ASC RTKit
+ *   session and dart-sio SID 0 (leaving shared dart-sio SID 2 / MCA0 untouched).
+ *   Do not add hardware bring-up here without migrating AppleDpAudio to request
+ *   SIO DMA channels through AppleSio first so two drivers never own one ASC. */
 
 #include "AppleSio.h"
 

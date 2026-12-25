@@ -96,6 +96,11 @@ static bool ranges_overlap(const struct byte_range *a, const struct byte_range *
     return a->start < b->end && b->start < a->end;
 }
 
+static bool is_g13(uint32_t gpu_generation)
+{
+    return gpu_generation == NTASI_AGX_GPU_GENERATION_G13;
+}
+
 static uint32_t render_cluster_allocation_count(uint32_t measured_clusters)
 {
     return measured_clusters > 1 ? measured_clusters + 1u : 1u;
@@ -113,17 +118,27 @@ static uint64_t render_preempt2_size(uint32_t measured_clusters)
            render_cluster_allocation_count(measured_clusters);
 }
 
-static uint64_t render_preempt_size(uint32_t measured_clusters)
+static uint64_t render_preempt_size(uint32_t gpu_generation,
+                                   uint32_t measured_clusters)
 {
     uint64_t allocation_count = render_cluster_allocation_count(measured_clusters);
 
     return allocation_count *
         (NTASI_AGX_T6020_RENDER_PREEMPT1_UNIT_SIZE +
          NTASI_AGX_T6020_RENDER_PREEMPT2_UNIT_SIZE +
-         NTASI_AGX_T6020_RENDER_PREEMPT3_UNIT_SIZE);
+         (is_g13(gpu_generation) ?
+              NTASI_AGX_T6000_RENDER_PREEMPT3_UNIT_SIZE :
+              NTASI_AGX_T6020_RENDER_PREEMPT3_UNIT_SIZE));
 }
 
-int ntasi_agx_g14x_render_tile_info_build(
+size_t ntasi_agx_render_preempt_size(uint32_t gpu_generation,
+                                     uint32_t measured_clusters)
+{
+    return (size_t)render_preempt_size(gpu_generation, measured_clusters);
+}
+
+int ntasi_agx_render_tile_info_build(
+    uint32_t gpu_generation,
     const struct ntasi_kmd_uapi_cmd_render *render,
     uint32_t measured_clusters,
     bool debug_disable_clustering,
@@ -189,21 +204,28 @@ int ntasi_agx_g14x_render_tile_info_build(
                 align_up_u32(result.tiles_y, 4u) * utiles_per_tile,
             0x1980u);
     }
-    result.meta1_blocks = result.meta1_layer_stride;
+    result.meta1_blocks = is_g13(gpu_generation) ?
+        result.meta1_layer_stride * render->layers :
+        result.meta1_layer_stride;
     result.layermeta_size = render->layers > 1 ? 0x100u : 0u;
     result.heapmeta_size = 0x200u + result.layermeta_size;
     if (measured_clusters > 1) {
-        uint32_t cluster_layermeta_size = result.layermeta_size * 64u;
+        uint32_t max_splits = is_g13(gpu_generation) ? 16u : 64u;
+        uint32_t meta2_size = is_g13(gpu_generation) ? 0x600u : 0xc00u;
+        uint32_t meta3_size = is_g13(gpu_generation) ? 0x1400u : 0x2800u;
+        uint32_t meta4_size = is_g13(gpu_generation) ? 0x300u : 0x800u;
+        uint32_t cluster_layermeta_size =
+            result.layermeta_size * max_splits;
         uint32_t cluster_meta1_size = align_up_u32(
             result.meta1_blocks * 0x44u, 0x80u);
 
-        result.cluster_tilemaps_size = 64u * result.tilemap_size;
+        result.cluster_tilemaps_size = max_splits * result.tilemap_size;
         result.cluster_meta1_offset = cluster_layermeta_size;
         result.cluster_meta2_offset =
             result.cluster_meta1_offset + cluster_meta1_size;
-        result.cluster_meta3_offset = result.cluster_meta2_offset + 0xc00u;
-        result.cluster_meta4_offset = result.cluster_meta3_offset + 0x2800u;
-        result.cluster_meta_size = result.cluster_meta4_offset + 0x800u;
+        result.cluster_meta3_offset = result.cluster_meta2_offset + meta2_size;
+        result.cluster_meta4_offset = result.cluster_meta3_offset + meta3_size;
+        result.cluster_meta_size = result.cluster_meta4_offset + meta4_size;
     }
     result.min_tvb_blocks = align_up_u32(
         div_round_up_u32(result.tiles_x * result.tiles_y, 128u), 8u);
@@ -235,7 +257,8 @@ int ntasi_agx_g14x_render_tile_info_build(
     utile_size = (uint64_t)render->sample_size_B * render->utile_width_px *
                  render->utile_height_px * render->samples;
     result.blocks_per_utile = (uint32_t)((utile_size + 2047u) / 2048u);
-    result.tiling_control = 0x180340u | (result.clustering ? 0u : 1u);
+    result.tiling_control = (is_g13(gpu_generation) ? 0xa540u : 0x180340u) |
+        (result.clustering ? 0u : 1u);
     result.tile_config = 0x280u;
     if (render->layers > 1)
         result.tile_config |= 1u;
@@ -250,6 +273,47 @@ int ntasi_agx_g14x_render_tile_info_build(
 
     *out = result;
     return NTASI_AGX_RENDER_WORK_OK;
+}
+
+int ntasi_agx_g14x_render_tile_info_build(
+    const struct ntasi_kmd_uapi_cmd_render *render,
+    uint32_t measured_clusters,
+    bool debug_disable_clustering,
+    struct ntasi_agx_g14x_render_tile_info *out)
+{
+    return ntasi_agx_render_tile_info_build(
+        NTASI_AGX_GPU_GENERATION_DEFAULT, render, measured_clusters,
+        debug_disable_clustering, out);
+}
+
+size_t ntasi_agx_vertex_work_size(uint32_t gpu_generation)
+{
+    return is_g13(gpu_generation) ? NTASI_AGX_G13_VERTEX_WORK_SIZE :
+                                    NTASI_AGX_G14X_VERTEX_WORK_SIZE;
+}
+
+size_t ntasi_agx_fragment_work_size(uint32_t gpu_generation)
+{
+    return is_g13(gpu_generation) ? NTASI_AGX_G13_FRAGMENT_WORK_SIZE :
+                                    NTASI_AGX_G14X_FRAGMENT_WORK_SIZE;
+}
+
+size_t ntasi_agx_vertex_microsequence_size(uint32_t gpu_generation,
+                                           bool has_user_timestamps)
+{
+    if (is_g13(gpu_generation))
+        return has_user_timestamps ? NTASI_AGX_G13_VERTEX_MICROSEQ_TS_SIZE :
+                                     NTASI_AGX_G13_VERTEX_MICROSEQ_SIZE;
+    return ntasi_agx_g14x_vertex_microsequence_size(has_user_timestamps);
+}
+
+size_t ntasi_agx_fragment_microsequence_size(uint32_t gpu_generation,
+                                             bool has_user_timestamps)
+{
+    if (is_g13(gpu_generation))
+        return has_user_timestamps ? NTASI_AGX_G13_FRAGMENT_MICROSEQ_TS_SIZE :
+                                     NTASI_AGX_G13_FRAGMENT_MICROSEQ_SIZE;
+    return ntasi_agx_g14x_fragment_microsequence_size(has_user_timestamps);
 }
 
 size_t ntasi_agx_g14x_vertex_microsequence_size(bool has_user_timestamps)
@@ -267,27 +331,33 @@ static int validate_vertex(
     struct byte_range dvas[16];
     struct byte_range cpus[2];
     uint64_t preempt3;
+    size_t work_size;
     size_t dva_count;
     size_t i;
     size_t j;
     int rc;
 
-    if (config == NULL || buffers == NULL || config->render == NULL ||
+    if (config == NULL || buffers == NULL)
+        return NTASI_AGX_RENDER_WORK_ERR_ARGUMENT;
+    work_size = ntasi_agx_vertex_work_size(config->gpu_generation);
+    if (config->render == NULL ||
         config->tile_info == NULL || config->scene == NULL ||
         config->attachments == NULL || buffers->work_command.data == NULL ||
         buffers->microsequence.data == NULL ||
-        buffers->work_command.size < NTASI_AGX_G14X_VERTEX_WORK_SIZE ||
+        buffers->work_command.size < work_size ||
         buffers->microsequence.size < micro_size || config->queue_id == 0 ||
         config->vm_slot == 0 || config->vm_slot >= 64 ||
         config->event_slot >= 128 || config->fragment_event_slot >= 128 ||
         config->attachments->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS ||
         config->scene->preempt_size <
-            render_preempt_size(config->tile_info->measured_clusters) ||
+            render_preempt_size(config->gpu_generation,
+                                config->tile_info->measured_clusters) ||
         config->scene->buffer_slot >= 128)
         return NTASI_AGX_RENDER_WORK_ERR_ARGUMENT;
 
-    rc = ntasi_agx_g14x_render_tile_info_build(
-        config->render, config->tile_info->measured_clusters,
+    rc = ntasi_agx_render_tile_info_build(
+        config->gpu_generation, config->render,
+        config->tile_info->measured_clusters,
         !config->tile_info->clustering, &expected);
     if (rc != NTASI_AGX_RENDER_WORK_OK ||
         memcmp(&expected, config->tile_info, sizeof(expected)) != 0)
@@ -341,11 +411,11 @@ static int validate_vertex(
     if ((preempt3 & UINT64_C(0x0004000000000000)) != 0)
         return NTASI_AGX_RENDER_WORK_ERR_RANGE;
 
-    if (!range_init(&dvas[0], config->work_command_dva,
-                    NTASI_AGX_G14X_VERTEX_WORK_SIZE, 8) ||
+    if (!range_init(&dvas[0], config->work_command_dva, work_size, 8) ||
         !range_init(&dvas[1], config->microsequence_dva, micro_size, 4) ||
         !range_init(&dvas[2], config->notifier_dva, 0xb0, 8) ||
-        !range_init(&dvas[3], config->queue_info_dva, 0xb0, 8) ||
+        !range_init(&dvas[3], config->queue_info_dva,
+                    is_g13(config->gpu_generation) ? 0xb8 : 0xb0, 8) ||
         !range_init(&dvas[4], config->stats_dva, 0x100, 4) ||
         !range_init(&dvas[5], config->scene->preempt_dva,
                     config->scene->preempt_size, 8) ||
@@ -353,9 +423,9 @@ static int validate_vertex(
         !range_init(&dvas[7], config->stamp_dva, 4, 4) ||
         !range_init(&dvas[8], config->fw_stamp_dva, 4, 4) ||
         !range_init(&dvas[9], config->scene->buffer_info_dva, 0xc0, 8) ||
-        !range_init(&dvas[10], config->scene->scene_dva, 0x40, 8) ||
-        !cpu_range_init(&cpus[0], buffers->work_command.data,
-                        NTASI_AGX_G14X_VERTEX_WORK_SIZE) ||
+        !range_init(&dvas[10], config->scene->scene_dva,
+                    is_g13(config->gpu_generation) ? 0x48 : 0x40, 8) ||
+        !cpu_range_init(&cpus[0], buffers->work_command.data, work_size) ||
         !cpu_range_init(&cpus[1], buffers->microsequence.data, micro_size))
         return NTASI_AGX_RENDER_WORK_ERR_RANGE;
 
@@ -402,8 +472,8 @@ int ntasi_agx_g14x_vertex_work_validate(
     has_user_timestamps = config->user_timestamp_start_dva != 0 ||
                           config->user_timestamp_end_dva != 0;
     return validate_vertex(config, buffers,
-                           ntasi_agx_g14x_vertex_microsequence_size(
-                               has_user_timestamps));
+                           ntasi_agx_vertex_microsequence_size(
+                               config->gpu_generation, has_user_timestamps));
 }
 
 static void put_register(uint8_t *work, uint32_t index, uint32_t number,
@@ -516,6 +586,246 @@ static size_t put_microsequence(
     return (size_t)(op - start);
 }
 
+
+static void put_vertex_timestamp_g13(
+    uint8_t *op, const struct ntasi_agx_g14x_vertex_config *config, bool start)
+{
+    put_u32le(op, start ? VTX_TIMESTAMP_START : VTX_TIMESTAMP_END);
+    put_u64le(op + 0x04,
+              config->work_command_dva + NTASI_AGX_G13_VTX_COMMAND_TIME);
+    put_u64le(op + 0x0c,
+              config->work_command_dva + NTASI_AGX_G13_VTX_TIMESTAMP_POINTERS);
+    put_u64le(op + 0x14,
+              config->work_command_dva + NTASI_AGX_G13_VTX_TIMESTAMP_POINTERS +
+                  (start ? 0u : 8u));
+    put_u64le(op + 0x1c, config->queue_info_dva);
+    put_u64le(op + 0x24,
+              config->work_command_dva +
+                  NTASI_AGX_G13_VTX_USER_TIMESTAMP_POINTERS);
+    put_u64le(op + 0x2c,
+              config->work_command_dva + NTASI_AGX_G13_VTX_UNK_TS);
+}
+
+static size_t put_vertex_microsequence_g13(
+    uint8_t *micro, const struct ntasi_agx_g14x_vertex_config *config,
+    bool has_user_timestamps)
+{
+    uint8_t *start = micro;
+    uint8_t *op = start;
+    uint8_t *finalize;
+
+    put_u32le(op, VTX_START_VERTEX);
+    put_u64le(op + 0x04,
+              config->work_command_dva + NTASI_AGX_G13_VTX_TILING_PARAMS);
+    put_u64le(op + 0x0c,
+              config->work_command_dva + NTASI_AGX_G13_VTX_JOB_PARAMS1);
+    put_u64le(op + 0x14, config->scene->buffer_info_dva);
+    put_u64le(op + 0x1c, config->scene->scene_dva);
+    put_u64le(op + 0x24, config->stats_dva);
+    put_u64le(op + 0x2c, config->queue_info_dva);
+    put_u32le(op + 0x34, config->vm_slot);
+    put_u32le(op + 0x38, 1);
+    put_u32le(op + 0x3c, config->queue_id);
+    put_u32le(op + 0x40, config->scene->buffer_slot);
+    put_u32le(op + 0x44, 0);
+    put_u64le(op + 0x48, config->event_seq);
+    put_u32le(op + 0x50, 0);
+    put_u64le(op + 0x54,
+              config->work_command_dva + NTASI_AGX_G13_VTX_UNK_POINTEE);
+    put_u64le(op + 0x5c,
+              config->work_command_dva + NTASI_AGX_G13_VTX_UNK_BUF_0);
+    put_u32le(op + 0x64, 0);
+    put_u32le(op + 0x68, 0);
+    put_u32le(op + 0x6c, 0);
+    put_attachments(op + 0x70, config->attachments);
+    put_u32le(op + 0x174, 0);
+    put_u64le(op + 0x178, config->counter);
+    put_u64le(op + 0x180, config->notifier_dva + VTX_NOTIFIER_UNK_BUF);
+    put_u32le(op + 0x188, config->tile_info->clustering ? 0u : 1u);
+    op += 0x18cu;
+
+    if (has_user_timestamps) {
+        put_vertex_timestamp_g13(op, config, true);
+        op += VTX_TIMESTAMP_SIZE;
+    }
+    put_u32le(op, 0x101u);
+    op += 4;
+    if (has_user_timestamps) {
+        put_vertex_timestamp_g13(op, config, false);
+        op += VTX_TIMESTAMP_SIZE;
+    }
+
+    finalize = op;
+    put_u32le(finalize, VTX_FINALIZE_VERTEX);
+    put_u64le(finalize + 0x04, config->scene->scene_dva);
+    put_u64le(finalize + 0x0c, config->scene->buffer_info_dva);
+    put_u64le(finalize + 0x14, config->stats_dva);
+    put_u64le(finalize + 0x1c, config->queue_info_dva);
+    put_u32le(finalize + 0x24, config->vm_slot);
+    put_u64le(finalize + 0x2c,
+              config->work_command_dva + NTASI_AGX_G13_VTX_UNK_POINTEE);
+    put_u64le(finalize + 0x3c, config->fw_stamp_dva);
+    put_u32le(finalize + 0x44, config->stamp_value);
+    put_u32le(finalize + 0x6c,
+              (uint32_t)(-(int32_t)(finalize - start)));
+    put_u32le(finalize + 0x70,
+              config->attachments->count != 0 ? 1u : 0u);
+    op += VTX_FINALIZE_SIZE;
+
+    put_u32le(op, VTX_RETIRE_STAMP);
+    op += 4;
+    return (size_t)(op - start);
+}
+
+static int g13_vertex_work_init(
+    const struct ntasi_agx_g14x_vertex_config *config,
+    const struct ntasi_agx_g14x_vertex_buffers *buffers, size_t micro_size)
+{
+    const struct ntasi_kmd_uapi_cmd_render *render = config->render;
+    const struct ntasi_agx_g14x_render_scene *scene = config->scene;
+    const struct ntasi_agx_g14x_render_tile_info *tile = config->tile_info;
+    uint8_t *work = buffers->work_command.data;
+    uint8_t *jp1;
+    uint8_t *tiling;
+    uint8_t *jp2;
+    uint8_t *encoder;
+    uint8_t *meta;
+    uint64_t preempt2;
+    uint64_t preempt3;
+    uint64_t heapmeta_flagged;
+    uint64_t preempt3_flagged;
+    uint64_t meta1_flagged;
+    uint64_t meta4_flagged;
+    uint32_t unk_f0;
+    size_t written;
+
+    memset(work, 0, NTASI_AGX_G13_VERTEX_WORK_SIZE);
+    memset(buffers->microsequence.data, 0, micro_size);
+
+    put_u32le(work, VTX_TAG_RUN_VERTEX);
+    put_u64le(work + 0x04, config->counter);
+    put_u32le(work + 0x0c, config->vm_slot);
+    put_u32le(work + 0x10, 0);
+    put_u64le(work + NTASI_AGX_G13_VTX_NOTIFIER, config->notifier_dva);
+    put_u32le(work + 0x1c, scene->buffer_slot);
+    put_u32le(work + 0x20, 0);
+    put_u64le(work + 0x24, scene->buffer_info_dva);
+    put_u64le(work + 0x2c, scene->scene_dva);
+    put_u64le(work + 0x34, scene->kernel_buffer_dva);
+    put_u32le(work + 0x3c, 0);
+
+    preempt2 = scene->preempt_dva +
+               render_preempt1_size(tile->measured_clusters);
+    preempt3 = preempt2 + render_preempt2_size(tile->measured_clusters);
+    heapmeta_flagged = scene->heapmeta_dva | UINT64_C(0x8000000000000000);
+    preempt3_flagged = preempt3 | UINT64_C(0x0004000000000000);
+    meta1_flagged = scene->cluster_meta1_dva != 0 ?
+        scene->cluster_meta1_dva |
+            ((uint64_t)tile->meta1_layer_stride << 50) : 0;
+    meta4_flagged = scene->cluster_meta4_dva != 0 ?
+        scene->cluster_meta4_dva | UINT64_C(0x3000000000000000) : 0;
+    unk_f0 = 0x1cu + align_up_u32(tile->meta1_blocks, 4u);
+
+    jp1 = work + NTASI_AGX_G13_VTX_JOB_PARAMS1;
+    put_u64le(jp1 + 0x00, 0x200u);
+    put_u32le(jp1 + 0x08, 0x1e3ce508u);
+    put_u32le(jp1 + 0x0c, 0x1e3ce508u);
+    put_u64le(jp1 + 0x10, scene->tilemap_dva);
+    put_u64le(jp1 + 0x18, scene->cluster_tilemaps_dva);
+    put_u64le(jp1 + 0x20, scene->tpc_dva);
+    put_u64le(jp1 + 0x28, heapmeta_flagged);
+    put_u64le(jp1 + 0x30, UINT64_C(0x3a0012006b0003));
+    put_u64le(jp1 + 0x38, 1);
+    put_u64le(jp1 + 0x40, meta1_flagged);
+    put_u32le(jp1 + 0x48, tile->utile_config);
+    put_u32le(jp1 + 0x4c, 0);
+    put_u64le(jp1 + 0x50, render->ppp_multisamplectl);
+    put_u64le(jp1 + 0x58, scene->layermeta_dva);
+    put_u64le(jp1 + 0x60, scene->cluster_layermeta_dva);
+    put_u32le(jp1 + 0x68, config->core_mask[0]);
+    put_u32le(jp1 + 0x6c, config->core_mask[1]);
+    put_u64le(jp1 + 0x70, scene->preempt_dva);
+    put_u64le(jp1 + 0x78, preempt2);
+    put_u64le(jp1 + 0x80, 1);
+    put_u64le(jp1 + 0x88, preempt3_flagged);
+    put_u64le(jp1 + 0x90, render->vdm_ctrl_stream_base);
+    put_u64le(jp1 + 0x98, scene->cluster_meta2_dva);
+    put_u64le(jp1 + 0xa0, scene->cluster_meta3_dva);
+    put_u32le(jp1 + 0xa8, tile->tiling_control);
+    put_u32le(jp1 + 0xac, 0);
+    put_u64le(jp1 + 0xe0, config->usc_exec_base);
+    put_u64le(jp1 + 0xe8, meta4_flagged);
+    put_u64le(jp1 + 0xf0, unk_f0);
+    put_u64le(jp1 + 0xf8, UINT64_C(0x8c60));
+    put_u32le(jp1 + 0x100, render->vertex_helper.binary);
+    put_u32le(jp1 + 0x104, 0);
+    put_u64le(jp1 + 0x108, render->vertex_helper.data);
+    put_u64le(jp1 + 0x110, 0);
+    put_u32le(jp1 + 0x118, 0x1cu);
+
+    tiling = work + NTASI_AGX_G13_VTX_TILING_PARAMS;
+    put_u32le(tiling + 0x00, tile->rgn_size);
+    put_u32le(tiling + 0x04, 0x88u);
+    put_u32le(tiling + 0x08, tile->ppp_ctrl);
+    put_u16le(tiling + 0x0c, tile->x_max);
+    put_u16le(tiling + 0x0e, tile->y_max);
+    put_u32le(tiling + 0x10, tile->te_screen);
+    put_u32le(tiling + 0x14, tile->te_mtile1);
+    put_u32le(tiling + 0x18, tile->te_mtile2);
+    put_u32le(tiling + 0x1c, tile->tiles_per_mtile);
+    put_u32le(tiling + 0x20, tile->tpc_stride);
+    put_u32le(tiling + 0x24, 0x100u);
+    put_u32le(tiling + 0x28, tile->target_max);
+    put_u32le(tiling + 0x2c, render->vertex_helper.cfg);
+
+    put_u64le(work + NTASI_AGX_G13_VTX_TPC, scene->tpc_dva);
+    put_u64le(work + NTASI_AGX_G13_VTX_TPC + 8, tile->tpc_size);
+    put_u64le(work + NTASI_AGX_G13_VTX_MICROSEQUENCE,
+              config->microsequence_dva);
+    put_u32le(work + NTASI_AGX_G13_VTX_MICROSEQUENCE + 8,
+              (uint32_t)micro_size);
+    put_u32le(work + NTASI_AGX_G13_VTX_FRAGMENT_STAMP_SLOT,
+              config->fragment_event_slot);
+    put_u32le(work + NTASI_AGX_G13_VTX_FRAGMENT_STAMP_VALUE,
+              config->fragment_stamp_value);
+
+    jp2 = work + NTASI_AGX_G13_VTX_JOB_PARAMS2;
+    put_u64le(jp2 + 0x1c, scene->preempt_dva);
+
+    encoder = work + NTASI_AGX_G13_VTX_ENCODER_PARAMS;
+    put_u32le(encoder + 0x14, UINT32_MAX);
+    put_u64le(encoder + 0x18, render->sampler_heap);
+    put_u32le(encoder + 0x20, render->sampler_count);
+    put_u32le(encoder + 0x24, (uint32_t)render->sampler_count + 1u);
+    put_u32le(work + NTASI_AGX_G13_VTX_USES_SCRATCH,
+              (render->flags & NTASI_KMD_UAPI_RENDER_VERTEX_SCRATCH) != 0);
+
+    meta = work + NTASI_AGX_G13_VTX_JOB_META;
+    put_u64le(meta + 0x04, config->stamp_dva);
+    put_u64le(meta + 0x0c, config->fw_stamp_dva);
+    put_u32le(meta + 0x14, config->stamp_value);
+    put_u32le(meta + 0x18, config->event_slot);
+    put_u32le(meta + 0x20, config->flush_stamps ? 1u : 0u);
+    put_u32le(meta + 0x28, (uint32_t)config->event_seq);
+
+    put_u64le(work + NTASI_AGX_G13_VTX_TIMESTAMP_POINTERS,
+              config->timestamps_dva);
+    put_u64le(work + NTASI_AGX_G13_VTX_TIMESTAMP_POINTERS + 8,
+              config->timestamps_dva + 8);
+    put_u64le(work + NTASI_AGX_G13_VTX_USER_TIMESTAMP_POINTERS,
+              config->user_timestamp_start_dva);
+    put_u64le(work + NTASI_AGX_G13_VTX_USER_TIMESTAMP_POINTERS + 8,
+              config->user_timestamp_end_dva);
+    work[NTASI_AGX_G13_VTX_CLIENT_SEQUENCE] = (uint8_t)config->queue_id;
+
+    written = put_vertex_microsequence_g13(
+        buffers->microsequence.data, config,
+        config->user_timestamp_start_dva != 0 ||
+            config->user_timestamp_end_dva != 0);
+    return written == micro_size ? NTASI_AGX_RENDER_WORK_OK :
+                                   NTASI_AGX_RENDER_WORK_ERR_ARGUMENT;
+}
+
 int ntasi_agx_g14x_vertex_work_init(
     const struct ntasi_agx_g14x_vertex_config *config,
     const struct ntasi_agx_g14x_vertex_buffers *buffers)
@@ -541,10 +851,13 @@ int ntasi_agx_g14x_vertex_work_init(
         return NTASI_AGX_RENDER_WORK_ERR_ARGUMENT;
     has_user_timestamps = config->user_timestamp_start_dva != 0 ||
                           config->user_timestamp_end_dva != 0;
-    micro_size = ntasi_agx_g14x_vertex_microsequence_size(has_user_timestamps);
+    micro_size = ntasi_agx_vertex_microsequence_size(
+        config->gpu_generation, has_user_timestamps);
     rc = validate_vertex(config, buffers, micro_size);
     if (rc != NTASI_AGX_RENDER_WORK_OK)
         return rc;
+    if (is_g13(config->gpu_generation))
+        return g13_vertex_work_init(config, buffers, micro_size);
 
     render = config->render;
     scene = config->scene;
@@ -701,6 +1014,7 @@ static int validate_fragment(
     struct ntasi_agx_g14x_render_tile_info expected;
     struct byte_range dvas[17];
     struct byte_range cpus[2];
+    size_t work_size;
     size_t dva_count;
     size_t i;
     size_t j;
@@ -710,16 +1024,19 @@ static int validate_fragment(
         config->tile_info == NULL || config->scene == NULL ||
         config->attachments == NULL || buffers->work_command.data == NULL ||
         buffers->microsequence.data == NULL ||
-        buffers->work_command.size < NTASI_AGX_G14X_FRAGMENT_WORK_SIZE ||
+        buffers->work_command.size <
+            ntasi_agx_fragment_work_size(config->gpu_generation) ||
         buffers->microsequence.size < micro_size || config->queue_id == 0 ||
         config->vm_slot == 0 || config->vm_slot >= 64 ||
         config->event_slot >= 128 ||
         config->attachments->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS ||
         config->scene->buffer_slot >= 128)
         return NTASI_AGX_RENDER_WORK_ERR_ARGUMENT;
+    work_size = ntasi_agx_fragment_work_size(config->gpu_generation);
 
-    rc = ntasi_agx_g14x_render_tile_info_build(
-        config->render, config->tile_info->measured_clusters,
+    rc = ntasi_agx_render_tile_info_build(
+        config->gpu_generation, config->render,
+        config->tile_info->measured_clusters,
         !config->tile_info->clustering, &expected);
     if (rc != NTASI_AGX_RENDER_WORK_OK ||
         memcmp(&expected, config->tile_info, sizeof(expected)) != 0)
@@ -750,22 +1067,22 @@ static int validate_fragment(
                  config->tile_info->cluster_meta4_offset))
         return NTASI_AGX_RENDER_WORK_ERR_RANGE;
 
-    if (!range_init(&dvas[0], config->work_command_dva,
-                    NTASI_AGX_G14X_FRAGMENT_WORK_SIZE, 8) ||
+    if (!range_init(&dvas[0], config->work_command_dva, work_size, 8) ||
         !range_init(&dvas[1], config->microsequence_dva, micro_size, 4) ||
         !range_init(&dvas[2], config->aux_fb_dva, 0x8000, 8) ||
         !range_init(&dvas[3], config->notifier_dva, 0xb0, 8) ||
-        !range_init(&dvas[4], config->queue_info_dva, 0xb0, 8) ||
+        !range_init(&dvas[4], config->queue_info_dva,
+                    is_g13(config->gpu_generation) ? 0xb8 : 0xb0, 8) ||
         !range_init(&dvas[5], config->stats_dva, 0x100, 8) ||
         !range_init(&dvas[6], config->timestamps_dva, 32, 8) ||
         !range_init(&dvas[7], config->stamp_dva, 4, 4) ||
         !range_init(&dvas[8], config->fw_stamp_dva, 4, 4) ||
         !range_init(&dvas[9], config->scene->buffer_info_dva, 0xc0, 8) ||
-        !range_init(&dvas[10], config->scene->scene_dva, 0x40, 8) ||
+        !range_init(&dvas[10], config->scene->scene_dva,
+                    is_g13(config->gpu_generation) ? 0x48 : 0x40, 8) ||
         !range_init(&dvas[11], config->scene->tilemap_dva,
                     config->tile_info->tilemap_size, 8) ||
-        !cpu_range_init(&cpus[0], buffers->work_command.data,
-                        NTASI_AGX_G14X_FRAGMENT_WORK_SIZE) ||
+        !cpu_range_init(&cpus[0], buffers->work_command.data, work_size) ||
         !cpu_range_init(&cpus[1], buffers->microsequence.data, micro_size))
         return NTASI_AGX_RENDER_WORK_ERR_RANGE;
 
@@ -812,8 +1129,8 @@ int ntasi_agx_g14x_fragment_work_validate(
     has_user_timestamps = config->user_timestamp_start_dva != 0 ||
                           config->user_timestamp_end_dva != 0;
     return validate_fragment(config, buffers,
-                             ntasi_agx_g14x_fragment_microsequence_size(
-                                 has_user_timestamps));
+                             ntasi_agx_fragment_microsequence_size(
+                                 config->gpu_generation, has_user_timestamps));
 }
 
 static void put_fragment_register(uint8_t *work, uint32_t index,
@@ -926,6 +1243,297 @@ static void put_eot_program(uint8_t *p, uint32_t rsrc_spec, uint32_t usc)
     put_u32le(p + 0x14, usc);
 }
 
+
+static void put_fragment_timestamp_g13(
+    uint8_t *op, const struct ntasi_agx_g14x_fragment_config *config,
+    bool start)
+{
+    put_u32le(op, start ? VTX_TIMESTAMP_START : VTX_TIMESTAMP_END);
+    put_u64le(op + 0x04,
+              config->work_command_dva + NTASI_AGX_G13_FRG_COMMAND_TIME);
+    put_u64le(op + 0x0c,
+              config->work_command_dva + NTASI_AGX_G13_FRG_TIMESTAMP_POINTERS);
+    put_u64le(op + 0x14,
+              config->work_command_dva +
+                  NTASI_AGX_G13_FRG_TIMESTAMP_POINTERS +
+                  (start ? 0u : 8u));
+    put_u64le(op + 0x1c, config->queue_info_dva);
+    put_u64le(op + 0x24,
+              config->work_command_dva +
+                  NTASI_AGX_G13_FRG_USER_TIMESTAMP_POINTERS);
+    put_u64le(op + 0x2c,
+              config->work_command_dva + NTASI_AGX_G13_FRG_UNK_TS);
+}
+
+static size_t put_fragment_microsequence_g13(
+    uint8_t *micro, const struct ntasi_agx_g14x_fragment_config *config,
+    bool has_user_timestamps)
+{
+    uint8_t *start = micro;
+    uint8_t *op = start;
+    uint8_t *finalize;
+
+    put_u32le(op, FRG_START_FRAGMENT);
+    put_u64le(op + 0x04,
+              config->work_command_dva + NTASI_AGX_G13_FRG_JOB_PARAMS2);
+    put_u64le(op + 0x0c,
+              config->work_command_dva + NTASI_AGX_G13_FRG_JOB_PARAMS1);
+    put_u64le(op + 0x14, config->scene->scene_dva);
+    put_u64le(op + 0x1c, config->stats_dva);
+    put_u64le(op + 0x24,
+              config->work_command_dva + NTASI_AGX_G13_FRG_BUSY_FLAG);
+    put_u64le(op + 0x2c,
+              config->work_command_dva + NTASI_AGX_G13_FRG_OVERFLOW_COUNT);
+    put_u64le(op + 0x34,
+              config->work_command_dva + NTASI_AGX_G13_FRG_UNK_POINTEE);
+    put_u64le(op + 0x3c, config->queue_info_dva);
+    put_u64le(op + 0x44, config->work_command_dva);
+    put_u32le(op + 0x4c, config->vm_slot);
+    put_u32le(op + 0x50, 1);
+    put_u32le(op + 0x54, config->queue_id);
+    put_u32le(op + 0x58, config->scene->buffer_slot);
+    put_u32le(op + 0x5c, 0);
+    put_u64le(op + 0x60, config->event_seq);
+    put_u32le(op + 0x68, 0);
+    put_u64le(op + 0x6c,
+              config->work_command_dva + NTASI_AGX_G13_FRG_UNK_758_FLAG);
+    put_u64le(op + 0x74,
+              config->work_command_dva + NTASI_AGX_G13_FRG_UNK_BUF_0);
+    put_u64le(op + 0x7c, 0);
+    put_u32le(op + 0x84, 0);
+    put_u32le(op + 0x88, 0);
+    put_u32le(op + 0x8c, 0);
+    put_u32le(op + 0x90, 0);
+    put_attachments(op + 0x94, config->attachments);
+    put_u32le(op + 0x198, 0);
+    put_u64le(op + 0x19c, config->counter);
+    put_u64le(op + 0x1a4, config->notifier_dva + VTX_NOTIFIER_UNK_BUF);
+    op += 0x1acu;
+
+    if (has_user_timestamps) {
+        put_fragment_timestamp_g13(op, config, true);
+        op += VTX_TIMESTAMP_SIZE;
+    }
+    put_u32le(op, 0x10001u);
+    op += 4;
+    if (has_user_timestamps) {
+        put_fragment_timestamp_g13(op, config, false);
+        op += VTX_TIMESTAMP_SIZE;
+    }
+
+    finalize = op;
+    put_u32le(finalize, FRG_FINALIZE_FRAGMENT);
+    put_u64le(finalize + 0x0c, config->fw_stamp_dva);
+    put_u32le(finalize + 0x14, config->stamp_value);
+    put_u64le(finalize + 0x1c, config->scene->scene_dva);
+    put_u64le(finalize + 0x24, config->scene->buffer_info_dva);
+    put_u64le(finalize + 0x2c, 1);
+    put_u64le(finalize + 0x34, config->stats_dva);
+    put_u64le(finalize + 0x3c,
+              config->work_command_dva + NTASI_AGX_G13_FRG_UNK_POINTEE);
+    put_u64le(finalize + 0x44,
+              config->work_command_dva + NTASI_AGX_G13_FRG_BUSY_FLAG);
+    put_u64le(finalize + 0x4c, config->queue_info_dva);
+    put_u64le(finalize + 0x54, config->work_command_dva);
+    put_u32le(finalize + 0x5c, config->vm_slot);
+    put_u64le(finalize + 0x64,
+              config->work_command_dva + NTASI_AGX_G13_FRG_UNK_758_FLAG);
+    put_u32le(finalize + 0x9c,
+              (uint32_t)(-(int32_t)(finalize - start)));
+    put_u32le(finalize + 0xa0,
+              config->attachments->count != 0 ? 1u : 0u);
+    op += FRG_FINALIZE_SIZE;
+
+    put_u32le(op, VTX_RETIRE_STAMP);
+    op += 4;
+    return (size_t)(op - start);
+}
+
+static int g13_fragment_work_init(
+    const struct ntasi_agx_g14x_fragment_config *config,
+    const struct ntasi_agx_g14x_fragment_buffers *buffers, size_t micro_size)
+{
+    const struct ntasi_kmd_uapi_cmd_render *render = config->render;
+    const struct ntasi_agx_g14x_render_scene *scene = config->scene;
+    const struct ntasi_agx_g14x_render_tile_info *tile = config->tile_info;
+    uint8_t *work = buffers->work_command.data;
+    uint8_t *jp1;
+    uint8_t *jp2;
+    uint8_t *jp3;
+    uint8_t *encoder;
+    uint8_t *meta;
+    uint32_t isp_ctl;
+    uint32_t load_bgobjvals;
+    size_t written;
+
+    memset(work, 0, NTASI_AGX_G13_FRAGMENT_WORK_SIZE);
+    memset(buffers->microsequence.data, 0, micro_size);
+
+    put_u32le(work, FRG_TAG_RUN_FRAGMENT);
+    put_u64le(work + 0x04, config->counter);
+    put_u32le(work + 0x0c, config->vm_slot);
+    put_u32le(work + 0x10, 0);
+    put_u64le(work + NTASI_AGX_G13_FRG_MICROSEQUENCE,
+              config->microsequence_dva);
+    put_u32le(work + NTASI_AGX_G13_FRG_MICROSEQUENCE + 8,
+              (uint32_t)micro_size);
+    put_u64le(work + NTASI_AGX_G13_FRG_NOTIFIER, config->notifier_dva);
+    put_u64le(work + 0x28, scene->buffer_info_dva);
+    put_u64le(work + 0x30, scene->scene_dva);
+    put_u64le(work + 0x38, scene->kernel_buffer_dva);
+    put_u64le(work + 0x40, scene->tilemap_dva);
+    put_u64le(work + 0x48, render->ppp_multisamplectl);
+    put_u32le(work + 0x50, render->samples);
+    put_u16le(work + 0x54, (uint16_t)tile->tiles_per_mtile_y);
+    put_u16le(work + 0x56, (uint16_t)tile->tiles_per_mtile_x);
+    put_u32le(work + 0x68, render->isp_merge_upper_x);
+    put_u32le(work + 0x6c, render->isp_merge_upper_y);
+    put_u64le(work + 0x78, tile->tiles);
+
+    isp_ctl = 0xc000u |
+        (render->flags & NTASI_KMD_UAPI_RENDER_DBIAS_IS_INT);
+    load_bgobjvals = render->isp_bgobjvals | 0x400u;
+
+    jp1 = work + NTASI_AGX_G13_FRG_JOB_PARAMS1;
+    put_u32le(jp1 + 0x00, tile->utile_config);
+    put_u32le(jp1 + 0x04, 0);
+    put_u64le(jp1 + 0x08, render->bg.rsrc_spec);
+    put_u64le(jp1 + 0x10, render->bg.usc);
+    put_u64le(jp1 + 0x18, render->ppp_multisamplectl);
+    put_u64le(jp1 + 0x20, render->isp_scissor_base);
+    put_u64le(jp1 + 0x28, render->isp_dbias_base);
+    put_u32le(jp1 + 0x30, isp_ctl);
+    put_u32le(jp1 + 0x34, 0);
+    put_u32le(jp1 + 0x38, render->width_px);
+    put_u32le(jp1 + 0x3c, render->height_px);
+    put_u64le(jp1 + 0x40, 0x100000u);
+    put_u64le(jp1 + 0x48, render->isp_zls_pixels);
+    put_u64le(jp1 + 0x50, render->isp_oclqry_base);
+    put_u64le(jp1 + 0x58, render->zls_ctrl);
+    put_u64le(jp1 + 0x60, render->depth.base);
+    put_u64le(jp1 + 0x68, render->depth.base);
+    put_u64le(jp1 + 0x70, render->stencil.base);
+    put_u64le(jp1 + 0x78, render->stencil.base);
+    put_u64le(jp1 + 0x80, render->depth.stride);
+    put_u64le(jp1 + 0x88, render->depth.stride);
+    put_u64le(jp1 + 0x90, render->stencil.stride);
+    put_u64le(jp1 + 0x98, render->stencil.stride);
+    put_u64le(jp1 + 0xa0, render->depth.comp_base);
+    put_u64le(jp1 + 0xa8, render->depth.comp_stride);
+    put_u64le(jp1 + 0xb0, render->depth.comp_base);
+    put_u64le(jp1 + 0xb8, render->depth.comp_stride);
+    put_u64le(jp1 + 0xc0, render->stencil.comp_base);
+    put_u64le(jp1 + 0xc8, render->stencil.comp_stride);
+    put_u64le(jp1 + 0xd0, render->stencil.comp_base);
+    put_u64le(jp1 + 0xd8, render->stencil.comp_stride);
+    put_u64le(jp1 + 0xe0, scene->tilemap_dva);
+    put_u64le(jp1 + 0xe8, scene->layermeta_dva);
+    put_u64le(jp1 + 0xf0, (4u * (uint64_t)tile->rgn_size) << 24);
+    put_u64le(jp1 + 0xf8, scene->heapmeta_dva);
+    put_u64le(jp1 + 0x100, tile->tile_config);
+    put_u64le(jp1 + 0x108, config->aux_fb_dva);
+    put_u64le(jp1 + 0x140, config->usc_exec_base);
+    put_u64le(jp1 + 0x148, UINT64_C(0x8c60));
+    put_u32le(jp1 + 0x150, render->fragment_helper.binary);
+    put_u32le(jp1 + 0x154, 0);
+    put_u64le(jp1 + 0x158, render->fragment_helper.data);
+    put_u64le(jp1 + 0x160, UINT64_C(0x1c));
+    put_u64le(jp1 + 0x168, 0);
+
+    jp2 = work + NTASI_AGX_G13_FRG_JOB_PARAMS2;
+    put_u32le(jp2 + 0x00, render->eot.rsrc_spec);
+    put_u32le(jp2 + 0x04, render->eot.usc);
+    put_u32le(jp2 + 0x08, 0);
+    put_u32le(jp2 + 0x0c, 0);
+    put_u32le(jp2 + 0x10, render->isp_merge_upper_x);
+    put_u32le(jp2 + 0x14, render->isp_merge_upper_y);
+    put_u64le(jp2 + 0x18, 0);
+    put_u16le(jp2 + 0x20, (uint16_t)tile->utiles_per_mtile_y);
+    put_u16le(jp2 + 0x22, (uint16_t)tile->utiles_per_mtile_x);
+    put_u32le(jp2 + 0x24, 0);
+    put_u32le(jp2 + 0x28,
+              ((tile->tiles_y - 1u) << 12) | (tile->tiles_x - 1u));
+    put_u32le(jp2 + 0x2c, tile->blocks_per_utile);
+    put_u32le(jp2 + 0x30, render->isp_bgobjdepth);
+    put_u32le(jp2 + 0x34, load_bgobjvals);
+    put_u32le(jp2 + 0x38, 0);
+    put_u32le(jp2 + 0x3c, 1);
+    put_u32le(jp2 + 0x40, render->fragment_helper.cfg);
+
+    jp3 = work + NTASI_AGX_G13_FRG_JOB_PARAMS3;
+    put_u64le(jp3 + 0x000, render->isp_dbias_base);
+    put_u64le(jp3 + 0x010, render->isp_scissor_base);
+    put_u64le(jp3 + 0x020, render->isp_oclqry_base);
+    put_u64le(jp3 + 0x158, render->partial_bg.rsrc_spec);
+    put_u64le(jp3 + 0x160, render->partial_bg.usc);
+    put_u64le(jp3 + 0x188, render->partial_bg.rsrc_spec);
+    put_u64le(jp3 + 0x190, render->partial_bg.usc);
+    put_u64le(jp3 + 0x198, render->zls_ctrl);
+    /* G13 has no G14 register defaults: unk_290 stays zero. */
+    put_u64le(jp3 + 0x1a0, 0);
+    put_u64le(jp3 + 0x1a8, render->depth.base);
+    put_u64le(jp3 + 0x1b0, render->depth.stride);
+    put_u64le(jp3 + 0x1b8, render->depth.comp_stride);
+    put_u64le(jp3 + 0x1c0, render->depth.base);
+    put_u64le(jp3 + 0x1c8, render->depth.base);
+    put_u64le(jp3 + 0x1d0, render->depth.comp_base);
+    put_u64le(jp3 + 0x1d8, render->stencil.base);
+    put_u64le(jp3 + 0x1e0, render->stencil.stride);
+    put_u64le(jp3 + 0x1e8, render->stencil.comp_stride);
+    put_u64le(jp3 + 0x1f0, render->stencil.base);
+    put_u64le(jp3 + 0x1f8, render->stencil.base);
+    put_u64le(jp3 + 0x200, render->stencil.comp_base);
+    put_u32le(jp3 + 0x218, tile->blocks_per_utile);
+    put_u32le(jp3 + 0x220, isp_ctl);
+    put_u32le(jp3 + 0x228, render->width_px);
+    put_u32le(jp3 + 0x22c, render->height_px);
+    put_u64le(jp3 + 0x230, 0x100000u);
+    put_u64le(jp3 + 0x238, tile->tile_config);
+    put_eot_program(jp3 + 0x248, render->partial_eot.rsrc_spec,
+                    render->partial_eot.usc);
+    put_eot_program(jp3 + 0x268, render->partial_eot.rsrc_spec,
+                    render->partial_eot.usc);
+    put_u32le(jp3 + 0x288, render->isp_bgobjdepth);
+    put_u32le(jp3 + 0x28c, render->isp_bgobjvals);
+    put_u32le(jp3 + 0x290, render->sample_size_B);
+    put_u64le(jp3 + 0x2b0, render->isp_zls_pixels);
+
+    encoder = work + NTASI_AGX_G13_FRG_ENCODER_PARAMS;
+    put_u32le(encoder + 0x14, UINT32_MAX);
+    put_u64le(encoder + 0x18, render->sampler_heap);
+    put_u32le(encoder + 0x20, render->sampler_count);
+    put_u32le(encoder + 0x24, (uint32_t)render->sampler_count + 1u);
+    put_u32le(work + NTASI_AGX_G13_FRG_PROCESS_EMPTY_TILES,
+              (render->flags & NTASI_KMD_UAPI_RENDER_PROCESS_EMPTY_TILES) != 0);
+    put_u32le(work + NTASI_AGX_G13_FRG_NO_CLEAR_PIPELINE_TEXTURES, 1);
+
+    meta = work + NTASI_AGX_G13_FRG_JOB_META;
+    put_u64le(meta + 0x04, config->stamp_dva);
+    put_u64le(meta + 0x0c, config->fw_stamp_dva);
+    put_u32le(meta + 0x14, config->stamp_value);
+    put_u32le(meta + 0x18, config->event_slot);
+    put_u32le(meta + 0x20, config->flush_stamps ? 1u : 0u);
+    put_u32le(meta + 0x28, (uint32_t)config->event_seq);
+
+    put_u64le(work + NTASI_AGX_G13_FRG_UNK_BUF_0 + 0x10u, 1u);
+    put_u64le(work + NTASI_AGX_G13_FRG_TIMESTAMP_POINTERS,
+              config->timestamps_dva + 0x10);
+    put_u64le(work + NTASI_AGX_G13_FRG_TIMESTAMP_POINTERS + 8,
+              config->timestamps_dva + 0x18);
+    put_u64le(work + NTASI_AGX_G13_FRG_USER_TIMESTAMP_POINTERS,
+              config->user_timestamp_start_dva);
+    put_u64le(work + NTASI_AGX_G13_FRG_USER_TIMESTAMP_POINTERS + 8,
+              config->user_timestamp_end_dva);
+    work[NTASI_AGX_G13_FRG_CLIENT_SEQUENCE] = (uint8_t)config->queue_id;
+
+    written = put_fragment_microsequence_g13(
+        buffers->microsequence.data, config,
+        config->user_timestamp_start_dva != 0 ||
+            config->user_timestamp_end_dva != 0);
+    return written == micro_size ? NTASI_AGX_RENDER_WORK_OK :
+                                   NTASI_AGX_RENDER_WORK_ERR_ARGUMENT;
+}
+
 int ntasi_agx_g14x_fragment_work_init(
     const struct ntasi_agx_g14x_fragment_config *config,
     const struct ntasi_agx_g14x_fragment_buffers *buffers)
@@ -949,10 +1557,13 @@ int ntasi_agx_g14x_fragment_work_init(
         return NTASI_AGX_RENDER_WORK_ERR_ARGUMENT;
     has_user_timestamps = config->user_timestamp_start_dva != 0 ||
                           config->user_timestamp_end_dva != 0;
-    micro_size = ntasi_agx_g14x_fragment_microsequence_size(has_user_timestamps);
+    micro_size = ntasi_agx_fragment_microsequence_size(
+        config->gpu_generation, has_user_timestamps);
     rc = validate_fragment(config, buffers, micro_size);
     if (rc != NTASI_AGX_RENDER_WORK_OK)
         return rc;
+    if (is_g13(config->gpu_generation))
+        return g13_fragment_work_init(config, buffers, micro_size);
 
     render = config->render;
     scene = config->scene;

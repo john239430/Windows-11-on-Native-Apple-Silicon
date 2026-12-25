@@ -22,6 +22,15 @@
 #define NTASI_AGX_G14X_BUFFER_INFO_UNK_80 0x80u
 #define NTASI_AGX_G14X_BUFFER_INFO_MAX_PAGES 0x84u
 #define NTASI_AGX_G14X_BUFFER_INFO_MAX_PAGES_NOMEMLESS 0x88u
+#define NTASI_AGX_G13_BUFFER_INFO_SHIFT 4u
+
+static inline uint32_t ntasi_agx_buffer_info_offset(uint32_t g14x_offset,
+                                                    uint32_t info_shift)
+{
+    return g14x_offset >= NTASI_AGX_G14X_BUFFER_INFO_PAGE_LIST
+               ? g14x_offset - info_shift
+               : g14x_offset;
+}
 
 enum ntasi_agx_buffer_backing_status {
     NTASI_AGX_BUFFER_BACKING_OK = 0,
@@ -61,6 +70,7 @@ struct ntasi_agx_g14x_buffer_backing_config {
     uint64_t block_control;
     uint64_t counter;
     uint64_t tvb_blocks[NTASI_AGX_QUEUE_MEMORY_INITIAL_TVB_BLOCKS];
+    uint32_t info_shift;
 };
 
 struct ntasi_agx_g14x_buffer_backing_buffers {

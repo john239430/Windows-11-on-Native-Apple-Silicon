@@ -15,7 +15,7 @@ Signature   = "$WINDOWS NT$"
 Class       = ComputeAcceleratorA
 ClassGuid   = {a7c4e812-3ff6-48d2-9f97-c8a7004be10c}
 Provider    = %ProviderName%
-DriverVer   = 12/09/2026,0.2.6.0
+DriverVer   = 12/23/2026,0.2.8.0
 CatalogFile = AppleAne.cat
 PnpLockdown = 1
 
@@ -72,7 +72,7 @@ AddReg       = AppleAneH15_AddReg
 ; DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU (mutually exclusive hardware type attribute)
 HKR,, DXCoreAttributes, %REG_MULTI_SZ%, "{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Neural Engine (H15)"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max ANE (T6031 H15)"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Series ANE (T6030/T6031 H15)"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple H15 RTKit"
 

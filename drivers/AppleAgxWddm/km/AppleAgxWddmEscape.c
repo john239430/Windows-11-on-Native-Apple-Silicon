@@ -117,6 +117,123 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
     payload = (void *)(header + 1);
 
     switch (local.op) {
+    case AGXW_ESC_G13_PRESENT_FB:
+    {
+        typedef NTSTATUS (NTAPI *PFN_MM_COPY_VIRTUAL_MEMORY)(
+            PEPROCESS, PVOID, PEPROCESS, PVOID, SIZE_T, KPROCESSOR_MODE, PSIZE_T);
+        static PFN_MM_COPY_VIRTUAL_MEMORY s_mm_copy_vm = NULL;
+        struct agxw_g13_present_fb req;
+        SIZE_T row_bytes;
+        SIZE_T copied = 0u;
+        NTSTATUS copy_status = STATUS_SUCCESS;
+        LONG64 t0, t1;
+
+        RtlCopyMemory(&req, payload, sizeof(req));
+        AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
+        if (Adapter->Identity.gpu_generation != AGXW_T6000_GPU_GENERATION ||
+            InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) !=
+                AGXW_DISPLAY_SCANOUT_UNAVAILABLE ||
+            Adapter->Display.FrameBuffer.base == NULL ||
+            KeGetCurrentIrql() != PASSIVE_LEVEL ||
+            req.user_va == 0u || req.user_va >= (UINT64_C(1) << 48) ||
+            req.width != Adapter->Display.FrameBuffer.width ||
+            req.height != Adapter->Display.FrameBuffer.height ||
+            req.width == 0u || req.height == 0u) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        row_bytes = (SIZE_T)req.width * 4u;
+        if (req.row_pitch < row_bytes ||
+            Adapter->Display.FrameBuffer.stride < row_bytes) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (s_mm_copy_vm == NULL) {
+            UNICODE_STRING name;
+            RtlInitUnicodeString(&name, L"MmCopyVirtualMemory");
+            s_mm_copy_vm = (PFN_MM_COPY_VIRTUAL_MEMORY)MmGetSystemRoutineAddress(&name);
+        }
+        if (s_mm_copy_vm == NULL) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        t0 = KeQueryPerformanceCounter(NULL).QuadPart;
+        if (req.row_pitch == Adapter->Display.FrameBuffer.stride) {
+            SIZE_T total = (SIZE_T)Adapter->Display.FrameBuffer.stride * (SIZE_T)req.height;
+            copy_status = s_mm_copy_vm(
+                PsGetCurrentProcess(), (PVOID)(ULONG_PTR)req.user_va,
+                PsGetCurrentProcess(), Adapter->Display.FrameBuffer.base,
+                total, KernelMode, &copied);
+            if (NT_SUCCESS(copy_status) && copied != total)
+                copy_status = STATUS_PARTIAL_COPY;
+        } else {
+            for (uint32_t y = 0u; y < req.height; y++) {
+                copy_status = s_mm_copy_vm(
+                    PsGetCurrentProcess(),
+                    (PVOID)(ULONG_PTR)(req.user_va + (uint64_t)y * req.row_pitch),
+                    PsGetCurrentProcess(),
+                    Adapter->Display.FrameBuffer.base +
+                        (SIZE_T)y * Adapter->Display.FrameBuffer.stride,
+                    row_bytes, KernelMode, &copied);
+                if (!NT_SUCCESS(copy_status) || copied != row_bytes) {
+                    if (NT_SUCCESS(copy_status))
+                        copy_status = STATUS_PARTIAL_COPY;
+                    break;
+                }
+            }
+        }
+        t1 = KeQueryPerformanceCounter(NULL).QuadPart;
+        if (!NT_SUCCESS(copy_status)) {
+            AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_IO);
+            return copy_status;
+        }
+        {
+            LONG64 delta = t1 > t0 ? (t1 - t0) : 0;
+            LONG64 prev;
+            (VOID)InterlockedExchangeAdd64(&Adapter->PresentStageMapTicks, delta);
+            (VOID)InterlockedIncrement64(&Adapter->PresentStageMapCount);
+            do {
+                prev = InterlockedCompareExchange64(&Adapter->PresentStageMapMaxTicks, 0, 0);
+                if (delta <= prev)
+                    break;
+            } while (InterlockedCompareExchange64(&Adapter->PresentStageMapMaxTicks, delta, prev) != prev);
+        }
+        (VOID)InterlockedIncrement(&Adapter->DisplayCompatibilityCopyAttemptCount);
+        (VOID)InterlockedIncrement(&Adapter->DisplayCompatibilityCopySuccessCount);
+        (VOID)InterlockedIncrement(&Adapter->G13DirectFbPresentSeq);
+        header->status = 0;
+        return STATUS_SUCCESS;
+    }
+    case AGXW_ESC_G13_PERF:
+    {
+        struct agxw_g13_perf_info out;
+        RtlZeroMemory(&out, sizeof(out));
+        if (!AgxwUsesAgx3Backend(Adapter) && Adapter->InitdataPublished &&
+            Adapter->InitdataAllocationCount > NTASI_AGX_INITDATA_ALLOC_HWDATA_A) {
+            const PAGXW_INITDATA_ALLOCATION rec =
+                &Adapter->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_HWDATA_A];
+            if (rec->Backing.CpuAddress != NULL && rec->Backing.Size >= 0x1d4u) {
+                const uint8_t *base = (const uint8_t *)rec->Backing.CpuAddress;
+                uint32_t bits;
+                uint32_t freq_mhz = 0u;
+                KeMemoryBarrier();
+                out.valid = 1u;
+                out.hwdata_a_size = (uint32_t)rec->Backing.Size;
+                out.max_freq_mhz = Adapter->MeasuredParams.max_frequency_khz / 1000u;
+                RtlCopyMemory(out.head_words, base, sizeof(out.head_words));
+                RtlCopyMemory(&out.temp_c, base + 0x1c4u, sizeof(out.temp_c));
+                RtlCopyMemory(&out.avg_power_mw, base + 0x1c8u, sizeof(out.avg_power_mw));
+                RtlCopyMemory(&out.update_ts, base + 0x1ccu, sizeof(out.update_ts));
+                {
+                    static const uint32_t kT6000FreqMhz[7] = { 0u, 389u, 486u, 648u, 778u, 972u, 1296u };
+                    uint32_t act_ps = out.head_words[0x2cu / 4u];
+                    freq_mhz = act_ps < ARRAYSIZE(kT6000FreqMhz) ? kT6000FreqMhz[act_ps] : 389u;
+                }
+                (void)bits;
+                out.freq_mhz_int = freq_mhz;
+            }
+        }
+        RtlCopyMemory(payload, &out, sizeof(out));
+        AgxwEscapeSetStatus(header, 0);
+        return STATUS_SUCCESS;
+    }
     case AGXW_ESC_QUERY_ALLOCATION:
     {
         struct agxw_allocation_info query;
@@ -167,14 +284,50 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
                 return STATUS_DEVICE_NOT_READY;
             }
             KeMemoryBarrier();
+            if (Adapter->G17Params.gpu_generation == 15u &&
+                Adapter->PhysicalDeviceObject != NULL &&
+                KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                ULONG sf = 1u;
+                if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                           L"AgxwG15SoftFaults", &sf) &&
+                    sf == 0u) {
+                    struct agxw_g17_params_global copy = Adapter->G17Params;
+                    copy.features &= ~AGXW_G17_FEATURE_SOFT_FAULTS;
+                    return AgxwEscapeWriteReply(
+                        header, payload, &copy, sizeof(copy));
+                }
+            }
             return AgxwEscapeWriteReply(
                 header, payload, &Adapter->G17Params,
                 sizeof(Adapter->G17Params));
         }
-        if (!Adapter->MeasuredParamsValid ||
-            required != (uint32_t)sizeof(Adapter->MeasuredParams)) {
+        if (!Adapter->MeasuredParamsValid) {
             AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_NODEV);
             return STATUS_DEVICE_NOT_READY;
+        }
+        if (Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION) {
+            /* The unified-windows UMD requires drm_asahi_params_global with
+             * the 616-byte tail (agx_d3dkmt_core.h); G13 answers that size
+             * with AGX2/legacy values. The first 592 bytes are the measured
+             * block verbatim. */
+            struct agxw_g17_params_global extended;
+
+            if (required != (uint32_t)sizeof(extended)) {
+                AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
+                return STATUS_INVALID_PARAMETER;
+            }
+            RtlZeroMemory(&extended, sizeof(extended));
+            RtlCopyMemory(&extended, &Adapter->MeasuredParams,
+                          sizeof(Adapter->MeasuredParams));
+            extended.usc_generation = 2u;       /* Mesa AGX_ISA_AGX2 */
+            extended.gpu_hal_generation = 0u;   /* DRM_ASAHI_GPU_HAL_LEGACY */
+            KeMemoryBarrier();
+            return AgxwEscapeWriteReply(header, payload, &extended,
+                                        sizeof(extended));
+        }
+        if (required != (uint32_t)sizeof(Adapter->MeasuredParams)) {
+            AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
+            return STATUS_INVALID_PARAMETER;
         }
         KeMemoryBarrier();
         return AgxwEscapeWriteReply(
@@ -193,7 +346,8 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
         NT_ASSERT(required == sizeof(pool));
         if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) == 0 ||
             Adapter->BackingPoolBitmapBuffer == NULL ||
-            Adapter->BackingPoolPageCount != AGXW_BACKING_POOL_V1_PAGE_COUNT) {
+            Adapter->BackingPoolPageCount < AGXW_BACKING_POOL_V1_PAGE_COUNT ||
+            Adapter->BackingPoolPageCount > AGXW_BACKING_POOL_V1_MAX_PAGE_COUNT) {
             AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_NODEV);
             return STATUS_DEVICE_NOT_READY;
         }
@@ -253,7 +407,7 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
         pool.leased_pages = (uint32_t)InterlockedCompareExchange(
             &Adapter->BackingPoolLeasedPages, 0, 0);
         pool.page_size = (uint32_t)AGXW_BACKING_POOL_V1_PAGE_SIZE;
-        pool.total_pages = AGXW_BACKING_POOL_V1_PAGE_COUNT;
+        pool.total_pages = Adapter->BackingPoolPageCount;
         pool.cached_free_pages = cached.free_pages;
         pool.noncached_free_pages = noncached.free_pages;
         pool.noncached_largest_free_run = noncached.largest_free_run;
@@ -281,6 +435,21 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
             return STATUS_INTEGER_OVERFLOW;
         }
         return AgxwEscapeWriteReply(header, payload, &time, sizeof(time));
+    }
+
+    case AGXW_ESC_VIDEO_COMPLETE:
+    {
+        struct agxw_video_complete req;
+
+        NT_ASSERT(required == sizeof(req));
+        RtlCopyMemory(&req, payload, sizeof(req));
+        if (agxw_video_complete_validate(&req) != 0) {
+            AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
+            return STATUS_INVALID_PARAMETER;
+        }
+        AgxwVideoNodeCompleteByTag(Adapter, req.node_ordinal, req.tag);
+        AgxwEscapeSetStatus(header, 0);
+        return STATUS_SUCCESS;
     }
 
     default:

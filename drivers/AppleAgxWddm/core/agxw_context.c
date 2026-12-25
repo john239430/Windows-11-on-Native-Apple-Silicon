@@ -23,7 +23,7 @@ static int agxw_context_description_valid(
     if (description == NULL || description->runtime_context_cookie == 0u ||
         description->vm_id == 0u ||
         description->vm_id > AGXW_VM_MAX_USER_CONTEXTS ||
-        description->node_ordinal != AGXW_NODE_3D ||
+        description->node_ordinal >= AGXW_NODE_COUNT ||
         description->engine_affinity != 1u ||
         description->create_flags != AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG ||
         description->priority > (uint32_t)AGXW_PRIORITY_REALTIME ||
@@ -195,7 +195,8 @@ int agxw_context_create(
      * user TTBR0 is usable. Keep generation-safe context/VM ownership but do
      * not invoke the queue backend or allocate GPU-visible queue backing. */
     if ((description->private_flags &
-         AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK) != 0u) {
+         AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK) != 0u ||
+        description->node_ordinal != AGXW_NODE_3D) {
         slot->backend_cookie = 0u;
         slot->backend_materialized = 0u;
         slot->state = AGXW_CONTEXT_SLOT_LIVE;

@@ -73,8 +73,9 @@ static int validate_plan(const struct ntasi_agx_submit_plan *submit,
         if (command->cmd_type == NTASI_KMD_UAPI_CMD_RENDER) {
             struct ntasi_agx_g14x_render_tile_info tile;
 
-            if (ntasi_agx_g14x_render_tile_info_build(
-                    &command->payload.render, options->measured_clusters,
+            if (ntasi_agx_render_tile_info_build(
+                    options->gpu_generation, &command->payload.render,
+                    options->measured_clusters,
                     options->debug_disable_clustering, &tile) !=
                 NTASI_AGX_RENDER_WORK_OK)
                 return NTASI_AGX_SUBMISSION_MEMORY_ERR_RENDER;
@@ -105,6 +106,7 @@ int ntasi_agx_submission_memory_plan_build(
 
     memset(out, 0, sizeof(*out));
     out->command_count = submit->hardware_command_count;
+    out->gpu_generation = options->gpu_generation;
     tpc_size = options->existing_tpc_size;
     for (uint32_t i = 0; i < submit->hardware_command_count; i++) {
         const struct ntasi_agx_submit_hw_command *command =
@@ -136,12 +138,14 @@ int ntasi_agx_submission_memory_plan_build(
             memory->has_compute_timestamps = has_timestamps;
             rc = add_global(out, command_index, NTASI_AGX_MEMORY_COMPUTE_WORK,
                             NTASI_AGX_HEAP_GPU_RO,
-                            NTASI_AGX_G14X_COMPUTE_WORK_SIZE);
+                            ntasi_agx_compute_work_size(
+                                options->gpu_generation));
             if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK)
                 rc = add_global(
                     out, command_index, NTASI_AGX_MEMORY_COMPUTE_MICROSEQ,
                     NTASI_AGX_HEAP_PRIVATE,
-                    ntasi_agx_g14x_compute_microsequence_size(has_timestamps));
+                    ntasi_agx_compute_microsequence_size(
+                        options->gpu_generation, has_timestamps));
             if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK)
                 rc = add_global(
                     out, command_index, NTASI_AGX_MEMORY_COMPUTE_TIMESTAMPS,
@@ -152,7 +156,8 @@ int ntasi_agx_submission_memory_plan_build(
                             NTASI_AGX_MEMORY_COMPUTE_PREEMPT,
                             NTASI_AGX_VM_MEMORY_GPU_SHARED_RW,
                             NTASI_AGX_MEMORY_LIFETIME_SUBMISSION,
-                            NTASI_AGX_T6020_COMPUTE_PREEMPT_SIZE);
+                            ntasi_agx_compute_preempt_size(
+                                options->gpu_generation));
         } else {
             const struct ntasi_kmd_uapi_cmd_render *render =
                 &command->payload.render;
@@ -160,8 +165,8 @@ int ntasi_agx_submission_memory_plan_build(
             bool fragment_ts = timestamps_any(&render->ts_frag);
             bool emit_init = (options->init_buffer_mask & (UINT64_C(1) << i)) != 0;
 
-            rc = ntasi_agx_g14x_render_tile_info_build(
-                render, options->measured_clusters,
+            rc = ntasi_agx_render_tile_info_build(
+                options->gpu_generation, render, options->measured_clusters,
                 options->debug_disable_clustering, &memory->tile_info);
             if (rc != NTASI_AGX_RENDER_WORK_OK)
                 return NTASI_AGX_SUBMISSION_MEMORY_ERR_RENDER;
@@ -181,21 +186,25 @@ int ntasi_agx_submission_memory_plan_build(
             if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK)
                 rc = add_global(out, command_index, NTASI_AGX_MEMORY_FRAGMENT_WORK,
                                 NTASI_AGX_HEAP_GPU_RO,
-                                NTASI_AGX_G14X_FRAGMENT_WORK_SIZE);
+                                ntasi_agx_fragment_work_size(
+                                    options->gpu_generation));
             if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK)
                 rc = add_global(
                     out, command_index, NTASI_AGX_MEMORY_FRAGMENT_MICROSEQ,
                     NTASI_AGX_HEAP_PRIVATE,
-                    ntasi_agx_g14x_fragment_microsequence_size(fragment_ts));
+                    ntasi_agx_fragment_microsequence_size(
+                        options->gpu_generation, fragment_ts));
             if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK)
                 rc = add_global(out, command_index, NTASI_AGX_MEMORY_VERTEX_WORK,
                                 NTASI_AGX_HEAP_GPU_RO,
-                                NTASI_AGX_G14X_VERTEX_WORK_SIZE);
+                                ntasi_agx_vertex_work_size(
+                                    options->gpu_generation));
             if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK)
                 rc = add_global(
                     out, command_index, NTASI_AGX_MEMORY_VERTEX_MICROSEQ,
                     NTASI_AGX_HEAP_PRIVATE,
-                    ntasi_agx_g14x_vertex_microsequence_size(vertex_ts));
+                    ntasi_agx_vertex_microsequence_size(
+                        options->gpu_generation, vertex_ts));
             if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK && emit_init)
                 rc = add_global(out, command_index, NTASI_AGX_MEMORY_INIT_BUFFER,
                                 NTASI_AGX_HEAP_PRIVATE,
@@ -204,7 +213,8 @@ int ntasi_agx_submission_memory_plan_build(
                 rc = add_global(out, command_index, NTASI_AGX_MEMORY_SCENE,
                                 NTASI_AGX_HEAP_SHARED,
                                 NTASI_AGX_G14X_SCENE_SIZE);
-            if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK)
+            if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK &&
+                options->gpu_generation != NTASI_AGX_GPU_GENERATION_G13)
                 rc = add_global(out, command_index, NTASI_AGX_MEMORY_CONTROL_WORD,
                                 NTASI_AGX_HEAP_GPU_SHARED, sizeof(uint32_t));
 
@@ -227,7 +237,9 @@ int ntasi_agx_submission_memory_plan_build(
                 rc = add_vm(out, command_index, NTASI_AGX_MEMORY_RENDER_PREEMPT,
                             NTASI_AGX_VM_MEMORY_GPU_SHARED_RW,
                             NTASI_AGX_MEMORY_LIFETIME_SUBMISSION,
-                            NTASI_AGX_T6020_RENDER_PREEMPT_SIZE);
+                            ntasi_agx_render_preempt_size(
+                                options->gpu_generation,
+                                options->measured_clusters));
             if (rc == NTASI_AGX_SUBMISSION_MEMORY_OK &&
                 memory->tile_info.tpc_allocation_size > tpc_size) {
                 /* A larger TPC is shared by every later Scene. Allocate the

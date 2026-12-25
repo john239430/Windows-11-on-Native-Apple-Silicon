@@ -636,6 +636,20 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
         if (wait == STATUS_WAIT_0)
             break;
 
+        if (device->Backend != NULL &&
+            InterlockedExchange(&device->Direct.BgRestartPending, 0) != 0) {
+            (VOID)KeWaitForSingleObject(&device->RestartLock, Executive,
+                                        KernelMode, FALSE, NULL);
+            if (!device->Streaming && device->CapturePin == NULL &&
+                (device->Direct.NeedColdRestart ||
+                 device->SharedSurfaceCount > 100u ||
+                 device->Telemetry.CommandTimeouts > 0u)) {
+                (VOID)AppleIspDirectColdRestart(device);
+            }
+            (VOID)KeReleaseMutex(&device->RestartLock, FALSE);
+            continue;
+        }
+
         device->Telemetry.ServiceTicks++;
         if (device->IsT8152)
             AppleIspT8152ServiceChannels(device);
@@ -789,6 +803,53 @@ typedef enum _NTASI_ISP_DELIVERY {
     NtasiIspNoClientBuffer  /* the KS side is empty */
 } NTASI_ISP_DELIVERY;
 
+static FORCEINLINE UCHAR AppleIspClampByte(_In_ LONG Value)
+{
+    if (Value < 0)
+        return 0u;
+    if (Value > 255)
+        return 255u;
+    return (UCHAR)Value;
+}
+
+/* Pure-integer BT.601 NV12 -> top-down BGRA32 (MEDIASUBTYPE_RGB32) conversion. */
+static VOID AppleIspConvertNv12ToBgra32(_In_reads_bytes_(Stride * Height * 3 / 2) const UCHAR *SrcNv12,
+                                        _Out_writes_bytes_(Width * Height * 4) UCHAR *DstBgra,
+                                        _In_ ULONG Width,
+                                        _In_ ULONG Height,
+                                        _In_ ULONG Stride)
+{
+    const UCHAR *yPlane = SrcNv12;
+    const UCHAR *uvPlane = SrcNv12 + (SIZE_T)Stride * Height;
+    ULONG y, x;
+
+    for (y = 0; y < Height; y++) {
+        const UCHAR *yRow = yPlane + (SIZE_T)y * Stride;
+        const UCHAR *uvRow = uvPlane + (SIZE_T)(y >> 1) * Stride;
+        UCHAR *dstRow = DstBgra + (SIZE_T)y * Width * 4u;
+
+        for (x = 0; x + 1u < Width; x += 2u) {
+            LONG d = (LONG)uvRow[x] - 128;
+            LONG e = (LONG)uvRow[x + 1u] - 128;
+            LONG rAdd = 409 * e + 128;
+            LONG gAdd = -100 * d - 208 * e + 128;
+            LONG bAdd = 516 * d + 128;
+
+            LONG c0 = 298 * ((LONG)yRow[x] - 16);
+            dstRow[x * 4u + 0u] = AppleIspClampByte((c0 + bAdd) >> 8);
+            dstRow[x * 4u + 1u] = AppleIspClampByte((c0 + gAdd) >> 8);
+            dstRow[x * 4u + 2u] = AppleIspClampByte((c0 + rAdd) >> 8);
+            dstRow[x * 4u + 3u] = 0xFFu;
+
+            LONG c1 = 298 * ((LONG)yRow[x + 1u] - 16);
+            dstRow[x * 4u + 4u] = AppleIspClampByte((c1 + bAdd) >> 8);
+            dstRow[x * 4u + 5u] = AppleIspClampByte((c1 + gAdd) >> 8);
+            dstRow[x * 4u + 6u] = AppleIspClampByte((c1 + rAdd) >> 8);
+            dstRow[x * 4u + 7u] = 0xFFu;
+        }
+    }
+}
+
 /* One ready frame into one client buffer. */
 static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
                                                   _Inout_ PNTASI_ISP_DEVICE Device)
@@ -796,7 +857,10 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
     PKSSTREAM_POINTER leading;
     PKSSTREAM_HEADER header;
     const NTASI_ISP_SURFACE *surface;
-    ULONG frameBytes = Device->Geometry.total_size;
+    ULONG nv12Bytes = Device->Geometry.total_size;
+    ULONG frameBytes = Device->OutputRgb32
+                           ? (Device->Geometry.width * Device->Geometry.height * 4u)
+                           : nv12Bytes;
     ULONG slot;
     KIRQL irql;
 
@@ -817,7 +881,7 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
 
     if (leading->OffsetOut.Data == NULL ||
         leading->OffsetOut.Remaining < frameBytes ||
-        surface->Virtual == NULL || surface->Size < frameBytes) {
+        surface->Virtual == NULL || surface->Size < nv12Bytes) {
         /*
          * A client buffer too small for the negotiated format.  Do not
          * part-fill it: a half-copied NV12 frame looks like a driver bug in
@@ -838,7 +902,15 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
         return NtasiIspDelivered;
     }
 
-    RtlCopyMemory(leading->OffsetOut.Data, surface->Virtual, frameBytes);
+    if (Device->OutputRgb32) {
+        AppleIspConvertNv12ToBgra32((const UCHAR *)surface->Virtual,
+                                    (UCHAR *)leading->OffsetOut.Data,
+                                    Device->Geometry.width,
+                                    Device->Geometry.height,
+                                    Device->Geometry.stride[0]);
+    } else {
+        RtlCopyMemory(leading->OffsetOut.Data, surface->Virtual, nv12Bytes);
+    }
 
     /*
      * Pure-C COM vtable mirror of IKsReferenceClock (ks.h:3967) so we can

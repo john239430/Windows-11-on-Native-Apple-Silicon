@@ -442,6 +442,37 @@ AppleSmcBatteryEvtDeviceAdd(
     return STATUS_SUCCESS;
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kBattGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleSmcBatteryDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_SMC_BATTERY_CONTEXT context = (PAPPLE_SMC_BATTERY_CONTEXT)Context;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kBattGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+    if (off == 0 && prev != 0 && context->PollRunning)
+        KeSetEvent(&context->PollWake, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleSmcBatteryEvtPrepareHardware(
     WDFDEVICE Device,
@@ -486,6 +517,17 @@ AppleSmcBatteryEvtPrepareHardware(
             (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
         AppleSmcBatteryPublishTelemetry(context);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    if (context->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kBattGuidConsoleDisplayState,
+                AppleSmcBatteryDisplayStateCallback,
+                context,
+                &context->DisplayStateHandle))) {
+            context->DisplayStateHandle = NULL;
+        }
     }
 
     context->StartTelemetry.prepare_hardware_status = (int32_t)STATUS_SUCCESS;
@@ -657,6 +699,10 @@ AppleSmcBatteryEvtSelfManagedIoCleanup(
 
     PAGED_CODE();
 
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
     AppleSmcBatteryStopPolling(context);
     AppleSmcBatteryLinkClose(&context->Link);
     if (context->ClassHandle != NULL) {
@@ -1033,6 +1079,9 @@ AppleSmcBatteryPollThread(
 
         intervalMs = ntasi_smc_battery_poll_interval_ms(
             &snapshot, publishable != FALSE);
+        if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0 &&
+            intervalMs < 30000u)
+            intervalMs = 30000u;
 
         /* Relative timeout, 100 ns units. */
         timeout.QuadPart = -((LONGLONG)intervalMs * 10000);

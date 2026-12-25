@@ -10,9 +10,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 HERE = pathlib.Path(__file__).resolve().parent
 # Key/RXC path: 49 = AciGetPrivacyConfig, 51 = AciRxClassifierManagement,
 # 196608 = AciSetMasterKey, 458801 = AciGetPrivacyConfig (0x70000-prefixed form).
-# Linux reference (centauri_wifi.c): 20 = link status, 131094 (0x20016) = roam
-# scan off after a join, 720897 (0xb0001) = statistics.
-KNOWN_COMMANDS = {0, 1, 2, 6, 7, 9, 20, 43, 49, 51, 52, 65551, 65537, 131072, 131073,
+# Linux reference (centauri_wifi.c / t6050/centauri_wifi.c): 9 = setCountryCode,
+# 10 = getCountryCode, 19 = getChannelList, 20 = link status,
+# 131094 (0x20016) = roam scan off after a join, 720897 (0xb0001) = statistics.
+KNOWN_COMMANDS = {0, 1, 2, 6, 7, 9, 10, 19, 20, 43, 49, 51, 52, 65551, 65537, 131072, 131073,
                   131094, 196608, 458801, 720897}
 # FAILURE-MODES.md entries that no offline scenario can show; the reason for
 # each is given here. Every other entry must have at least one passing check.
@@ -142,13 +143,15 @@ def main():
     ]
     rig = [HERE / n for n in ("start.S", "native-radio.c", "native-common.c", "native-os.cpp", "native-replay.cpp")]
     production = [driver / "AppleCentauriWifi" / n for n in
-                  ("AppleCentauriWifi.c", "CentauriWifiCx.cpp", "CentauriWifiWdi.cpp", "CentauriWifiScanTlv.cpp")]
+                  ("AppleCentauriWifi.c", "CentauriWifiCx.cpp", "CentauriWifiWdi.cpp", "CentauriWifiScanTlv.cpp")] + [
+                  driver / "AppleWifiCommon/WifiCountry.c"]
     included = [driver / "AppleCentauriWifi/CentauriWifiRadio.c", driver / "AppleCentauriCommon/Centauri.c"]
     wifi = driver / "AppleCentauriWifi"
     bound = (set(rig + production + included + [pathlib.Path(__file__).resolve(), HERE / "native.h",
                                                 HERE / "FAILURE-MODES.md"])
              | set(wifi.glob("*.c")) | set(wifi.glob("*.h")) | set(wifi.glob("*.cpp"))
-             | set((driver / "AppleCentauriCommon").glob("*.h")))
+             | set((driver / "AppleCentauriCommon").glob("*.h"))
+             | set((driver / "AppleWifiCommon").glob("WifiCountry*.[ch]")))
 
     def label(p):
         p = pathlib.Path(p)
@@ -230,7 +233,7 @@ def main():
             image[va: va + rs] = b[ra: ra + rs]
         raw = out / "replay.bin"
         raw.write_bytes(image)
-        cmd = [qemu, "-machine", "virt", "-cpu", "cortex-a72", "-accel", "tcg", "-m", "256M", "-display", "none",
+        cmd = [qemu, "-machine", "virt", "-cpu", "cortex-a72", "-accel", "tcg", "-m", "256M", "-display", "none", "-nic", "none",
                "-monitor", "none", "-serial", "stdio", "-semihosting-config", "enable=on,target=native",
                "-device", f"loader,file={raw},addr={base},force-raw=on", "-device", f"loader,addr={entry},cpu-num=0"]
         report["commands"].append([str(x) for x in cmd])

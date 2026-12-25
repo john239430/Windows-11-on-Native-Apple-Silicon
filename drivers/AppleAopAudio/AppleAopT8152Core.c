@@ -567,6 +567,29 @@ int ntasi_t8152_build_amp_init_script(const struct ntasi_t8152_amp_init_params *
                                       struct ntasi_tas2764_write *out,
                                       size_t capacity, size_t *out_count)
 {
+    struct ntasi_t8152_amp_script_opts opts;
+
+    if (params == NULL || out == NULL || out_count == NULL)
+        return NTASI_TAS2764_ERR_ARGUMENT;
+    if (params->amp_index >= NTASI_T8152_AMP_COUNT)
+        return NTASI_TAS2764_ERR_ARGUMENT;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.amp = &ntasi_t8152_j804_amps[params->amp_index];
+    opts.default_tx_zd = ntasi_t8152_j804_default_tx_zd[params->amp_index];
+    opts.dc_blk0 = (opts.amp->kind == NTASI_TAS2764_TWEETER)
+                       ? (uint8_t)NTASI_TAS2764_HPF_800HZ
+                       : (uint8_t)NTASI_TAS2764_HPF_2HZ;
+    opts.dc_blk1 = NTASI_T8152_DC_BLK1_VALUE;
+    opts.fixed_ratio = false;
+    return ntasi_t8152_build_amp_init_script_ex(&opts, params, out, capacity, out_count);
+}
+
+int ntasi_t8152_build_amp_init_script_ex(const struct ntasi_t8152_amp_script_opts *opts,
+                                         const struct ntasi_t8152_amp_init_params *params,
+                                         struct ntasi_tas2764_write *out,
+                                         size_t capacity, size_t *out_count)
+{
     const struct ntasi_tas2764_amp_desc *amp;
     const uint8_t *bop;
     const uint8_t *zd;
@@ -577,24 +600,24 @@ int ntasi_t8152_build_amp_init_script(const struct ntasi_t8152_amp_init_params *
     uint8_t chnl0;
     uint8_t dvc;
     uint8_t dc_blk0;
+    uint8_t tdm_cfg0;
     uint8_t tdm_cfg3;
     int rc;
 
-    if (params == NULL || out == NULL || out_count == NULL)
-        return NTASI_TAS2764_ERR_ARGUMENT;
-    if (params->amp_index >= NTASI_T8152_AMP_COUNT)
+    if (opts == NULL || opts->amp == NULL || opts->default_tx_zd == NULL ||
+        params == NULL || out == NULL || out_count == NULL)
         return NTASI_TAS2764_ERR_ARGUMENT;
 
-    amp = &ntasi_t8152_j804_amps[params->amp_index];
+    amp = opts->amp;
     bop = (params->bop_config != NULL) ? params->bop_config : ntasi_tas2764_bop_presets;
-    zd = (params->tx_zd != NULL) ? params->tx_zd
-                                 : ntasi_t8152_j804_default_tx_zd[params->amp_index];
+    zd = (params->tx_zd != NULL) ? params->tx_zd : opts->default_tx_zd;
 
     chnl0 = ntasi_tas2764_chnl0_value(0u, params->amp_gain);
     dvc = ntasi_tas2764_clamp_dvc(params->dvc);
-    dc_blk0 = (amp->kind == NTASI_TAS2764_TWEETER)
-                  ? (uint8_t)NTASI_TAS2764_HPF_800HZ
-                  : (uint8_t)NTASI_TAS2764_HPF_2HZ;
+    dc_blk0 = opts->dc_blk0;
+    tdm_cfg0 = (uint8_t)(NTASI_TAS2764_TDM_CFG0_44_1_48KHZ | NTASI_TAS2764_TDM_CFG0_SMP_48KHZ);
+    if (opts->fixed_ratio)
+        tdm_cfg0 = (uint8_t)(tdm_cfg0 | NTASI_T8152_TDM_CFG0_FIXED_RATIO);
     tdm_cfg3 = (uint8_t)(((uint32_t)amp->tdm_slot << 4) | ((uint32_t)amp->tdm_slot & 0x0Fu));
 
     /* 1. Page 0 + SW_RST (caller inserts 2 ms delay after SW_RST write). */
@@ -684,7 +707,7 @@ int ntasi_t8152_build_amp_init_script(const struct ntasi_t8152_amp_init_params *
                   0u, NTASI_TAS2764_REG_DC_BLK0, dc_blk0);
     if (rc != NTASI_TAS2764_OK) return rc;
     rc = amp_emit(tmp, NTASI_T8152_AMP_MAX_INIT_WRITES, &n,
-                  0u, NTASI_TAS2764_REG_DC_BLK1, NTASI_T8152_DC_BLK1_VALUE);
+                  0u, NTASI_TAS2764_REG_DC_BLK1, opts->dc_blk1);
     if (rc != NTASI_TAS2764_OK) return rc;
 
     /* 10. OCE retry enable. */
@@ -704,10 +727,14 @@ int ntasi_t8152_build_amp_init_script(const struct ntasi_t8152_amp_init_params *
                   0u, NTASI_TAS2764_REG_TDM_CFG4, NTASI_T8152_TDM_CFG4_VALUE);
     if (rc != NTASI_TAS2764_OK) return rc;
     /* TDM_CFG0: 48 kHz, FRAME_START=0 (0x08). */
+    /* Fixed BCLK/FS ratio (CLK_CFG) before TDM_CFG0 selects it, as Linux does. */
+    if (opts->fixed_ratio) {
+        rc = amp_emit(tmp, NTASI_T8152_AMP_MAX_INIT_WRITES, &n,
+                      0u, NTASI_T8152_TAS2764_REG_CLK_CFG, opts->clk_cfg);
+        if (rc != NTASI_TAS2764_OK) return rc;
+    }
     rc = amp_emit(tmp, NTASI_T8152_AMP_MAX_INIT_WRITES, &n,
-                  0u, NTASI_TAS2764_REG_TDM_CFG0,
-                  (uint8_t)(NTASI_TAS2764_TDM_CFG0_44_1_48KHZ |
-                            NTASI_TAS2764_TDM_CFG0_SMP_48KHZ));
+                  0u, NTASI_TAS2764_REG_TDM_CFG0, tdm_cfg0);
     if (rc != NTASI_TAS2764_OK) return rc;
     /* TDM_CFG3: per-amp slot 0..5. */
     rc = amp_emit(tmp, NTASI_T8152_AMP_MAX_INIT_WRITES, &n,
@@ -1394,6 +1421,21 @@ static int32_t read_pcm_sample_s32(const uint8_t *src, size_t sample_idx, uint32
     return 0;
 }
 
+/*
+ * The AOP-run serializers take S24_LE: a 24-bit sample in the LOW three bytes
+ * of each 32-bit word (Linux t8152_aop_audio.rs FORMATS, for the T8142, T6050
+ * and T8152 configurations alike). An MSB-aligned word puts the sample's low
+ * bits on the wire as its top bits: wideband, near-full-scale noise from any
+ * non-silent input (J813 0.1.342.861: the speaker sense measured ~58 mV rms
+ * of noise at the -40 dB ceiling while the render was quiet). Emit the
+ * sample's top 24 bits, sign-extended. If a serializer were MSB-aligned
+ * after all, this reads 48 dB quiet, never loud.
+ */
+static int32_t s32_to_s24_word(int32_t v)
+{
+    return v >> 8; /* arithmetic: sign-extended S24 in the low 24 bits */
+}
+
 void ntasi_t8152_convert_to_cout_frames(const uint8_t *src, int32_t *dst_2ch_s32,
                                         size_t frames, uint32_t src_bits)
 {
@@ -1402,15 +1444,18 @@ void ntasi_t8152_convert_to_cout_frames(const uint8_t *src, int32_t *dst_2ch_s32
     if (src == NULL || dst_2ch_s32 == NULL || frames == 0u)
         return;
 
-    if (src_bits == 32u) {
-        memcpy(dst_2ch_s32, src, frames * 2u * sizeof(int32_t));
-        return;
-    }
-
     for (f = 0u; f < frames; f++) {
-        dst_2ch_s32[f * 2u + 0u] = read_pcm_sample_s32(src, f * 2u + 0u, src_bits);
-        dst_2ch_s32[f * 2u + 1u] = read_pcm_sample_s32(src, f * 2u + 1u, src_bits);
+        dst_2ch_s32[f * 2u + 0u] =
+            s32_to_s24_word(read_pcm_sample_s32(src, f * 2u + 0u, src_bits));
+        dst_2ch_s32[f * 2u + 1u] =
+            s32_to_s24_word(read_pcm_sample_s32(src, f * 2u + 1u, src_bits));
     }
+}
+
+int32_t ntasi_t8152_s24_word_value(int32_t word)
+{
+    /* What the serializer sends: the low 24 bits, sign-extended. */
+    return (int32_t)((uint32_t)word << 8) >> 8;
 }
 
 void ntasi_t8152_convert_to_spkr_frames(const uint8_t *src, int32_t *dst_6ch_s32,
@@ -1422,8 +1467,8 @@ void ntasi_t8152_convert_to_spkr_frames(const uint8_t *src, int32_t *dst_6ch_s32
         return;
 
     for (f = 0u; f < frames; f++) {
-        int32_t left = read_pcm_sample_s32(src, f * 2u + 0u, src_bits);
-        int32_t right = read_pcm_sample_s32(src, f * 2u + 1u, src_bits);
+        int32_t left = s32_to_s24_word(read_pcm_sample_s32(src, f * 2u + 0u, src_bits));
+        int32_t right = s32_to_s24_word(read_pcm_sample_s32(src, f * 2u + 1u, src_bits));
         size_t base = f * 6u;
 
         /* J804 TDM slot order: LW1(0), RW1(1), LW2(2), RW2(3), LT(4), RT(5). */
@@ -1460,4 +1505,37 @@ ntasi_t8152_render_packet_verdict(uint32_t current_packet, uint32_t packet_count
     if ((uint32_t)delta >= packet_count)
         return NTASI_T8152_RPACKET_OVERRUN;
     return NTASI_T8152_RPACKET_OK;
+}
+
+uint32_t ntasi_t8152_render_next_chunk(const struct ntasi_t8152_render_cursor *c,
+                                       uint32_t max_frames, bool *silence)
+{
+    uint32_t in_packet;
+    uint32_t avail;
+    uint32_t frames;
+
+    if (silence != NULL)
+        *silence = false;
+    if (c == NULL || silence == NULL || c->packet_count == 0u || c->packet_size == 0u ||
+        c->frame_bytes == 0u || (c->packet_size % c->frame_bytes) != 0u)
+        return 0u;
+
+    in_packet = c->byte_offset % c->packet_size;
+    avail = c->packet_size - in_packet;
+
+    if (c->eos_seen) {
+        int32_t past = (int32_t)(c->current_packet - c->eos_packet);
+        if (past > 0)
+            return 0u;                       /* the stream has ended */
+        if (past == 0)
+            avail = (in_packet < c->eos_length) ? (c->eos_length - in_packet) : 0u;
+    }
+
+    /* Packet mode and this packet not released yet: play silence, keep time. */
+    if (c->client_packet_valid &&
+        (int32_t)(c->current_packet - c->last_client_packet) > 0)
+        *silence = true;
+
+    frames = avail / c->frame_bytes;
+    return (frames < max_frames) ? frames : max_frames;
 }

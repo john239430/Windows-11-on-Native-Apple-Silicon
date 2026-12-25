@@ -16,6 +16,7 @@ build_and_run() {
         "$root/AppleDockChannel.c" \
         "$root/AppleKeyboardFn.c" \
         "$root/AppleMtpStream.c" \
+        "$root/AppleMtpScmTransport.c" \
         "$root/AppleMtpProtocol.c" \
         "$root/AppleMtpBootstrap.c" \
         "$root/AppleMtpHid.c" \

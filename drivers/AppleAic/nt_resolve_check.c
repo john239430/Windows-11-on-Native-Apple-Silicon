@@ -77,6 +77,15 @@ static const struct known_build kKnownBuilds[] = {
         0x004b3500u, 0x004b3ef4u,
         0x004b4440u, 0x004b3f48u,
     },
+    {
+        "26100.10248 (Windows Update, J514s)",
+        0x36ebf1cfu, 0x00b29c26u,
+        0x0049daa0u, 0x0049de90u, 0x00c03c54u,
+        0x0039e6d0u, 0x00259710u,
+        0x00482978u, 0x00ab12bcu,
+        0x004b18a0u, 0x004b2294u,
+        0x004b27e0u, 0x004b22e8u,
+    },
 };
 
 static int gFailures;

@@ -135,6 +135,7 @@ AgxkmdPowerUp(PAGXKMD_DEVICE_CONTEXT Dev)
     io.read = AgxkmdPmgrRead;
     io.write = AgxkmdPmgrWrite;
     io.stall_us = AgxkmdPmgrStall;
+    io.flags = 0u;
     return AgxkmdPmgrStatus(apple_pmgr_gpu_power_up_traced(
         &io, &Dev->GpuPower, &Dev->GpuPowerTrace));
 }
@@ -150,6 +151,7 @@ AgxkmdPowerEnableAuto(PAGXKMD_DEVICE_CONTEXT Dev)
     io.read = AgxkmdPmgrRead;
     io.write = AgxkmdPmgrWrite;
     io.stall_us = AgxkmdPmgrStall;
+    io.flags = 0u;
     return AgxkmdPmgrStatus(
         apple_pmgr_gpu_enable_auto(&io, &Dev->GpuPower));
 }
@@ -181,6 +183,7 @@ AgxkmdPowerDown(PAGXKMD_DEVICE_CONTEXT Dev)
     io.read = AgxkmdPmgrRead;
     io.write = AgxkmdPmgrWrite;
     io.stall_us = AgxkmdPmgrStall;
+    io.flags = 0u;
     return AgxkmdPmgrStatus(
         apple_pmgr_gpu_power_down(&io, &Dev->GpuPower));
 }

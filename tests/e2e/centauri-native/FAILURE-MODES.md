@@ -151,10 +151,9 @@ passes), Authorized (keys installed and port opened), Disconnecting.
 - H2. Advertising something not built (management frame protection, fast
   transition, SAE) so Windows picks a path the driver cannot finish.
   RSNA (802.1X)/CCMP is advertised with WifiEnterprise (default 1): it uses
-  the same keyless join and Windows-run handshake as RSNA-PSK. Known
-  gap: open/none is advertised but open joins are not built (refused with
-  STATUS_NOT_SUPPORTED), so Windows lists open networks and fails to join
-  them; the run shows only that the refusal is clean.
+  the same keyless join and Windows-run handshake as RSNA-PSK. Open
+  networks are a separate join case that installs no key. It has not been
+  tried on hardware.
 
 ## I. Receipts
 

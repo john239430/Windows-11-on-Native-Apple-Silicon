@@ -340,9 +340,18 @@ uint32_t asi_disp_swap_quiesce(struct asi_disp_swap_tracker *tracker,
 bool asi_disp_swap_presents_closed(
     const struct asi_disp_swap_tracker *tracker);
 
+/* A latched surface alone needs no further completion polling. */
+bool asi_disp_swap_has_pending(const struct asi_disp_swap_tracker *tracker);
+
 /* True while any nonterminal swap or non-retired external surface still owns
  * physical pages. A NULL tracker fails closed. */
 bool asi_disp_swap_has_live_ownership(
+    const struct asi_disp_swap_tracker *tracker);
+
+/* True while any nonterminal swap with an external surface token (!= 0) or
+ * any non-retired external surface still owns physical pages. Inherited-only
+ * boot swaps (token == 0) do not count. A NULL tracker fails closed. */
+bool asi_disp_swap_has_external_ownership(
     const struct asi_disp_swap_tracker *tracker);
 
 /* Fail closed when firmware has opened a transaction that the host cannot

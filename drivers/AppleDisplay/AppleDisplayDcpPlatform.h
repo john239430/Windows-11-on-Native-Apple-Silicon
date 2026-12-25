@@ -45,7 +45,8 @@ NTSTATUS AppleDisplayDcpPlatformRelease(
 NTSTATUS AppleDisplayDcpPlatformAdoptInheritedFramebuffer(
     _Inout_ PAPPLE_DISPLAY_DCP_PLATFORM Platform,
     _In_ PHYSICAL_ADDRESS PhysicalAddress, _In_ SIZE_T Length,
-    _In_ uint32_t Stride, _In_ uint32_t Width, _In_ uint32_t Height);
+    _In_ uint32_t Stride, _In_ uint32_t Width, _In_ uint32_t Height,
+    _Out_opt_ PHYSICAL_ADDRESS *OutResolvedPhysicalAddress);
 NTSTATUS AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
     _In_ PAPPLE_DISPLAY_DCP_PLATFORM Platform, _In_ uint64_t MinimumLength,
     _Out_ PHYSICAL_ADDRESS *PhysicalAddress, _Out_ uint64_t *DeviceAddress,

@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * obs-aurora-ave.c - Native OBS Studio (33.x ARM64) hardware video encoder
- * plugin backed by AppleAve.sys (Apple M5 / T8142 AVE hardware).
+ * plugin backed by AppleAve.sys (Apple Silicon AVE hardware).
  *
  * Registers:
- *   - aurora_ave_h264 ("Apple M5 Hardware H.264 (AVE)")
- *   - aurora_ave_hevc ("Apple M5 Hardware HEVC (AVE)")
+ *   - aurora_ave_h264 ("Apple Silicon Hardware H.264 Encoder")
+ *   - aurora_ave_hevc ("Apple Silicon Hardware HEVC Encoder")
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -237,13 +237,13 @@ static bool ave_ensure_pkt_buf(struct ave_obs_enc *ctx, size_t need)
 static const char *ave_h264_get_name(void *type_data)
 {
     (void)type_data;
-    return "Apple M5 Hardware H.264 (AVE)";
+    return "Apple Silicon Hardware H.264 Encoder";
 }
 
 static const char *ave_hevc_get_name(void *type_data)
 {
     (void)type_data;
-    return "Apple M5 Hardware HEVC (AVE)";
+    return "Apple Silicon Hardware HEVC Encoder";
 }
 
 static void ave_get_defaults_common(obs_data_t *settings, bool is_hevc)
@@ -419,7 +419,7 @@ static void *ave_create_common(obs_data_t *settings, obs_encoder_t *encoder, uin
         }
     }
 
-    blog(LOG_INFO, "[obs-aurora-ave] Opened M5 AVE %s session: %ux%u @ %u/%u fps, rc=%s, bitrate=%u kbps, gop=%u, stride=%u, extradata=%zuB",
+    blog(LOG_INFO, "[obs-aurora-ave] Opened Apple Silicon AVE %s session: %ux%u @ %u/%u fps, rc=%s, bitrate=%u kbps, gop=%u, stride=%u, extradata=%zuB",
          codec == APPLE_AVE_CODEC_HEVC ? "HEVC" : "H.264",
          ctx->width, ctx->height, ctx->fps_num, ctx->fps_den,
          rc_str ? rc_str : "CBR", ctx->bitrate_bps / 1000u, gop,
@@ -447,7 +447,7 @@ static void ave_destroy(void *data)
         double avg_us = (double)ctx->total_hw_us / (double)ctx->frames_encoded;
         double hw_fps = (ctx->total_hw_us > 0)
             ? ((double)ctx->frames_encoded * 1e6 / (double)ctx->total_hw_us) : 0.0;
-        blog(LOG_INFO, "[obs-aurora-ave] Closing M5 AVE %s session: encoded=%llu frames, avg_hw=%.1f us (%.1f HW FPS)",
+        blog(LOG_INFO, "[obs-aurora-ave] Closing Apple Silicon AVE %s session: encoded=%llu frames, avg_hw=%.1f us (%.1f HW FPS)",
              ctx->codec == APPLE_AVE_CODEC_HEVC ? "HEVC" : "H.264",
              (unsigned long long)ctx->frames_encoded, avg_us, hw_fps);
     }
@@ -631,12 +631,12 @@ __declspec(dllexport) uint32_t obs_module_ver(void)
 
 __declspec(dllexport) const char *obs_module_name(void)
 {
-    return "Apple M5 AVE Hardware Encoder";
+    return "Apple Silicon AVE Hardware Encoder";
 }
 
 __declspec(dllexport) const char *obs_module_description(void)
 {
-    return "Hardware H.264 and HEVC video encoder backed by Apple M5 AVE (AppleAve.sys)";
+    return "Hardware H.264 and HEVC video encoder backed by Apple Silicon AVE (AppleAve.sys)";
 }
 
 __declspec(dllexport) const char *obs_module_author(void)
@@ -648,16 +648,16 @@ __declspec(dllexport) bool obs_module_load(void)
 {
     uint32_t caps = 0;
     if (!ave_probe_caps(&caps)) {
-        blog(LOG_WARNING, "[obs-aurora-ave] \\\\.\\AppleAve not ready; skipping M5 AVE encoders");
+        blog(LOG_WARNING, "[obs-aurora-ave] \\\\.\\AppleAve not ready; skipping Apple Silicon AVE encoders");
         return true;
     }
     if (caps & APPLE_AVE_CAP_H264) {
         obs_register_encoder_s(&g_ave_h264_info, sizeof(g_ave_h264_info));
-        blog(LOG_INFO, "[obs-aurora-ave] Registered encoder: aurora_ave_h264 (Apple M5 Hardware H.264)");
+        blog(LOG_INFO, "[obs-aurora-ave] Registered encoder: aurora_ave_h264 (Apple Silicon Hardware H.264 Encoder)");
     }
     if (caps & APPLE_AVE_CAP_HEVC) {
         obs_register_encoder_s(&g_ave_hevc_info, sizeof(g_ave_hevc_info));
-        blog(LOG_INFO, "[obs-aurora-ave] Registered encoder: aurora_ave_hevc (Apple M5 Hardware HEVC)");
+        blog(LOG_INFO, "[obs-aurora-ave] Registered encoder: aurora_ave_hevc (Apple Silicon Hardware HEVC Encoder)");
     }
     return true;
 }

@@ -186,6 +186,12 @@ struct agxw_submit_owner_storage {
 struct agxw_submit_resolution_scratch {
     struct agxw_submit_resolution_storage resolution;
     struct agxw_submit_owner_storage *owner_storage;
+    uint8_t cached_valid;
+    uint32_t cached_count;
+    uint32_t cached_vm_id;
+    uint64_t cached_ttbat_physical;
+    uint64_t cached_stamp;
+    struct agxw_submit_publication_authority cached_authority;
 };
 
 struct agxw_submit_resolution_cache {

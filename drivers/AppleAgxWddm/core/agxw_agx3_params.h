@@ -27,11 +27,35 @@ extern "C" {
 /* drm_asahi_feature bits (asahi_drm.h). */
 #define AGXW_G17_FEATURE_SOFT_FAULTS (UINT64_C(1) << 0)
 #define AGXW_G17_FEATURE_VM_STATUS (UINT64_C(1) << 1)
+#define AGXW_G17_FEATURE_PER_COMMAND_INPUT_SYNCS (UINT64_C(1) << 10)
 #define AGXW_G17_FEATURE_VM_STATUS_MIRROR (UINT64_C(1) << 11)
+#define AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS (UINT64_C(1) << 12)
+#define AGXW_G17_FEATURE_FRAGMENT_BARRIERS (UINT64_C(1) << 14)
+#define AGXW_G17_FEATURE_RENDER_RAY_QUERY (UINT64_C(1) << 15)
+#define AGXW_G17_FEATURE_BOUNDED_AS_BUILD (UINT64_C(1) << 16)
 #define AGXW_G17_FEATURE_RENDER_RESOURCES (UINT64_C(1) << 17)
+#define AGXW_G17_FEATURE_SPARSE_TILES (UINT64_C(1) << 19)
 #define AGXW_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
 #define AGXW_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
+#define AGXW_G17_FEATURE_CUMULATIVE_SIGNALS (UINT64_C(1) << 29)
+#define AGXW_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS (UINT64_C(1) << 30)
+#define AGXW_G17_FEATURE_G18_GRAPHICS_SCRATCH (UINT64_C(1) << 31)
+#define AGXW_G17_FEATURE_G18_NATIVE_TILE_SAMPLES (UINT64_C(1) << 32)
 #define AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION (UINT64_C(1) << 34)
+#define AGXW_G17_FEATURE_COMPUTE_TIMEOUT (UINT64_C(1) << 36)
+#define AGXW_G17_FEATURE_ASYNC_SUBMIT (UINT64_C(1) << 39)
+#define AGXW_G17_FEATURE_VDM_USC_INVALIDATE (UINT64_C(1) << 40)
+#define AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS (UINT64_C(1) << 44)
+#define AGXW_G17_FEATURE_ORDERED_PARTIAL_RENDERS (UINT64_C(1) << 45)
+#define AGXW_G17_FEATURE_TILE_BUFFER_48K (UINT64_C(1) << 46)
+#define AGXW_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH (UINT64_C(1) << 47)
+#define AGXW_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED (UINT64_C(1) << 48)
+#define AGXW_G17_FEATURE_G18_COMPUTE_RESOURCES (UINT64_C(1) << 52)
+#define AGXW_G17_FEATURE_RETIRED_RENDER_STAMPS (UINT64_C(1) << 53)
+#define AGXW_G17_FEATURE_FEW_PRIMITIVES (UINT64_C(1) << 13)
+#define AGXW_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 (UINT64_C(1) << 33)
+#define AGXW_G17_FEATURE_RENDER_MESH_OUTPUT (UINT64_C(1) << 38)
+#define AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED (UINT64_C(1) << 63)
 
 /* struct drm_asahi_params_global, Mesa cd05d39 include/drm-uapi/asahi_drm.h
  * (identical in Linux e50ba38 include/uapi/drm/asahi_drm.h). */
@@ -102,6 +126,11 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
  * chip, generation, variant, revision, features and params_blob_size. */
 void agxw_g17_params_identity_fill(const struct agxw_g17_params_global *params,
                                    struct agxw_adapter_identity *identity);
+
+/* Override max_frequency_khz from a live board ADT perf-states ladder when
+ * nonzero (e.g. J804 laptop vs J873 Mac mini). */
+void agxw_g18_params_apply_max_freq(struct agxw_g17_params_global *params,
+                                    uint32_t max_frequency_khz);
 
 #if defined(__cplusplus)
 }

@@ -421,11 +421,61 @@ static void test_va_interlock_has_vm_identity_without_queue(void)
                                &fixture->context_backend, context_id,
                                generation, &backend_status) ==
               AGXW_CONTEXT_OK,
-          "VA interlock destroys without a firmware queue transaction");
+          "VA interlock destroy invokes no queue backend");
     check(fixture->destroys == 0u,
           "VA interlock destroy invokes no queue backend");
     check_vm_references(fixture, 0u,
                         "VA interlock destroy releases its VM retain");
+}
+
+static void test_video_node_contexts_skip_3d_queue_backend(void)
+{
+    struct fixture *fixture = &g_fixture;
+    struct agxw_context_description description;
+    struct agxw_context_slot slot;
+    uint32_t ids[AGXW_NODE_COUNT - 1u];
+    uint32_t gens[AGXW_NODE_COUNT - 1u];
+    uint32_t bad_id, bad_gen;
+    uint32_t node;
+    int32_t backend_status;
+
+    init_fixture(fixture);
+    for (node = 1u; node < AGXW_NODE_COUNT; node++) {
+        description = make_description(fixture->vm_id, UINT64_C(0x3b00) + node);
+        description.node_ordinal = node;
+        check(agxw_context_create(&fixture->contexts, &fixture->vms,
+                                  &fixture->context_backend, &description,
+                                  &ids[node - 1u], &gens[node - 1u],
+                                  &backend_status) == AGXW_CONTEXT_OK,
+              "auxiliary node context creates");
+    }
+    check(fixture->creates == 0u && fixture->destroys == 0u,
+          "auxiliary node contexts invoke no 3D queue backend");
+    for (node = 1u; node < AGXW_NODE_COUNT; node++) {
+        check(agxw_context_lookup(&fixture->contexts, ids[node - 1u],
+                                  gens[node - 1u], &slot) == AGXW_CONTEXT_OK &&
+                  slot.backend_materialized == 0u &&
+                  slot.description.node_ordinal == node,
+              "auxiliary slot preserves node ordinal without backend queue");
+    }
+    description = make_description(fixture->vm_id, UINT64_C(0x3b99));
+    description.node_ordinal = AGXW_NODE_COUNT;
+    check(agxw_context_create(&fixture->contexts, &fixture->vms,
+                              &fixture->context_backend, &description,
+                              &bad_id, &bad_gen, &backend_status) ==
+              AGXW_CONTEXT_ERR_ARGUMENT,
+          "out-of-range node ordinal rejected");
+    for (node = 1u; node < AGXW_NODE_COUNT; node++) {
+        check(agxw_context_destroy(&fixture->contexts, &fixture->vms,
+                                   &fixture->context_backend, ids[node - 1u],
+                                   gens[node - 1u], &backend_status) ==
+                  AGXW_CONTEXT_OK,
+              "auxiliary context destroys without backend");
+    }
+    check(fixture->destroys == 0u,
+          "auxiliary context destroy invokes no 3D queue backend");
+    check_vm_references(fixture, 0u,
+                        "auxiliary contexts release parent VM cleanly");
 }
 
 static void test_real_queue_busy_is_retryable(void)
@@ -535,6 +585,7 @@ int main(void)
     test_success_destroy_and_generation();
     test_create_and_destroy_failures();
     test_va_interlock_has_vm_identity_without_queue();
+    test_video_node_contexts_skip_3d_queue_backend();
     test_real_queue_busy_is_retryable();
     test_validation_and_capacity();
     printf("agxw-context: OK (%d checks)\n", g_checks);

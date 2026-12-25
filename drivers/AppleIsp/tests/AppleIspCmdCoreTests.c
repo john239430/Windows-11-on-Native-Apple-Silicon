@@ -451,6 +451,85 @@ static void test_start_sequence_constants(void)
     check(NTASI_ISP_T6020_DSID_COUNT == 1);
 }
 
+static void test_mlvnr_endpoint_sharpness_and_crop(void)
+{
+    uint8_t cfg[NTASI_ISP_CMD_SIZE_CAMERA_CONFIG_H17];
+    struct ntasi_isp_camera_config_result out;
+    uint32_t sx = 0, sy = 0, sw = 0, sh = 0;
+
+    /* IPC_ENDPOINT_SET2 / UNSET2 (0x30 bytes, Linux cmd_ipc_endpoint_set2) */
+    clear();
+    check(ntasi_isp_cmd_ipc_endpoint_set2(buf, sizeof(buf), true,
+                                          0x1800000ull, 0x1804000ull, 0x4000u,
+                                          0x421660000ull, 1u) == 0x30u);
+    check(get64(buf + 0x00) == ntasi_isp_cisp_opcode(NTASI_ISP_CMD_IPC_ENDPOINT_SET2));
+    check(get32(buf + 0x08) == 0u);
+    check(get64(buf + 0x0c) == 0x1800000ull);
+    check(get32(buf + 0x14) == 0x4000u);
+    check(get64(buf + 0x18) == 0x1804000ull);
+    check(get32(buf + 0x20) == 0x4000u);
+    check(get64(buf + 0x24) == 0x421660000ull);
+    check(get32(buf + 0x2c) == 1u);
+
+    clear();
+    check(ntasi_isp_cmd_ipc_endpoint_set2(buf, sizeof(buf), false,
+                                          0x1800000ull, 0x1804000ull, 0x4000u,
+                                          0x421660000ull, 1u) == 0x30u);
+    check(get64(buf + 0x00) == ntasi_isp_cisp_opcode(NTASI_ISP_CMD_IPC_ENDPOINT_UNSET2));
+    check(ntasi_isp_cmd_ipc_endpoint_set2(buf, 0x2fu, true, 0, 0, 0, 0, 0) == 0u);
+
+    /* CH_SHARPNESS_SET (0x14 bytes: chan, unk_0c=0, strength at +0x10) */
+    clear();
+    check(ntasi_isp_cmd_ch_sharpness_set(buf, sizeof(buf), 0u, NTASI_ISP_MLVNR_SHARPNESS) == 0x14u);
+    check(get64(buf + 0x00) == ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_SHARPNESS_SET));
+    check(get32(buf + 0x08) == 0u);
+    check(get32(buf + 0x0c) == 0u);
+    check(get32(buf + 0x10) == 0xc0u);
+    check(ntasi_isp_cmd_ch_sharpness_set(buf, 0x13u, 0u, 0x80u) == 0u);
+
+    /* MLVNR_MODE_CONFIG_SET (0x24 bytes) */
+    clear();
+    check(ntasi_isp_cmd_apple_ch_mlvnr_mode_config_set(buf, sizeof(buf), 0u, 2u, 0u, 0u, 30u, 0u) == 0x24u);
+    check(get64(buf + 0x00) == ntasi_isp_cisp_opcode(NTASI_ISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET));
+    check(get32(buf + 0x0c) == 2u);
+    check(get32(buf + 0x18) == 30u);
+    check(get32(buf + 0x1c) == 30u);
+
+    /* CH_CAMERA_CONFIG_GET H17 (0x120 bytes) + decode validation */
+    memset(cfg, 0, sizeof(cfg));
+    check(ntasi_isp_cmd_ch_camera_config_get_h17(cfg, sizeof(cfg), 0u, 7u) == 0x120u);
+    put16(cfg + NTASI_ISP_CAMERA_CONFIG_IN_WIDTH_OFFSET, 3040u);
+    put16(cfg + NTASI_ISP_CAMERA_CONFIG_IN_HEIGHT_OFFSET, 2880u);
+    put16(cfg + NTASI_ISP_CAMERA_CONFIG_OUT_WIDTH_OFFSET, 3040u);
+    put16(cfg + NTASI_ISP_CAMERA_CONFIG_OUT_HEIGHT_OFFSET, 2880u);
+    check(ntasi_isp_cmd_ch_camera_config_decode_h17(cfg, sizeof(cfg), 0u, 7u, &out));
+    check(out.out_width == 3040u && out.out_height == 2880u);
+
+    /* Negative controls: wrong preset, odd dimension, >16384, short buffer */
+    check(!ntasi_isp_cmd_ch_camera_config_decode_h17(cfg, sizeof(cfg), 0u, 8u, &out));
+    put16(cfg + NTASI_ISP_CAMERA_CONFIG_OUT_WIDTH_OFFSET, 3041u);
+    check(!ntasi_isp_cmd_ch_camera_config_decode_h17(cfg, sizeof(cfg), 0u, 7u, &out));
+    put16(cfg + NTASI_ISP_CAMERA_CONFIG_OUT_WIDTH_OFFSET, 16386u);
+    check(!ntasi_isp_cmd_ch_camera_config_decode_h17(cfg, sizeof(cfg), 0u, 7u, &out));
+    put16(cfg + NTASI_ISP_CAMERA_CONFIG_OUT_WIDTH_OFFSET, 3040u);
+    check(!ntasi_isp_cmd_ch_camera_config_decode_h17(cfg, 0x11fu, 0u, 7u, &out));
+
+    /* Crop scaling: config 8 (1520x1440) -> config 7 (3040x2880) */
+    check(ntasi_isp_mlvnr_scale_crop(1520u, 1440u, 3040u, 2880u,
+                                     0u, 292u, 1520u, 856u,
+                                     &sx, &sy, &sw, &sh));
+    check(sx == 0u && sy == 584u && sw == 3040u && sh == 1712u);
+
+    check(ntasi_isp_mlvnr_scale_crop(1520u, 1440u, 3040u, 2880u,
+                                     40u, 180u, 1440u, 1080u,
+                                     &sx, &sy, &sw, &sh));
+    check(sx == 80u && sy == 360u && sw == 2880u && sh == 2160u);
+
+    check(!ntasi_isp_mlvnr_scale_crop(1520u, 1440u, 0u, 2880u,
+                                      0u, 0u, 1520u, 1440u,
+                                      &sx, &sy, &sw, &sh));
+}
+
 int main(void)
 {
     test_opcode_encoding();
@@ -467,6 +546,7 @@ int main(void)
     test_config_get_decoder();
     test_io_request_framing();
     test_start_sequence_constants();
+    test_mlvnr_endpoint_sharpness_and_crop();
 
     if (failures != 0) {
         printf("apple-isp-cmd: %d check(s) FAILED\n", failures);

@@ -507,7 +507,34 @@ static void test_data_pointer_slot(void)
     CHECK_EQ(ntasi_nt_image_parse(f.image, IMAGE_SIZE, 0, &image),
              NTASI_NT_RESOLVE_OK);
     CHECK_EQ(ntasi_nt_resolve_data_pointer_slot(&image, 0x8877665544332211ull,
-                                                &rva),
+                                                DATA_RVA + 0x300u, &rva),
+             NTASI_NT_RESOLVE_OK);
+    CHECK_EQ(rva, DATA_RVA + 0x100u);
+
+    /* The live shape: the only controller on the list is also what both links
+     * of the list head point at. */
+    for (index = 0; index < 16u; ++index) {
+        f.image[DATA_RVA + 0x300u + index] =
+            (uint8_t)(0x11u * (index % 8u + 1u));
+    }
+    rva = 0;
+    CHECK_EQ(ntasi_nt_resolve_data_pointer_slot(&image, 0x8877665544332211ull,
+                                                DATA_RVA + 0x300u, &rva),
+             NTASI_NT_RESOLVE_OK);
+    CHECK_EQ(rva, DATA_RVA + 0x100u);
+
+    /* Zero-initialised globals sit past the file-backed part of .data. */
+    for (index = 0; index + 40u < 0x1000u; ++index) {
+        if (memcmp(f.image + index, ".data\0\0\0", 8u) == 0) {
+            put32(&f, index + 16u, 0x80u); /* SizeOfRawData */
+            break;
+        }
+    }
+    CHECK_EQ(ntasi_nt_image_parse(f.image, IMAGE_SIZE, 0, &image),
+             NTASI_NT_RESOLVE_OK);
+    rva = 0;
+    CHECK_EQ(ntasi_nt_resolve_data_pointer_slot(&image, 0x8877665544332211ull,
+                                                DATA_RVA + 0x300u, &rva),
              NTASI_NT_RESOLVE_OK);
     CHECK_EQ(rva, DATA_RVA + 0x100u);
 
@@ -516,14 +543,16 @@ static void test_data_pointer_slot(void)
         f.image[DATA_RVA + 0x200u + index] = (uint8_t)(0x11u * (index + 1u));
     }
     CHECK_EQ(ntasi_nt_resolve_data_pointer_slot(&image, 0x8877665544332211ull,
-                                                &rva),
+                                                DATA_RVA + 0x300u, &rva),
              NTASI_NT_RESOLVE_AMBIGUOUS);
 
     /* A value that is not present at all is not "close enough". */
-    CHECK_EQ(ntasi_nt_resolve_data_pointer_slot(&image, 0xdeadbeefull, &rva),
+    CHECK_EQ(ntasi_nt_resolve_data_pointer_slot(&image, 0xdeadbeefull,
+                                                DATA_RVA + 0x300u, &rva),
              NTASI_NT_RESOLVE_NOT_FOUND);
     /* Zero would match every untouched slot in the image. */
-    CHECK_EQ(ntasi_nt_resolve_data_pointer_slot(&image, 0, &rva),
+    CHECK_EQ(ntasi_nt_resolve_data_pointer_slot(&image, 0, DATA_RVA + 0x300u,
+                                                &rva),
              NTASI_NT_RESOLVE_BAD_ARGUMENT);
 }
 

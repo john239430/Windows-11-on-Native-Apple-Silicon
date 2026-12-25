@@ -1,0 +1,18 @@
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -1216,12 +1216,9 @@
+           HANDLE                      hEvent) {
+     D3D10DeviceLock lock = LockContext();
+ 
+-    // If we're in tiler mode and a render pass hasn't been resolved yet,
+-    // ignore explicit flushes. This is a very dirty heuristic to work
+-    // around some Unity Engine performance issues.
+-    if (m_hasPendingUnresolvedPass && !m_parent->Is11on12Device())
+-      return;
+-
++    // In the UMD, an explicit flush can publish unrelated shared surfaces
++    // to the compositor. An outstanding MSAA resolve must not bypass the
++    // submission wait, even if the device prefers render pass operations.
+     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+       m_flushReason = "Explicit Flush";
+ 

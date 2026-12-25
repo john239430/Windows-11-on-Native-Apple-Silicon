@@ -334,6 +334,7 @@ AppleDartClientMap(PAPPLE_DART_CLIENT_SERVER Server, ULONG Slot,
         Server->Clients[Slot].Handles[index] = reservation.handle;
         Server->Clients[Slot].HandleIova[index] = reservation.iova;
         Server->Clients[Slot].HandleLength[index] = Length;
+        Server->Clients[Slot].HandleColdCleared[index] = FALSE;
         Server->Clients[Slot].HandleCount = index + 1;
     }
     Server->MapCount++;
@@ -362,7 +363,18 @@ AppleDartClientRetractAt(PAPPLE_DART_CLIENT_SERVER Server, ULONG Slot,
 
     tableStatus =
         ntasi_dart_client_table_retract(Server->ClientL2, iova, length);
-    if (tableStatus != NTASI_DART_CLIENT_TABLE_OK) {
+    if (tableStatus == NTASI_DART_CLIENT_TABLE_ERR_NOT_MAPPED &&
+        Server->Clients[Slot].HandleColdCleared[SlotIndex]) {
+        /* Cold S4 boot re-initialized the m1n1 carveout (both L1[16] and
+         * ClientL2) to all-zero. The PTEs are already gone in hardware; proceed
+         * through the normal wireless-core teardown and TLB flush so OP_UNMAP /
+         * OP_RELEASE return NTASI_DART_CLIENT_OK and release the client slot
+         * cleanly without leaking DMA arenas or stranding DUPLICATE state. */
+        DARTSRV_LOG(DPFLTR_INFO_LEVEL,
+                    "S4 cold-cleared mapping iova=0x%llx len=0x%llx already "
+                    "zero in ClientL2; completing core teardown\n",
+                    (unsigned long long)iova, (unsigned long long)length);
+    } else if (tableStatus != NTASI_DART_CLIENT_TABLE_OK) {
         DARTSRV_LOG(DPFLTR_ERROR_LEVEL,
                     "client-table retract failed status=%d iova=0x%llx "
                     "len=0x%llx; leaving the allocation published\n",
@@ -404,6 +416,8 @@ AppleDartClientRetractAt(PAPPLE_DART_CLIENT_SERVER Server, ULONG Slot,
             Server->Clients[Slot].HandleIova[last];
         Server->Clients[Slot].HandleLength[SlotIndex] =
             Server->Clients[Slot].HandleLength[last];
+        Server->Clients[Slot].HandleColdCleared[SlotIndex] =
+            Server->Clients[Slot].HandleColdCleared[last];
         Server->Clients[Slot].HandleCount = last;
     }
     Server->UnmapCount++;
@@ -624,6 +638,10 @@ AppleDartClientDispatch(PAPPLE_DART_CLIENT_SERVER Server,
     }
 }
 
+static NTSTATUS
+AppleDartClientServerRestoreL1Locked(PAPPLE_DART_CLIENT_SERVER Server,
+                                     BOOLEAN CheckHardwareEvenIfL1Intact);
+
 VOID
 AppleDartClientEvtInternalIoctl(WDFQUEUE Queue, WDFREQUEST Request,
                                 size_t OutputBufferLength,
@@ -710,6 +728,16 @@ AppleDartClientEvtInternalIoctl(WDFQUEUE Queue, WDFREQUEST Request,
     server->LastOpcode = requestCopy.header.opcode;
 
     WdfWaitLockAcquire(server->Lock, NULL);
+    /* If a PCIe wireless endpoint resumed from S4 before ACPI\NTAS0011 ran
+     * EvtDeviceD0Entry, m1n1's cold boot wiped L1[16] and ClientL2 to zero.
+     * Restore DART registers + L1[16] + ColdCleared state on demand under the
+     * provider lock before servicing RELEASE/UNMAP/ACQUIRE/MAP. */
+    if (server->Ready && server->ClientL1Installed && server->L1 != NULL &&
+        server->ExpectedL1Entry != 0 &&
+        server->L1[NTASI_DART_CLIENT_TABLE_L1_INDEX] !=
+            server->ExpectedL1Entry) {
+        (VOID)AppleDartClientServerRestoreL1Locked(server, FALSE);
+    }
     coreStatus = AppleDartClientDispatch(server, &requestCopy, &replyLocal);
     /*
      * Record the ACQUIRE outcome here rather than inside the dispatcher: the
@@ -1004,6 +1032,7 @@ AppleDartClientServerStart(PAPPLE_DART_CLIENT_SERVER Server,
         goto Exit;
     }
 
+    Server->ExpectedL1Entry = l1Entry;
     Server->ClientL1Installed = TRUE;
     Server->Ready = TRUE;
     DARTSRV_LOG(DPFLTR_INFO_LEVEL,
@@ -1019,6 +1048,7 @@ Exit:
     if (!NT_SUCCESS(ntStatus)) {
         Server->Ready = FALSE;
         Server->ClientL1Installed = FALSE;
+        Server->ExpectedL1Entry = 0;
         Server->DartRegisters = NULL;
         Server->L1 = NULL;
         Server->ClientL2 = NULL;
@@ -1094,7 +1124,104 @@ AppleDartClientServerStop(PAPPLE_DART_CLIENT_SERVER Server)
     Server->L1 = NULL;
     Server->ClientL2 = NULL;
     Server->ClientL2Physical = 0;
+    Server->ExpectedL1Entry = 0;
 
+    WdfWaitLockRelease(Server->Lock);
+    return ntStatus;
+}
+
+VOID
+AppleDartClientServerSetHardwareRestoreCallback(
+    PAPPLE_DART_CLIENT_SERVER Server,
+    APPLE_DART_ENSURE_HARDWARE_READY_FN Callback,
+    PVOID Context)
+{
+    if (Server == NULL)
+        return;
+    Server->EnsureHardwareReady = Callback;
+    Server->HardwareContext = Context;
+}
+
+static NTSTATUS
+AppleDartClientServerRestoreL1Locked(PAPPLE_DART_CLIENT_SERVER Server,
+                                     BOOLEAN CheckHardwareEvenIfL1Intact)
+{
+    uint64_t l1Entry = 0;
+    BOOLEAN l1Wiped;
+    NTSTATUS ntStatus = STATUS_SUCCESS;
+    int status;
+
+    if (!Server->Ready || !Server->ClientL1Installed ||
+        Server->L1 == NULL || Server->ClientL2 == NULL ||
+        Server->ClientL2Physical == 0) {
+        return STATUS_SUCCESS;
+    }
+
+    l1Entry = Server->ExpectedL1Entry;
+    if (l1Entry == 0) {
+        status = ntasi_dart_client_table_l1_entry(Server->ClientL2Physical,
+                                                  &l1Entry);
+        if (status != NTASI_DART_CLIENT_TABLE_OK)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        Server->ExpectedL1Entry = l1Entry;
+    }
+
+    l1Wiped = (Server->L1[NTASI_DART_CLIENT_TABLE_L1_INDEX] != l1Entry)
+                  ? TRUE
+                  : FALSE;
+
+    if ((l1Wiped || CheckHardwareEvenIfL1Intact) &&
+        Server->EnsureHardwareReady != NULL) {
+        Server->EnsureHardwareReady(Server->HardwareContext);
+    }
+
+    if (l1Wiped) {
+        ULONG slot;
+
+        DARTSRV_LOG(DPFLTR_INFO_LEVEL,
+                    "S4 cold resume: carveout L1[%u] was 0x%llx (expected "
+                    "0x%llx); clearing ClientL2, marking pre-S4 handles "
+                    "cold-cleared, restoring L1 and flushing SID 1\n",
+                    NTASI_DART_CLIENT_TABLE_L1_INDEX,
+                    (unsigned long long)
+                        Server->L1[NTASI_DART_CLIENT_TABLE_L1_INDEX],
+                    (unsigned long long)l1Entry);
+        RtlZeroMemory(Server->ClientL2,
+                      NTASI_DART_CLIENT_TABLE_ENTRIES * sizeof(uint64_t));
+        KeMemoryBarrier();
+        for (slot = 0; slot < ARRAYSIZE(Server->Clients); slot++) {
+            ULONG idx;
+
+            if (!Server->Clients[slot].Acquired)
+                continue;
+            for (idx = 0; idx < Server->Clients[slot].HandleCount; idx++)
+                Server->Clients[slot].HandleColdCleared[idx] = TRUE;
+        }
+        Server->L1[NTASI_DART_CLIENT_TABLE_L1_INDEX] = l1Entry;
+        KeMemoryBarrier();
+        status = AppleDartClientFlushSid1(Server);
+        if (status != NTASI_DART_CLIENT_OK) {
+            DARTSRV_LOG(DPFLTR_ERROR_LEVEL,
+                        "S4 cold resume: SID-1 flush failed (status=%d) after "
+                        "restoring L1[%u]\n",
+                        status, NTASI_DART_CLIENT_TABLE_L1_INDEX);
+            ntStatus = STATUS_IO_DEVICE_ERROR;
+        }
+    }
+
+    return ntStatus;
+}
+
+NTSTATUS
+AppleDartClientServerRestoreL1(PAPPLE_DART_CLIENT_SERVER Server)
+{
+    NTSTATUS ntStatus;
+
+    if (Server == NULL || Server->Lock == NULL)
+        return STATUS_SUCCESS;
+
+    WdfWaitLockAcquire(Server->Lock, NULL);
+    ntStatus = AppleDartClientServerRestoreL1Locked(Server, TRUE);
     WdfWaitLockRelease(Server->Lock);
     return ntStatus;
 }

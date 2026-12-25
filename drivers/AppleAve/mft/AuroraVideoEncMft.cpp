@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * AuroraVideoEncMft.cpp - Windows Media Foundation Hardware Video Encoder MFT
- * (H.264 + HEVC) backed by AppleAve.sys (Apple M5 / T8142 AVE hardware).
+ * (H.264 + HEVC) backed by AppleAve.sys (Apple Silicon AVE hardware).
  *
  * Implements:
  *   - IMFTransform (Async Hardware MFT model, MF_TRANSFORM_ASYNC = TRUE)
  *   - IMFMediaEventGenerator (via MFCreateEventQueue)
  *   - ICodecAPI (bitrate, RC mode, quality, GOP, force keyframe, low latency)
  *   - COM ClassFactory + DllRegisterServer / DllUnregisterServer (MFTRegister)
+ *   - Best-effort WDDM Node 2 (Video Encode) Task Manager utilization brackets
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -27,9 +28,11 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <vector>
 
 #include "../AppleAveIoctl.h"
+#include "../AveWddmUtil.h"
 
 /* CLSID_AuroraAveH264Encoder: {A5E81420-4832-4634-8001-4155524F5241} */
 DEFINE_GUID(CLSID_AuroraAveH264Encoder,
@@ -95,8 +98,10 @@ struct CritLock {
     CritLock &operator=(const CritLock &) = delete;
 };
 
-static bool ProbeAppleAveReady(uint32_t codec)
+static bool ProbeAppleAveReady(uint32_t codec, uint32_t *outLayoutId)
 {
+    if (outLayoutId)
+        *outLayoutId = APPLE_AVE_LAYOUT_UNKNOWN;
     HANDLE h = CreateFileA(APPLE_AVE_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -108,6 +113,8 @@ static bool ProbeAppleAveReady(uint32_t codec)
     CloseHandle(h);
     if (!ok || !caps.Ready)
         return false;
+    if (outLayoutId)
+        *outLayoutId = caps.LayoutId;
     uint32_t needCap = (codec == APPLE_AVE_CODEC_HEVC) ? APPLE_AVE_CAP_HEVC : APPLE_AVE_CAP_H264;
     return (caps.Capabilities & needCap) != 0;
 }
@@ -139,7 +146,7 @@ public:
 
     HRESULT Init()
     {
-        if (!ProbeAppleAveReady(m_codec))
+        if (!ProbeAppleAveReady(m_codec, &m_layoutId))
             return E_FAIL;
 
         HRESULT hr = MFCreateAttributes(&m_attrs, 8);
@@ -682,9 +689,7 @@ public:
         ein.TimeoutMs = 5000u;
 
         AVE_ENCODE_FRAME_OUT eout{};
-        DWORD br = 0;
-        BOOL ok = DeviceIoControl(m_hDev, IOCTL_AVE_ENCODE_FRAME,
-                                  &ein, sizeof(ein), &eout, sizeof(eout), &br, nullptr);
+        BOOL ok = EncodeFrameLocked(ein, eout);
         if (!ok || eout.Status != 0u || eout.FwStatus != 0u || eout.DartError != 0u ||
             eout.CodedBytes == 0u || eout.CodedBytes > m_sessOut.MaxCodedSize) {
             return E_FAIL;
@@ -990,7 +995,7 @@ private:
         }
     }
 
-    void CloseSessionLocked()
+    void CloseAveHandleOnlyLocked()
     {
         if (m_hDev != INVALID_HANDLE_VALUE) {
             if (m_sessOpen) {
@@ -1003,7 +1008,26 @@ private:
         }
         memset(&m_sessOut, 0, sizeof(m_sessOut));
         m_userFrames = 0;
+    }
+
+    void CloseSessionLocked()
+    {
+        CloseAveHandleOnlyLocked();
+        AgxwWddmVideoClose(&m_wddm);
+        m_wddmTried = false;
         m_seqHdr.clear();
+    }
+
+    BOOL EncodeFrameLocked(const AVE_ENCODE_FRAME_IN &ein, AVE_ENCODE_FRAME_OUT &eout)
+    {
+        uint64_t wddmTag = AgxwWddmVideoBegin(&m_wddm, 1500u);
+        DWORD br = 0;
+        BOOL ok = DeviceIoControl(m_hDev, IOCTL_AVE_ENCODE_FRAME,
+                                  const_cast<AVE_ENCODE_FRAME_IN *>(&ein), sizeof(ein),
+                                  &eout, sizeof(eout), &br, nullptr);
+        if (wddmTag != 0ULL)
+            AgxwWddmVideoEnd(&m_wddm, wddmTag);
+        return ok;
     }
 
     HRESULT EnsureSessionLocked()
@@ -1043,6 +1067,12 @@ private:
             return E_FAIL;
         }
 
+        if (!m_wddmTried) {
+            m_wddmTried = true;
+            /* Best-effort WDDM Node 2 (Video Encode) tracking; non-fatal if unavailable */
+            (void)AgxwWddmVideoInit(&m_wddm, 2u);
+        }
+
         m_sessOpen = true;
         m_userFrames = 0;
         m_forceKey = true;
@@ -1068,9 +1098,7 @@ private:
         ein.Flags = APPLE_AVE_ENC_FORCE_KEY;
         ein.TimeoutMs = 5000u;
         AVE_ENCODE_FRAME_OUT eout{};
-        DWORD br = 0;
-        if (DeviceIoControl(m_hDev, IOCTL_AVE_ENCODE_FRAME,
-                            &ein, sizeof(ein), &eout, sizeof(eout), &br, nullptr) &&
+        if (EncodeFrameLocked(ein, eout) &&
             eout.Status == 0u && eout.FwStatus == 0u &&
             eout.ParamSetBytes > 0u && eout.ParamSetBytes <= eout.CodedBytes) {
             const uint8_t *outVa = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(m_sessOut.OutputUserVa));
@@ -1079,6 +1107,18 @@ private:
                 m_outType->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER,
                                    m_seqHdr.data(), static_cast<UINT32>(m_seqHdr.size()));
             }
+        }
+        /*
+         * Layouts without per-frame FORCE_KEY (e.g. T6031 / 26B123 counted layout)
+         * only guarantee an IDR on firmware frame 0. Reopen a clean AVE session
+         * (preserving harvested m_seqHdr and WDDM context) so user frame 0 is a
+         * genuine hardware IDR keyframe with SPS/PPS/IDR.
+         */
+        if (m_layoutId != APPLE_AVE_LAYOUT_9003_78_0) {
+            CloseAveHandleOnlyLocked();
+            hr = EnsureSessionLocked();
+            if (FAILED(hr))
+                return hr;
         }
         /* Next real caller frame MUST be an IDR keyframe */
         m_forceKey = true;
@@ -1186,7 +1226,10 @@ private:
 
     HANDLE m_hDev = INVALID_HANDLE_VALUE;
     bool m_sessOpen = false;
+    uint32_t m_layoutId = APPLE_AVE_LAYOUT_UNKNOWN;
     AVE_OPEN_SESSION_OUT m_sessOut{};
+    AGXW_WDDM_VIDEO_CTX m_wddm{};
+    bool m_wddmTried = false;
 
     uint32_t m_width = 0;
     uint32_t m_height = 0;
@@ -1410,14 +1453,14 @@ extern "C" HRESULT WINAPI DllRegisterServer()
     }
 
     HRESULT hr = RegisterOneEncoder(CLSID_AuroraAveH264Encoder,
-                                    L"Apple M5 Hardware H.264 Encoder (AVE)",
+                                    L"Apple Silicon Hardware H.264 Encoder",
                                     L"AuroraAppleAveH264",
                                     MFVideoFormat_H264, dllPath);
     if (FAILED(hr))
         return hr;
 
     hr = RegisterOneEncoder(CLSID_AuroraAveHevcEncoder,
-                            L"Apple M5 Hardware HEVC Encoder (AVE)",
+                            L"Apple Silicon Hardware HEVC Encoder",
                             L"AuroraAppleAveHevc",
                             AURORA_MFVideoFormat_HEVC, dllPath);
     return hr;

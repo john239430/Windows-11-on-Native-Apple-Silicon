@@ -38,6 +38,10 @@ EXEMPT = {
     # deliberate.  It still calls WdfDriverCreate, so if it is ever deployed
     # this exemption must be re-examined rather than trusted.
     "AppleIsp": "AVStream/KS minidriver; omission documented in its own .inx",
+    # AppleDisplayExtIdd is a UMDF 2.33 + IddCx 1.8 indirect display driver:
+    # its .inx binds through UmdfService/UmdfLibraryVersion, not the KMDF
+    # KmdfService triple this test checks for.
+    "AppleDisplayExtIdd": "UMDF/IddCx indirect display; binds via UmdfService",
 }
 
 #: Drivers that have the AppleDart defect and are NOT yet fixed.
@@ -50,10 +54,10 @@ EXEMPT = {
 #: entry needs the same three lines AppleDart got, with the version taken from
 #: that driver's own build script.
 KNOWN_UNREGISTERED = {
-    "AppleClk", "AppleCpuFreq", "AppleDapf", "AppleEfuse",
-    "AppleGpio", "AppleI2c", "ApplePcie", "ApplePmgr", "AppleSio",
-    "AppleSpi3Diag", "AppleSpmi", "AppleTypeC", "AppleUart", "AppleUsbDwc3",
-    "AppleWdt",
+    "AppleClk", "AppleDapf", "AppleEfuse",
+    "AppleGpio", "AppleI2c", "AppleMesaBio", "ApplePcie", "ApplePmgr",
+    "AppleSio", "AppleSpmi", "AppleTypeC", "AppleUart",
+    "AppleUsbDwc3", "AppleWdt",
 }
 
 

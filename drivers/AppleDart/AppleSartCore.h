@@ -44,11 +44,14 @@
      (((uint64_t)~0ull) >> (63 - (h))))
 
 /* Register byte offsets from the SART base, given a 0..15 entry index.
- * Identical formulas on all three generations -- only SARTv3 populates
- * the SIZE register; v0/v2 fold size into CONFIG instead. */
-#define NTASI_SART_CONFIG_OFFSET(idx) (0x00u + 4u * (uint32_t)(idx))
-#define NTASI_SART_PADDR_OFFSET(idx)  (0x40u + 4u * (uint32_t)(idx))
-#define NTASI_SART_SIZE_OFFSET(idx)   (0x80u + 4u * (uint32_t)(idx)) /* v3 only */
+ * SARTv0/v2/v3 place CONFIG at 0x00, PADDR at 0x40, and (v3) SIZE at 0x80.
+ * SARTv4 (T8152/M6) widens the stride: CONFIG at 0x00, PADDR at 0x60,
+ * SIZE at 0xc0. */
+#define NTASI_SART_CONFIG_OFFSET(idx)    (0x00u + 4u * (uint32_t)(idx))
+#define NTASI_SART_PADDR_OFFSET(idx)     (0x40u + 4u * (uint32_t)(idx))
+#define NTASI_SART_SIZE_OFFSET(idx)      (0x80u + 4u * (uint32_t)(idx)) /* v3 */
+#define NTASI_SART_V4_PADDR_OFFSET(idx)  (0x60u + 4u * (uint32_t)(idx)) /* v4 */
+#define NTASI_SART_V4_SIZE_OFFSET(idx)   (0xc0u + 4u * (uint32_t)(idx)) /* v4 */
 
 enum ntasi_sart_status {
     NTASI_SART_OK = 0,
@@ -63,6 +66,7 @@ enum ntasi_sart_gen {
     NTASI_SART_GEN_V0 = 0,
     NTASI_SART_GEN_V2 = 2,
     NTASI_SART_GEN_V3 = 3,
+    NTASI_SART_GEN_V4 = 4,
 };
 
 struct ntasi_sart_params {
@@ -77,6 +81,7 @@ struct ntasi_sart_params {
 extern const struct ntasi_sart_params ntasi_sart_params_v0;
 extern const struct ntasi_sart_params ntasi_sart_params_v2;
 extern const struct ntasi_sart_params ntasi_sart_params_v3;
+extern const struct ntasi_sart_params ntasi_sart_params_v4;
 
 /* Lowest set bit of a contiguous mask = the FIELD_PREP/FIELD_GET shift.
  * Returns 0 for a zero mask (SARTv3's unused config_flags_mask/config_size_mask). */

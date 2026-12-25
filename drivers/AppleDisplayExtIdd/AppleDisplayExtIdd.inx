@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: MIT
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+ClassVer    = 2.0
+Provider    = %ManufacturerName%
+CatalogFile = AppleDisplayExtIdd.cat
+DriverVer   = 12/18/2026,0.1.24.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceName% = AppleDisplayExtIdd_Install, ROOT\AppleDisplayExtIdd
+
+[AppleDisplayExtIdd_Install.NTARM64]
+CopyFiles = UMDriverCopy
+Include   = wudfrd.inf
+Needs     = WUDFRD.NT
+
+[AppleDisplayExtIdd_Install.NTARM64.hw]
+AddReg  = AppleDisplayExtIdd_HW_AddReg
+Include = wudfrd.inf
+Needs   = WUDFRD.NT.HW
+
+[AppleDisplayExtIdd_HW_AddReg]
+HKR, "WUDF", "DeviceGroupId", 0x00000000, "AppleDisplayExtIddGroup"
+HKR, , "UpperFilters", 0x00010008, "IndirectKmd"
+HKR, , Security, , "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
+
+[AppleDisplayExtIdd_Install.NTARM64.Services]
+Include = wudfrd.inf
+Needs   = WUDFRD.NT.Services
+
+[AppleDisplayExtIdd_Install.NTARM64.Wdf]
+UmdfService = AppleDisplayExtIdd, AppleDisplayExtIdd_Install_Wdf
+UmdfServiceOrder = AppleDisplayExtIdd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfHostProcessSharing = ProcessSharingDisabled
+
+[AppleDisplayExtIdd_Install_Wdf]
+UmdfLibraryVersion = 2.33.0
+ServiceBinary = %13%\AppleDisplayExtIdd.dll
+UmdfExtensions = IddCx0102
+
+[DestinationDirs]
+UMDriverCopy = 13
+
+[UMDriverCopy]
+AppleDisplayExtIdd.dll
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+AppleDisplayExtIdd.dll = 1
+
+[Strings]
+ManufacturerName = "Aurora Silicon"
+DiskName = "Apple External DisplayPort Indirect Display Disk"
+DeviceName = "Display 2"

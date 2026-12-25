@@ -9,6 +9,21 @@
 #include "agxw_agx3_boot.h"
 #include "agxw_unified_noprod.h"
 #include "agxw_unified_admission.h"
+#include "../../../common/adt/AppleAdtCore.h"
+
+/* Pin AppleAdtSelectAgxwProfileId() return codes to enum agxw_profile_id. */
+_Static_assert(AGXW_PROFILE_J813 == 1u && AGXW_PROFILE_J516C == 2u &&
+               AGXW_PROFILE_J313 == 4u && AGXW_PROFILE_J514S == 5u &&
+               AGXW_PROFILE_J804 == 6u && AGXW_PROFILE_T8112 == 7u &&
+               AGXW_PROFILE_T6000_V27 == 8u && AGXW_PROFILE_T6001 == 9u &&
+               AGXW_PROFILE_T6002 == 10u && AGXW_PROFILE_T8122 == 11u &&
+               AGXW_PROFILE_T8132 == 12u && AGXW_PROFILE_T6020 == 13u &&
+               AGXW_PROFILE_T6021 == 14u && AGXW_PROFILE_T6022 == 15u &&
+               AGXW_PROFILE_T8140 == 16u && AGXW_PROFILE_J704 == 17u &&
+               AGXW_PROFILE_T6050_S == 18u && AGXW_PROFILE_T6050_C == 19u &&
+               AGXW_PROFILE_T6050_D == 20u && AGXW_PROFILE_T6040 == 21u &&
+               AGXW_PROFILE_T6041 == 22u,
+               "AppleAdtSelectAgxwProfileId enum agxw_profile_id alignment");
 
 /* Read-only: a DWORD under the driver key's Parameters subkey (where the
  * display core keeps DcpSessionArm/DcpProbeArm). */
@@ -98,17 +113,85 @@ static int AgxwUnifiedRamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
     return 0;
 }
 
-/* Bounded exact hardware ID; matches ACPI\AURA8171 (J813) or ACPI\AURA6031 (J516c). */
-static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN IsJ516c)
+/* Resolve unified GPU profile dynamically from live Aura EL2 ADT for generic
+ * ACPI\AURAAGX0 devnodes. Explicitly refuses T6032 and unrecognized SoCs. */
+static BOOLEAN AgxwResolveProfileFromLiveAdt(uint32_t *ProfileIdOut)
 {
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    const uint8_t *probe;
+    const uint8_t *full;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    APPLE_ADT_GPU_IDENTITY id;
+    uint32_t resolved = 0u;
+
+    if (ProfileIdOut == NULL)
+        return FALSE;
+    *ProfileIdOut = AGXW_PROFILE_G14;
+
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (probe == NULL)
+        return FALSE;
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u || chipId == 0x6032u)
+        return FALSE;
+
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL)
+        return FALSE;
+    if (AppleAdtQueryGpuIdentity(full, mapBytes, &id)) {
+        resolved = AppleAdtSelectAgxwProfileId(&id);
+    }
+    MmUnmapIoSpace((PVOID)full, mapBytes);
+
+    if (resolved == 0u)
+        return FALSE;
+    *ProfileIdOut = resolved;
+    return TRUE;
+}
+
+/* Bounded exact hardware ID lookup across all supported unified Apple Silicon
+ * GPU+DCP ACPI devnodes, plus generic ACPI\AURAAGX0 live-ADT identity discovery.
+ * T6032 (M3 Ultra) is intentionally omitted and refused. */
+static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, uint32_t *ProfileId)
+{
+    static const struct {
+        PCWSTR Hwid;
+        uint32_t ProfileId;
+    } kTable[] = {
+        { L"ACPI\\AURA8171", AGXW_PROFILE_J813 },
+        { L"ACPI\\AURA8174", AGXW_PROFILE_J704 },
+        { L"ACPI\\AURA6031", AGXW_PROFILE_J516C },
+        { L"ACPI\\AURA8101", AGXW_PROFILE_J313 },
+        { L"ACPI\\AURA8151", AGXW_PROFILE_J804 },
+        { L"ACPI\\AURA8112", AGXW_PROFILE_T8112 },
+        { L"ACPI\\AURA6000", AGXW_PROFILE_T6000_V27 },
+        { L"ACPI\\AURA6001", AGXW_PROFILE_T6001 },
+        { L"ACPI\\AURA6002", AGXW_PROFILE_T6002 },
+        { L"ACPI\\AURA6020", AGXW_PROFILE_T6020 },
+        { L"ACPI\\AURA6021", AGXW_PROFILE_T6021 },
+        { L"ACPI\\AURA6022", AGXW_PROFILE_T6022 },
+        { L"ACPI\\AURA8122", AGXW_PROFILE_T8122 },
+        { L"ACPI\\AURA6030", AGXW_PROFILE_J514S },
+        { L"ACPI\\AURA8132", AGXW_PROFILE_T8132 },
+        { L"ACPI\\AURA6040", AGXW_PROFILE_T6040 },
+        { L"ACPI\\AURA6041", AGXW_PROFILE_T6041 },
+        { L"ACPI\\AURA8140", AGXW_PROFILE_T8140 },
+        { L"ACPI\\AURA6050", AGXW_PROFILE_T6050_S },
+        { L"ACPI\\AURA6051", AGXW_PROFILE_T6050_C },
+        { L"ACPI\\AURA6052", AGXW_PROFILE_T6050_D },
+    };
     WCHAR ids[256];
     ULONG bytes = 0;
     NTSTATUS status;
-    UNICODE_STRING expectedJ813, expectedJ516c;
-    RtlInitUnicodeString(&expectedJ813, L"ACPI\\AURA8171");
-    RtlInitUnicodeString(&expectedJ516c, L"ACPI\\AURA6031");
+    BOOLEAN genericMatch = FALSE;
     *Match = FALSE;
-    *IsJ516c = FALSE;
+    *ProfileId = AGXW_PROFILE_G14;
     RtlZeroMemory(ids, sizeof(ids));
     status = IoGetDeviceProperty(Pdo, DevicePropertyHardwareID, sizeof(ids), ids, &bytes);
     if (!NT_SUCCESS(status)) return status;
@@ -120,17 +203,34 @@ static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN
     for (ULONG i = 0; i + 1 < count && ids[i] != 0;) {
         ULONG end = i;
         UNICODE_STRING current;
+        UNICODE_STRING genericExpected;
         while (end < count && ids[end]) end++;
         if (end == count) return STATUS_DEVICE_CONFIGURATION_ERROR;
         current.Buffer = ids + i;
         current.Length = current.MaximumLength = (USHORT)((end - i) * sizeof(WCHAR));
-        if (RtlEqualUnicodeString(&current, &expectedJ813, TRUE)) {
-            *Match = TRUE;
-        } else if (RtlEqualUnicodeString(&current, &expectedJ516c, TRUE)) {
-            *Match = TRUE;
-            *IsJ516c = TRUE;
+        for (ULONG t = 0; t < RTL_NUMBER_OF(kTable); t++) {
+            UNICODE_STRING expected;
+            RtlInitUnicodeString(&expected, kTable[t].Hwid);
+            if (RtlEqualUnicodeString(&current, &expected, TRUE)) {
+                *Match = TRUE;
+                *ProfileId = kTable[t].ProfileId;
+                break;
+            }
+        }
+        RtlInitUnicodeString(&genericExpected, L"ACPI\\AURAAGX0");
+        if (RtlEqualUnicodeString(&current, &genericExpected, TRUE)) {
+            genericMatch = TRUE;
         }
         i = end + 1;
+    }
+    if (!*Match && genericMatch) {
+        uint32_t adtProfile = 0u;
+        if (AgxwResolveProfileFromLiveAdt(&adtProfile)) {
+            *Match = TRUE;
+            *ProfileId = adtProfile;
+        } else {
+            return STATUS_NOT_SUPPORTED;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -138,14 +238,20 @@ static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN
 NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     const DXGKRNL_INTERFACE *Dxgk, PBOOLEAN Handled)
 {
-    struct agxw_unified_resource memory[AGXW_UNIFIED_POOL_RESOURCES];
+    struct agxw_unified_resource memory[AGXW_UNIFIED_MAX_RESOURCES];
     struct agxw_unified_inventory inventory;
+    struct agxw_j804_extra_resources j804_extra;
     struct agxw_unified_resource local_pool;
     uint32_t has_local_pool = 0u;
     DXGK_DEVICE_INFO info;
     PPHYSICAL_MEMORY_RANGE ram = NULL;
     BOOLEAN match = FALSE;
+    uint32_t profileId = AGXW_PROFILE_G14;
+    const struct agxw_hardware_profile *profile = NULL;
     BOOLEAN isJ516c = FALSE;
+    BOOLEAN isJ514s = FALSE;
+    BOOLEAN isJ313 = FALSE;
+    BOOLEAN isJ804 = FALSE;
     BOOLEAN admitted = FALSE;
     ULONG count = 0;
     ULONG irqCount = 0;
@@ -172,9 +278,16 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     if (Adapter == NULL || Dxgk == NULL || Handled == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
     *Handled = FALSE;
-    status = AgxwUnifiedIdentity(Adapter->PhysicalDeviceObject, &match, &isJ516c);
+    status = AgxwUnifiedIdentity(Adapter->PhysicalDeviceObject, &match, &profileId);
     if (!NT_SUCCESS(status)) return status;
     if (!match) return STATUS_SUCCESS;
+    profile = agxw_profile_lookup(profileId);
+    if (profile == NULL || !agxw_profile_is_unified(profile))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    isJ516c = (profileId == AGXW_PROFILE_J516C);
+    isJ514s = (profileId == AGXW_PROFILE_J514S);
+    isJ313 = (profileId == AGXW_PROFILE_J313);
+    isJ804 = (profileId == AGXW_PROFILE_J804);
     *Handled = TRUE;
     /* A retained owner cannot replace either half of its snapshot. */
     if (Adapter->J813UnifiedResourcesReady || Adapter->Started ||
@@ -182,6 +295,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
         Adapter->G17Session != NULL)
         return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(&inventory, sizeof(inventory));
+    RtlZeroMemory(&j804_extra, sizeof(j804_extra));
     RtlZeroMemory(&local_pool, sizeof(local_pool));
     RtlZeroMemory(&record, sizeof(record));
     RtlZeroMemory(&walk, sizeof(walk));
@@ -210,8 +324,13 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
             (SIZE_T)info.TranslatedResourceList->List[0].PartialResourceList.Count *
                 AGXW_UNIFIED_CM_DESCRIPTOR_BYTES;
         walked_list = TRUE;
-        if (agxw_unified_resource_walk_ex((const uint8_t *)info.TranslatedResourceList, bytes,
-                                       memory, &walked, &walkedIrqs, &walk.report) != 0) {
+        if ((isJ804
+                 ? agxw_unified_resource_walk_j804(
+                       (const uint8_t *)info.TranslatedResourceList, bytes,
+                       memory, &walked, &walkedIrqs, &walk.report)
+                 : agxw_unified_resource_walk_ex(
+                       (const uint8_t *)info.TranslatedResourceList, bytes,
+                       memory, &walked, &walkedIrqs, &walk.report)) != 0) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
         }
         count = (ULONG)walked;
@@ -232,14 +351,39 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
         }
     }
     ram = MmGetPhysicalMemoryRanges();
-    if (isJ516c) {
+    if (isJ804) {
+        if (agxw_j804_unified_resources(
+                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
+                &inventory, &j804_extra) != 0) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
+        }
+    } else if (isJ514s) {
+        if (agxw_j514s_unified_resources(
+                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
+                &inventory) != 0) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
+        }
+    } else if (isJ516c) {
         if (agxw_j516c_unified_resources(
                 memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
                 &inventory) != 0) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
         }
-    } else if (agxw_unified_resources_with_pool(
-            memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
+    } else if (isJ313) {
+        if (agxw_j313_unified_resources(
+                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
+                &inventory) != 0) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
+        }
+    } else if (profileId == AGXW_PROFILE_J813 || profileId == AGXW_PROFILE_J704) {
+        if (agxw_unified_resources_with_pool(
+                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
+                &inventory, &local_pool, &has_local_pool) != 0) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
+        }
+    } else if (agxw_multi_unified_resources(
+            memory, count, irqCount, agxw_profile_is_single_asc(profile),
+            profile->uat.oas, AgxwUnifiedRamOverlap, ram,
             &inventory, &local_pool, &has_local_pool) != 0) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
     }
@@ -250,7 +394,11 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
                          inventory.display, ASI_DIRECT_RESOURCE_COUNT);
     if (NT_SUCCESS(status)) {
         Adapter->J813UnifiedResources = inventory;
+        Adapter->J804ExtraResources = j804_extra;
+        Adapter->UnifiedProfileId = profileId;
         Adapter->IsJ516cUnified = isJ516c;
+        Adapter->IsJ313Unified = isJ313;
+        Adapter->IsJ804Unified = isJ804;
         Adapter->J813LocalPool = local_pool;
         Adapter->J813HasLocalPool = has_local_pool;
         Adapter->J813InterruptCount = irqCount;

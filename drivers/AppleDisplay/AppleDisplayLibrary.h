@@ -80,5 +80,9 @@ VOID AppleDisplayLibraryGetVSyncFrequency(
     const PVOID Context, UINT *Numerator, UINT *Denominator);
 BOOLEAN AppleDisplayLibraryHardwareCursorReady(_In_ const PVOID Context);
 BOOLEAN AppleDisplayLibraryIsPanelPowered(_In_ const PVOID Context);
+BOOLEAN AppleDisplayLibraryIsCommitted(_In_ const PVOID Context);
+VOID AppleDisplayLibraryBlankForTopologyRelease(_In_ const PVOID Context);
+VOID AppleDisplayLibraryGetActiveSourceMode(
+    _In_ const VOID *Context, _Out_ UINT *Width, _Out_ UINT *Height);
 
 #endif /* ASI_APPLE_DISPLAY_LIBRARY_H */

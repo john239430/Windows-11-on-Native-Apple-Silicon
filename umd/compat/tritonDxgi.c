@@ -24,6 +24,7 @@
 #include "triton.h"
 #include "tritonDxgi.h"
 #include "tritonFirstDraw.h"
+#include "agxw_contract.h"
 #include "tritonPresent.h"
 #include "triton_log.h"
 
@@ -170,15 +171,52 @@ tritonPresentPublishDirect(PTRITON_DEVICE pD)
     return hr;
 }
 
-/* Redirected surfaces do not have the KMD display worker's allocation-scoped
- * gpu_dirty defer. Complete their render queue before publishing them to DWM.
- * Direct primaries deliberately do not take this CPU wait. */
+/* Flush alone does not establish completion for another owner. Older
+ * nested devices may only implement the D3D11 event query interface. */
+static HRESULT
+tritonPresentWaitQuery(PTRITON_DEVICE pD)
+{
+    D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0u };
+    ID3D11Query *query = NULL;
+    HRESULT hr;
+    ULONGLONG deadline;
+
+    if (pD->pDev1 == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+    hr = ID3D11Device1_CreateQuery(pD->pDev1, &desc, &query);
+    if (FAILED(hr))
+        return hr;
+    ID3D11DeviceContext1_End(pD->pCtx1, (ID3D11Asynchronous *)query);
+    ID3D11DeviceContext1_Flush(pD->pCtx1);
+    deadline = GetTickCount64() + TRITON_PRESENT_DEADLINE_MS *
+               (1u + TRITON_PRESENT_MAX_EXTENSIONS);
+    for (;;) {
+        hr = ID3D11DeviceContext1_GetData(pD->pCtx1,
+            (ID3D11Asynchronous *)query, NULL, 0u, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (SUCCEEDED(hr)) {
+            HRESULT reason = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+            if (FAILED(reason))
+                hr = reason;
+        }
+        if (hr != S_FALSE)
+            break;
+        if (GetTickCount64() >= deadline) {
+            hr = DXGI_ERROR_DEVICE_HUNG;
+            break;
+        }
+        Sleep(1);
+    }
+    ID3D11Query_Release(query);
+    return hr;
+}
+
+/* Wait for the producer on redirected surfaces and G13 primaries. */
 static HRESULT
 tritonPresentFlushAndWait(PTRITON_DEVICE pD)
 {
     ID3D11Fence *fence = NULL;
     HANDLE event = NULL;
-    UINT64 value;
+    UINT64 value, completed;
     BOOL armed = FALSE;
     HRESULT hr = S_OK;
     unsigned extensions = 0u;
@@ -188,9 +226,17 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
         return DXGI_ERROR_UNSUPPORTED;
 
     EnterCriticalSection(&pD->presentLock);
+    if (pD->GpuGeneration == 13u && pD->pDev1 != NULL) {
+        hr = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+        if (FAILED(hr)) {
+            LeaveCriticalSection(&pD->presentLock);
+            return hr;
+        }
+    }
     if (!tritonPresentEnsureFenceLocked(pD)) {
         LeaveCriticalSection(&pD->presentLock);
-        return DXGI_ERROR_UNSUPPORTED;
+        return pD->GpuGeneration == 13u ? tritonPresentWaitQuery(pD)
+                                        : DXGI_ERROR_UNSUPPORTED;
     }
 
     value = ++pD->presentFenceValue;
@@ -202,10 +248,14 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
         LeaveCriticalSection(&pD->presentLock);
         return hr;
     }
-    ID3D11DeviceContext1_Flush(pD->pCtx1);
-    if (ID3D11Fence_GetCompletedValue(pD->pPresentFence) >= value) {
+    /* DXVK Signal already executes an explicit flush. A second flush
+     * on every G13 present adds a redundant submission boundary. */
+    if (pD->GpuGeneration != 13u)
+        ID3D11DeviceContext1_Flush(pD->pCtx1);
+    completed = ID3D11Fence_GetCompletedValue(pD->pPresentFence);
+    if (completed >= value) {
         LeaveCriticalSection(&pD->presentLock);
-        return S_OK;
+        return completed == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
     }
 
     event = tritonPresentTakeEventLocked(pD);
@@ -217,7 +267,7 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
         ;
     hr = ID3D11Fence_SetEventOnCompletion(pD->pPresentFence, value, event);
     if (FAILED(hr)) {
-        tritonPresentReturnEventLocked(pD, event, TRUE);
+        tritonPresentReturnEventLocked(pD, event, FALSE);
         LeaveCriticalSection(&pD->presentLock);
         return hr;
     }
@@ -241,9 +291,25 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
             hr = DXGI_ERROR_DEVICE_HUNG;
             break;
         }
-        wait_result = WaitForSingleObject(event, (DWORD)(deadline - now));
-        if (wait_result == WAIT_TIMEOUT)
+        /* A delayed event must not park the compositor for an entire
+         * second after the fence has retired. Recheck the actual value
+         * without rearming the same event or extending the deadline. */
+        DWORD slice = (DWORD)(deadline - now);
+        if (pD->GpuGeneration == 13u && slice > 1u)
+            slice = 1u;
+        wait_result = WaitForSingleObject(event, slice);
+        if (wait_result == WAIT_TIMEOUT) {
+            /* A reset can leave the event unsignalled. Stop waiting as
+             * soon as the nested device reports removal. */
+            if (pD->GpuGeneration == 13u) {
+                HRESULT reason = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+                if (FAILED(reason)) {
+                    hr = reason;
+                    break;
+                }
+            }
             continue;
+        }
         if (wait_result != WAIT_OBJECT_0) {
             hr = HRESULT_FROM_WIN32(GetLastError());
             break;
@@ -260,14 +326,16 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
         armed = TRUE;
     }
 
-    if (SUCCEEDED(hr) && ID3D11Fence_GetCompletedValue(fence) < value)
+    completed = ID3D11Fence_GetCompletedValue(fence);
+    if (completed == UINT64_MAX)
+        hr = DXGI_ERROR_DEVICE_REMOVED;
+    else if (SUCCEEDED(hr) && completed < value)
         hr = DXGI_ERROR_DEVICE_HUNG;
     EnterCriticalSection(&pD->presentLock);
     tritonPresentReturnEventLocked(pD, event, armed);
     LeaveCriticalSection(&pD->presentLock);
 #if AGX_GPU_DIAG >= 2
     if (FAILED(hr)) {
-        UINT64 completed = ID3D11Fence_GetCompletedValue(fence);
         HRESULT removed = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
 
         TR_LOG("present-fence: redirected surface blocked hr=0x%08lx value=%llu "
@@ -311,6 +379,8 @@ tritonCopyPresentToRuntimeAllocation(PTRITON_DEVICE pD,
         src->Width > (UINT_MAX / 4u))
         return DXGI_ERROR_UNSUPPORTED;
     switch (src->Format) {
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
     case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -335,6 +405,12 @@ tritonCopyPresentToRuntimeAllocation(PTRITON_DEVICE pD,
            (unsigned)src->hKMAllocation);
     ID3D11DeviceContext1_CopyResource(
         pD->pCtx1, (ID3D11Resource *)src->pPresentStaging, src->pResource);
+    if (pD->GpuGeneration == 13u) {
+        ID3D11DeviceContext1_Flush(pD->pCtx1);
+        hr = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+        if (FAILED(hr))
+            goto done;
+    }
     TR_LOG("present: CPU shadow map begin allocation=%u",
            (unsigned)src->hKMAllocation);
     hr = ID3D11DeviceContext1_Map(
@@ -345,9 +421,47 @@ tritonCopyPresentToRuntimeAllocation(PTRITON_DEVICE pD,
     if (FAILED(hr))
         goto done;
     mapped_ok = TRUE;
+    /* A reset during blocking Map can leave an apparently valid zeroed
+     * staging resource. Never publish those bytes to the framebuffer. */
+    if (pD->GpuGeneration == 13u) {
+        hr = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+        if (FAILED(hr))
+            goto done;
+    }
     if (mapped.pData == NULL || mapped.RowPitch < row_bytes) {
         hr = E_FAIL;
         goto done;
+    }
+
+    if (src->IsPresentable && pD->KTCallbacks.pfnEscapeCb != NULL &&
+        pD->pAdapter != NULL && pD->pAdapter->hRTAdapter.handle != NULL) {
+        struct {
+            struct agxw_escape_header hdr;
+            struct agxw_g13_present_fb fb;
+        } blob;
+        D3DDDICB_ESCAPE esc;
+        HRESULT esc_hr;
+
+        memset(&blob, 0, sizeof(blob));
+        blob.hdr.magic = AGXW_ESCAPE_MAGIC;
+        blob.hdr.version = AGXW_ESCAPE_VERSION;
+        blob.hdr.op = AGXW_ESC_G13_PRESENT_FB;
+        blob.hdr.payload_size = sizeof(blob.fb);
+        blob.fb.user_va = (uint64_t)(uintptr_t)mapped.pData;
+        blob.fb.width = src->Width;
+        blob.fb.height = src->Height;
+        blob.fb.row_pitch = mapped.RowPitch;
+        blob.fb.allocation = (uint32_t)src->hKMAllocation;
+        memset(&esc, 0, sizeof(esc));
+        esc.hDevice = pD->hRTDevice.handle;
+        esc.pPrivateDriverData = &blob;
+        esc.PrivateDriverDataSize = sizeof(blob);
+        esc_hr = pD->KTCallbacks.pfnEscapeCb(
+            pD->pAdapter->hRTAdapter.handle, &esc);
+        if (SUCCEEDED(esc_hr) && blob.hdr.status == 0) {
+            hr = S_OK;
+            goto done;
+        }
     }
 
     lock.hAllocation = src->hKMAllocation;
@@ -634,10 +748,11 @@ tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
-    if (src->IsLinearScanout) {
+    /* G13 needs completion before handoff, including linear scanout. */
+    if (src->IsLinearScanout && pD->GpuGeneration >= 15u) {
         *stage = FD_P_PUBLISH_DIRECT;
         hr = tritonPresentPublishDirect(pD);
-    } else {
+    } else if (!src->UsesCpuPresentCopy) {
         *stage = FD_P_FLUSH_WAIT;
         hr = tritonPresentFlushAndWait(pD);
     }
@@ -731,6 +846,7 @@ tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
     r = (PTRITON_RESOURCE)(uintptr_t)args->hResource;
     drain = tritonFdMapOn();
     trace = drain && InterlockedIncrement(&recorded) <= 16;
+    drain = drain || (pD != NULL && pD->GpuGeneration == 13u);
     cb.hPrimaryAllocation = r != NULL ? r->hKMAllocation : 0;
     if (pD == NULL || cb.hPrimaryAllocation == 0 ||
         pD->KTCallbacks.pfnSetDisplayModeCb == NULL) {
@@ -933,8 +1049,13 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
             dstSubresource, dstLeft, dstTop, 0, src->pResource, srcSubresource,
             &box);
     }
-    if (flags.Present)
+    if (flags.Present) {
+        if (dst->UsesCpuPresentCopy)
+            return tritonCopyPresentToRuntimeAllocation(pD, dst);
+        if (pD->GpuGeneration == 13u)
+            return tritonPresentFlushAndWait(pD);
         ID3D11DeviceContext1_Flush(pD->pCtx1);
+    }
     return S_OK;
 }
 
@@ -985,7 +1106,7 @@ tritonDxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
      */
     {
         HRESULT hr = tritonPresentFlushAndWait(pD);
-        if (hr == DXGI_ERROR_UNSUPPORTED) {
+        if (hr == DXGI_ERROR_UNSUPPORTED && pD->GpuGeneration != 13u) {
             ID3D11DeviceContext1_Flush(pD->pCtx1);
             hr = S_OK;
         }
@@ -1291,8 +1412,13 @@ tritonSubmitMpoNow(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
         *stage = FD_P_CPU_COPY;
         hr = tritonCopyPresentToRuntimeAllocation(pD, resource);
         if (SUCCEEDED(hr)) {
-            *stage = FD_P_PUBLISH_DIRECT;
-            hr = tritonPresentPublishDirect(pD);
+            if (pD->GpuGeneration >= 15u) {
+                *stage = FD_P_PUBLISH_DIRECT;
+                hr = tritonPresentPublishDirect(pD);
+            } else {
+                *stage = FD_P_FLUSH_WAIT;
+                hr = tritonPresentFlushAndWait(pD);
+            }
         }
         if (FAILED(hr))
             goto Done;

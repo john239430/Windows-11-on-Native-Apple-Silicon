@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 12/17/2026,1.0.0.0
+CatalogFile = AppleSepAttest.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleSepAttest.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleSepAttest.DeviceDesc% = AppleSepAttest_Install, ACPI\AURASEC0
+
+[AppleSepAttest_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleSepAttest.sys
+
+[AppleSepAttest_Install.NT.HW]
+AddReg = AppleSepAttest_Security_AddReg
+
+[AppleSepAttest_Security_AddReg]
+; SYSTEM and Built-in Administrators only (matches Linux /dev/sep-attest 0600 CAP_SYS_ADMIN)
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[AppleSepAttest_Install.NT.Services]
+AddService = AppleSepAttest, %SPSVCINST_ASSOCSERVICE%, AppleSepAttest_Service
+
+[AppleSepAttest_Service]
+DisplayName = %AppleSepAttest.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+LoadOrderGroup = Extended Base
+ServiceBinary = %13%\AppleSepAttest.sys
+
+[AppleSepAttest_Install.NT.Wdf]
+KmdfService = AppleSepAttest, AppleSepAttest_Wdf
+
+[AppleSepAttest_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple SEP Attestation driver"
+AppleSepAttest.DeviceDesc = "Aurora Apple SEP Read-Only Attestation Device"
+AppleSepAttest.ServiceDesc = "Aurora Apple SEP Read-Only Attestation driver"

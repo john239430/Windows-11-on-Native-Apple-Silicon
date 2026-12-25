@@ -119,11 +119,16 @@ static void dump_refcount_state(HANDLE h) {
         return;
     }
     printf("Refcount: effective=%u manual=%u handle=%u auto=%u (watcher=%u enabled=%u) "
-           "acq=%u rel=%u on=%u off=%u ovf=%u\n",
+           "acq=%u rel=%u on=%u off=%u ovf=%u flags=0x%x(hw=%u img=%u pwr=%u prism=%u)\n",
            st.EffectiveTso, st.ManualPin, st.HandleSessions, st.AutoSessions,
            st.AutoWatcherRegistered, st.AutoWatchEnabled,
            st.TotalAcquires, st.TotalReleases,
-           st.TotalTransitionsOn, st.TotalTransitionsOff, st.AutoTableOverflow);
+           st.TotalTransitionsOn, st.TotalTransitionsOff, st.AutoTableOverflow,
+           st.Reserved,
+           (st.Reserved & APPLE_TSO_STATE_FLAG_HW_VERIFIED) ? 1u : 0u,
+           (st.Reserved & APPLE_TSO_STATE_FLAG_IMAGE_WATCHER) ? 1u : 0u,
+           (st.Reserved & APPLE_TSO_STATE_FLAG_POWER_CALLBACK) ? 1u : 0u,
+           (st.Reserved & APPLE_TSO_STATE_FLAG_PRISM_MANAGED) ? 1u : 0u);
 }
 
 static int do_query(HANDLE h, int verbose_isa) {

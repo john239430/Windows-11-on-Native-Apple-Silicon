@@ -830,6 +830,72 @@ static void test_dispatch_device_loss_allowlist(void)
           "device loss rejects an unknown ioctl id");
 }
 
+static void test_t6000_measured_params(void)
+{
+    struct agxkmd_t6000_id_registers registers;
+    struct agxkmd_t6000_identity identity;
+    struct ntasi_kmd_uapi_params_global p;
+    struct ntasi_kmd_uapi_params_global out;
+
+    memset(&registers, 0, sizeof(registers));
+    registers.id_version = 0x04031000u;
+    registers.id_counts_1 = 8u;
+    registers.id_counts_2 = 4u << 16;
+    registers.id_clusters = 2u << 12;
+    registers.core_masks[0] = 0x0000ffffu;
+    registers.core_masks[1] = 0u;
+
+    agxkmd_t6000_params_provisional(&p);
+    check(p.gpu_generation == 13u && p.gpu_variant == (uint32_t)'S' &&
+              p.chip_id == 0x6000u && p.num_dies == 1u,
+          "T6000 provisional identity is G13S/0x6000");
+    check(p.vm_start == 0x4000ull && p.vm_end == 0x7fffff8000ull &&
+              p.vm_kernel_min_size == 0x20000000ull,
+          "T6000 keeps the G13/G14 39-bit VM window");
+
+    check(agxkmd_t6000_identity_decode(&registers, &identity) ==
+              AGXKMD_T6020_ID_OK,
+          "decode T6000 ID_VERSION generation 4, variant S");
+    check(identity.num_clusters == 2u && identity.num_cores == 8u &&
+              identity.core_masks[0] == 0xffu &&
+              identity.core_masks[1] == 0xffu &&
+              identity.total_active_cores == 16u &&
+              identity.num_gps == 4u,
+          "T6000 two-cluster/eight-core topology and split core masks");
+    check(agxkmd_t6000_params_measured(&registers, 1296000u, false, &p) ==
+              AGXKMD_T6020_ID_OK,
+          "build T6000 GET_PARAMS from measured identity");
+    check(p.gpu_generation == 13u && p.num_clusters_total == 2u &&
+              p.num_cores_per_cluster == 8u &&
+              p.core_masks[0] == 0xffu && p.core_masks[1] == 0xffu &&
+              p.max_frequency_khz == 1296000u,
+          "T6000 measured record carries generation, masks and max frequency");
+    check(agxkmd_t6000_params_publish(true, &p, &out) ==
+              AGXKMD_T6020_PARAMS_MEASURED &&
+              out.gpu_generation == 13u && out.num_clusters_total == 2u,
+          "T6000 publish accepts a complete G13 record");
+    out.gpu_generation = 14u;
+    check(agxkmd_t6000_params_publish(true, &out, &p) ==
+              AGXKMD_T6020_PARAMS_PROVISIONAL &&
+              p.gpu_generation == 13u,
+          "T6000 publish refuses a G14X-labelled record");
+
+    registers.id_version = 0x06031000u;
+    check(agxkmd_t6000_identity_decode(&registers, &identity) ==
+              AGXKMD_T6020_ID_ERR_VERSION,
+          "T6000 decoder rejects the G14X generation code");
+    registers.id_version = 0x04031000u;
+    registers.id_clusters = 0u;
+    check(agxkmd_t6000_identity_decode(&registers, &identity) ==
+              AGXKMD_T6020_ID_ERR_TOPOLOGY,
+          "T6000 decoder rejects zero clusters");
+    registers.id_clusters = 2u << 12;
+    registers.core_masks[0] = 0x0001ffffu;
+    check(agxkmd_t6000_identity_decode(&registers, &identity) ==
+              AGXKMD_T6020_ID_ERR_CORE_MASK,
+          "T6000 decoder rejects leftover core-mask bits");
+}
+
 int main(void)
 {
     test_objtable_vm();
@@ -842,6 +908,7 @@ int main(void)
     test_t6020_provisional_params();
     test_t6020_measured_params();
     test_t6020_params_publish();
+    test_t6000_measured_params();
     test_validate_vm_create();
     test_validate_vm_bind();
     test_validate_gem_create();

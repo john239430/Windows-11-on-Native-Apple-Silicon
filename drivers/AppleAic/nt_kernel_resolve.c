@@ -251,16 +251,14 @@ ntasi_nt_image_parse(const uint8_t *base, uint32_t size, uint64_t base_va,
          * a host view those bytes are zero-filled rather than present.
          */
         s->size = raw_size < virtual_size ? raw_size : virtual_size;
+        s->virtual_size = virtual_size;
         if (s->size != 0u && !ntasi_image_readable(out, s->rva, s->size)) {
             return NTASI_NT_RESOLVE_TRUNCATED;
         }
-        s->executable = (characteristics & NTASI_SCN_MEM_EXECUTE) != 0u ? 1u
-                                                                        : 0u;
-        s->writable = (characteristics & NTASI_SCN_MEM_WRITE) != 0u ? 1u : 0u;
-        s->pageable = (ntasi_name_has_page_prefix(s->name) &&
-                       !ntasi_name_is_pagelk(s->name))
-                          ? 1u
-                          : 0u;
+        s->executable = (characteristics & NTASI_SCN_MEM_EXECUTE) != 0u;
+        s->writable = (characteristics & NTASI_SCN_MEM_WRITE) != 0u;
+        s->pageable = ntasi_name_has_page_prefix(s->name) &&
+                      !ntasi_name_is_pagelk(s->name);
     }
     out->section_count = section_count;
     return NTASI_NT_RESOLVE_OK;
@@ -477,7 +475,8 @@ ntasi_nt_resolve_bl_site(const struct ntasi_nt_image *image,
 
 enum ntasi_nt_resolve_status
 ntasi_nt_resolve_data_pointer_slot(const struct ntasi_nt_image *image,
-                                   uint64_t value, uint32_t *rva_out)
+                                   uint64_t value, uint32_t list_head_rva,
+                                   uint32_t *rva_out)
 {
     struct ntasi_unique found = {0, 0};
     uint32_t section;
@@ -494,12 +493,24 @@ ntasi_nt_resolve_data_pointer_slot(const struct ntasi_nt_image *image,
         uint32_t rva;
         uint32_t end;
 
-        if (!ntasi_section_is_scannable_data(s) || s->size < 8u) {
+        if (!ntasi_section_is_scannable_data(s) || s->virtual_size < 8u) {
             continue;
         }
+        /*
+         * The whole mapped section, not just its file-backed part: both
+         * wanted globals are zero-initialised and live in the tail (MEASURED
+         * on 26100.10248: .data has 0x10200 bytes on disk, the controller
+         * slot is at +0x10638).
+         */
+        if (!ntasi_image_readable(image, s->rva, s->virtual_size)) {
+            return NTASI_NT_RESOLVE_TRUNCATED;
+        }
         rva = (s->rva + 7u) & ~7u;
-        end = s->rva + s->size - 8u;
+        end = s->rva + s->virtual_size - 8u;
         for (; rva <= end; rva += 8u) {
+            if (rva == list_head_rva || rva == list_head_rva + 8u) {
+                continue;
+            }
             if (ntasi_rd64(image->base + rva) == value) {
                 ntasi_unique_add(&found, rva);
             }

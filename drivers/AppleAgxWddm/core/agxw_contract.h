@@ -118,9 +118,11 @@ extern "C" {
 #define AGXW_ADAPTER_IDENTITY_MAGIC   0x57584741u /* 'AGXW', little-endian */
 #define AGXW_ADAPTER_IDENTITY_VERSION 1u
 
-/* High-bit UMD admission policy flags mirrored in agxw_adapter_identity.features
- * so sandboxed AppContainer/UWP/WinUI3 processes (which cannot open HKLM service
- * or display-class keys) read the KMD-verified policy through QueryAdapterInfo. */
+/* High-bit KMD capability & UMD admission policy flags mirrored in
+ * agxw_adapter_identity.features so UMD/Mesa can negotiate EL1 direct-WB cache
+ * cleaning and sandboxed AppContainer/UWP/WinUI3 processes (which cannot open
+ * HKLM service or display-class keys) read KMD policy over QueryAdapterInfo. */
+#define AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN (UINT64_C(1) << 58)
 #define AGXW_IDENTITY_FEAT_D3D11_TEST    (UINT64_C(1) << 59)
 #define AGXW_IDENTITY_FEAT_D3D11_PRESENT (UINT64_C(1) << 60)
 #define AGXW_IDENTITY_FEAT_D3D11_ALL     (UINT64_C(1) << 61)
@@ -137,8 +139,9 @@ struct agxw_adapter_identity {
     uint32_t gpu_revision;     /* BCD; 0x10 == "B0", 0x20 == "C0" */
     uint32_t contract_version; /* AGXW_CONTRACT_VERSION */
     uint64_t features;         /* enum ntasi_kmd_uapi_feature bits, mirrored */
-    uint32_t params_blob_size; /* AGXW_PARAMS_GLOBAL_SIZE (G13/G14) or
-                                * AGXW_PARAMS_GLOBAL_G17_SIZE (G17 render) */
+    uint32_t params_blob_size; /* AGXW_PARAMS_GLOBAL_SIZE (G14), or
+                                * AGXW_PARAMS_GLOBAL_G17_SIZE for G13 and
+                                * the G17 render adapter */
     uint32_t submit_private_max_version; /* Highest accepted submit version */
 };
 
@@ -650,6 +653,8 @@ enum agxw_tdr_recovery_stage {
      * after closing submit admission.  RestartFromTimeout may leave this
      * healthy epoch intact instead of poisoning an empty queue. */
     AGXW_TDR_RECOVERY_STAGE_BENIGN_IDLE = 23,
+    AGXW_TDR_RECOVERY_STAGE_ASC_POWER_CYCLE = 24,
+    AGXW_TDR_RECOVERY_STAGE_ASC_MAILBOX_DRAIN = 25,
 };
 
 enum agxw_lifecycle_restart_stage {
@@ -3216,6 +3221,15 @@ enum agxw_adopt_failure_reason {
 #define AGXW_J414S_GPU_REVISION   0x10u /* "B0" (Linux); J414s letter unverified */
 #define AGXW_J414S_MAX_FREQUENCY_KHZ 1398000u
 
+/* T6000 / M1 Pro pinned values. The maximum is the last entry of this J316s
+ * machine's live /arm-io/sgx "perf-states" table (1,296,000,000 Hz); Mu should
+ * publish the same number as ntasp,gpu-max-frequency-khz so this is only the
+ * fallback when _DSD is unavailable. */
+#define AGXW_T6000_CHIP_ID        0x6000u
+#define AGXW_T6000_GPU_GENERATION 13u
+#define AGXW_T6000_GPU_VARIANT    0x53u /* 'S' */
+#define AGXW_T6000_MAX_FREQUENCY_KHZ 1296000u
+
 /* Synthetic PCI-style identity reported through DxgkDdiGetVendorAndDevice, if
  * dxgkrnl asks. Advisory only -- see the header comment above. */
 #define AGXW_PCI_VENDOR_ID 0x106Bu /* Apple Inc., real PCI-SIG assignment */
@@ -3338,7 +3352,16 @@ enum agxw_alloc_flags {
      * stays out of AGXW_ALLOC_FLAGS_ALL and every consumer refuses it.  It
      * joins FLAGS_ALL only in the same commit as the kernel's check.
      */
-    AGXW_ALLOC_LINEAR_TIGHT = (1u << 10)
+    AGXW_ALLOC_LINEAR_TIGHT = (1u << 10),
+    /*
+     * AGXW_ALLOC_EXPLICIT_CPU_SYNC: VM-private, CPU-visible read-only or
+     * executable command-memory allocation whose CPU writes are explicitly
+     * declared in the submit v6 read_ranges vector before GPU use (or synced
+     * as a whole via AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS on overflow). KMD
+     * skips these allocations during the unconditional per-submit
+     * CpuAuthShadow walk unless AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS is set.
+     */
+    AGXW_ALLOC_EXPLICIT_CPU_SYNC = (1u << 11)
 };
 
 #define AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP (1u << 3)
@@ -3346,8 +3369,8 @@ enum agxw_alloc_flags {
 #define AGXW_ALLOC_FLAGS_ALL                                                  \
     (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE |    \
      AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY | AGXW_ALLOC_PITCH_ALIGN128 | \
-     AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING |                 \
-     AGXW_ALLOC_DIRECT_SCANOUT)
+     AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING |                   \
+     AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_EXPLICIT_CPU_SYNC)
 
 _Static_assert((AGXW_ALLOC_FLAGS_ALL & AGXW_ALLOC_LINEAR_TIGHT) == 0,
                "LINEAR_TIGHT is reserved until the kernel checks its layout");
@@ -3681,11 +3704,46 @@ int agxw_handle_is_plausible(uint32_t handle);
 #define AGXW_SEGMENT_LOCAL 2u
 #define AGXW_SEGMENT_COUNT 2u
 
-/* Node topology (CONTRACT.md SS5.3): one node, both 3D and compute, because
- * AGX sequences VDM and CDM as sub-queues inside a single command queue via
- * drm_asahi_cmd_header's vdm_barrier/cdm_barrier. */
-#define AGXW_NODE_COUNT 1u
-#define AGXW_NODE_3D 0u
+/* Node topology:
+ *   Node 0: 3D/Compute (AGX VDM + CDM + paging companion)
+ *   Node 1: Video Decode (Apple AVD telemetry / Task Manager engine)
+ *   Node 2: Video Encode (Apple AVE telemetry / Task Manager engine)
+ *   Node 3: Copy (DMA / copy telemetry / Task Manager engine)
+ *   Node 4: Video Processing (color/scale/post-proc telemetry / Task Manager engine) */
+#define AGXW_NODE_COUNT            5u
+#define AGXW_NODE_3D               0u
+#define AGXW_NODE_VIDEO_DECODE     1u
+#define AGXW_NODE_VIDEO_ENCODE     2u
+#define AGXW_NODE_COPY             3u
+#define AGXW_NODE_VIDEO_PROCESSING 4u
+
+/* Video node DMA private data carried in SubmitCommandVirtual/SubmitCommand
+ * pDmaBufferPrivateData for Nodes 1 & 2. */
+#define AGXW_VIDEO_DMA_MAGIC    0x56444D41u /* 'AMDV', little-endian */
+#define AGXW_VIDEO_DMA_VERSION  1u
+#define AGXW_VIDEO_DMA_OP_NOOP  0u
+#define AGXW_VIDEO_DMA_OP_BEGIN 1u
+
+struct agxw_video_dma_private {
+    uint32_t magic;       /* AGXW_VIDEO_DMA_MAGIC */
+    uint32_t version;     /* AGXW_VIDEO_DMA_VERSION */
+    uint32_t op;          /* AGXW_VIDEO_DMA_OP_* */
+    uint32_t timeout_ms;  /* clamped to [50, 1500] ms */
+    uint64_t tag;         /* caller token matched by AGXW_ESC_VIDEO_COMPLETE */
+};
+
+_Static_assert(offsetof(struct agxw_video_dma_private, magic) == 0,
+               "video_dma.magic");
+_Static_assert(offsetof(struct agxw_video_dma_private, version) == 4,
+               "video_dma.version");
+_Static_assert(offsetof(struct agxw_video_dma_private, op) == 8,
+               "video_dma.op");
+_Static_assert(offsetof(struct agxw_video_dma_private, timeout_ms) == 12,
+               "video_dma.timeout_ms");
+_Static_assert(offsetof(struct agxw_video_dma_private, tag) == 16,
+               "video_dma.tag");
+_Static_assert(sizeof(struct agxw_video_dma_private) == 24,
+               "sizeof video_dma_private");
 
 /* -------------------------------------------------------------------------
  * Submission -- D3DKMT_SUBMITCOMMAND.
@@ -3755,6 +3813,11 @@ _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 /* Negotiated v6 only: every possible primary write in this one hardware
  * command is covered by its write vector. Not a claim about private scratch. */
 #define AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE 0x00000010u
+/* Negotiated v6 only: UMD overflowed the bounded read_ranges vector for
+ * AGXW_ALLOC_EXPLICIT_CPU_SYNC command-memory allocations in this submit; KMD
+ * must include explicit-sync allocations in its pre-submit CpuAuthShadow walk
+ * for this submission. */
+#define AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS  0x00000020u
 #define AGXW_SUBMIT_FLAGS_ALL \
     (AGXW_SUBMIT_WRITE_SET_COMPLETE | AGXW_SUBMIT_READ_SET_COMPLETE | \
      AGXW_SUBMIT_CLEAN_SET_COMPLETE)
@@ -3962,8 +4025,48 @@ enum agxw_escape_op {
     AGXW_ESC_GET_POOL = 2,   /* payload: struct agxw_escape_pool */
     /* Op 3 is reserved for VM_STATUS; it is not implemented or admitted. */
     AGXW_ESC_QUERY_ALLOCATION = 4, /* payload: struct agxw_allocation_info */
-    AGXW_ESC_OP_COUNT = 5
+    AGXW_ESC_G13_PRESENT_FB = 5,
+    AGXW_ESC_G13_PERF = 6,
+    AGXW_ESC_VIDEO_COMPLETE = 7, /* payload: struct agxw_video_complete */
+    AGXW_ESC_OP_COUNT = 8
 };
+
+struct agxw_video_complete {
+    uint32_t node_ordinal; /* 1..AGXW_NODE_COUNT-1 (Decode/Encode/Copy/VideoProc) */
+    uint32_t flags;        /* MBZ */
+    uint64_t tag;          /* matches agxw_video_dma_private::tag */
+};
+
+_Static_assert(offsetof(struct agxw_video_complete, node_ordinal) == 0,
+               "video_complete.node_ordinal");
+_Static_assert(offsetof(struct agxw_video_complete, flags) == 4,
+               "video_complete.flags");
+_Static_assert(offsetof(struct agxw_video_complete, tag) == 8,
+               "video_complete.tag");
+_Static_assert(sizeof(struct agxw_video_complete) == 16,
+               "sizeof video_complete");
+
+struct agxw_g13_perf_info {
+    uint32_t valid;
+    uint32_t hwdata_a_size;
+    uint32_t max_freq_mhz;
+    uint32_t freq_mhz_int;
+    uint32_t temp_c;
+    uint32_t avg_power_mw;
+    uint64_t update_ts;
+    uint32_t head_words[24];
+};
+
+struct agxw_g13_present_fb {
+    uint64_t user_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_pitch;
+    uint32_t allocation;
+    uint32_t reserved0;
+    uint32_t reserved1;
+};
+_Static_assert(sizeof(struct agxw_g13_present_fb) == 32, "g13_present_fb.size");
 
 /* Device-scoped, read-only metadata for an allocation opened by the caller.
  * This is the wire contract consumed by G17 Mesa's allocation-info v1.
@@ -4030,9 +4133,9 @@ _Static_assert(sizeof(struct agxw_escape_header) == 24, "sizeof escape_header");
 /* sizeof(drm_asahi_params_global) in Mesa cd05d39 / Linux e50ba38
  * asahi_drm.h: the 592-byte block plus usc_generation, gpu_hal_generation,
  * memory_limit and client_memory_limit (core/agxw_agx3_params.h). A tail
- * extension of the 592-byte layout, so the contract version is unchanged:
- * the G17 render adapter announces it in params_blob_size and answers only
- * that size. */
+ * extension of the 592-byte layout, so the contract version is unchanged.
+ * G13 and the G17 render adapter announce it in params_blob_size and answer
+ * only that size; G14 keeps the 592-byte reply. */
 #define AGXW_PARAMS_GLOBAL_G17_SIZE 616u
 
 /* -------------------------------------------------------------------------
@@ -4082,21 +4185,34 @@ struct agxw_va_layout {
 #define AGXW_J516C_DRIVER2_START UINT64_C(0x7000000000)
 #define AGXW_J516C_DRIVER2_END   UINT64_C(0x7100000000)
 /* J715 (T8132, G16G): the same two ranges Mesa keeps out of every native AGX3
- * VM (agx_va_runtime_hole.h); the agx16 core's objects are all in the second. */
+ * VM (agx_va_runtime_hole.h); the agx16 core's objects are all in the second.
+ * Literal, not the J516c names: agx16 places its objects at these fixed VAs
+ * (core/agxw_g16_job.c G16_DRIVER_LO/HI). agxw_va_layout_from_params_ex gives
+ * every gen-16 reply the J516c windows; agxw_contract.c asserts they are these. */
 #define AGXW_J715_DRIVER_START   UINT64_C(0x1002000000)
 #define AGXW_J715_DRIVER_END     UINT64_C(0x1080000000)
 #define AGXW_J715_DRIVER2_START  UINT64_C(0x7000000000)
 #define AGXW_J715_DRIVER2_END    UINT64_C(0x7100000000)
+/* J313 (T8103, M1 G13G, 26B131): 39-bit IAS / 40-bit OAS unified driver range
+ * (1.5 GiB, 32 MiB leaf aligned, inside Mesa's top-of-VA kernel reservation). */
+#define AGXW_J313_DRIVER_START   UINT64_C(0x7f80000000)
+#define AGXW_J313_DRIVER_END     UINT64_C(0x7fe0000000)
 
 /* The G13/G14 layout every layout-free validator applies. */
 void agxw_va_layout_g14(struct agxw_va_layout *out);
 
-/* The layout a GET_PARAMS reply describes. gpu_generation 17 and later take
- * vm_start/vm_end as the user window and the fixed J813 driver range as the
- * internal range; the reply must contain that range and name a nonzero
- * vm_kernel_min_size no larger than it. Earlier generations take the fixed
- * G14 layout whatever the reply says, as before. Returns 0, or -1 (and a
- * zeroed `out`) for a G17 reply that is not a well-formed J813 window. */
+/* The layout a GET_PARAMS reply describes. Native AGX3 parts (G15, G16, and
+ * G17P / T8140 when gpu_variant == 'P') take vm_start/vm_end minus the two
+ * native-AGX3 driver windows [AGXW_J516C_DRIVER_START, END) and
+ * [AGXW_J516C_DRIVER2_START, END); HAL300 parts (M5 G17G/S/C/D and M6 G18G)
+ * take vm_start/vm_end minus [AGXW_J813_DRIVER_START, AGXW_J813_DRIVER_END).
+ * Earlier generations (< 15) take the fixed G14 layout whatever the reply says.
+ * Returns 0, or -1 (and a zeroed `out`) for an ill-formed 42-bit reply. */
+int agxw_va_layout_from_params_ex(uint32_t gpu_generation, uint32_t gpu_variant,
+                                  uint64_t vm_start, uint64_t vm_end,
+                                  uint64_t vm_kernel_min_size,
+                                  struct agxw_va_layout *out);
+
 int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
                                uint64_t vm_end, uint64_t vm_kernel_min_size,
                                struct agxw_va_layout *out);
@@ -4392,6 +4508,10 @@ agxw_submit_private_fence_dependencies(
  * Writes *out_required_payload on success. Returns 0 or -1. */
 int agxw_escape_validate(const struct agxw_escape_header *escape,
                          uint32_t blob_size, uint32_t *out_required_payload);
+
+/* Validate an AGXW_ESC_VIDEO_COMPLETE payload: node_ordinal in
+ * [1, AGXW_NODE_COUNT), flags == 0, tag != 0. Returns 0 or -1. */
+int agxw_video_complete_validate(const struct agxw_video_complete *req);
 
 /* Convert a WDDM 4 KiB-page-counted range within an allocation into the UAT
  * 16 KiB page range it addresses. Returns 0 on success and writes both

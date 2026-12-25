@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleSmcGpioCore.h"
 
+#include <string.h>
+
 /* Linux hex_asc: lowercase hex digits (include/linux/hex.h), the exact
  * table macsmc_gpio_key()'s hex_asc_hi/hex_asc_lo index. */
 static const char hex_digits[16] = {
@@ -20,21 +22,53 @@ bool ntasi_smcgpio_pin_allowed(uint32_t pin)
     return (NTASI_SMCGPIO_ALLOWED_MASK & (UINT64_C(1) << pin)) != 0;
 }
 
-int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key)
+int ntasi_smcgpio_key_for_pin_format(uint32_t pin, uint32_t format,
+                                     uint32_t *key)
 {
+    uint32_t base;
+
     if (key == NULL)
         return NTASI_SMCGPIO_ERR_ARGUMENT;
     *key = 0;
     if (!ntasi_smcgpio_pin_valid(pin))
         return NTASI_SMCGPIO_ERR_ARGUMENT;
+    if (format == NTASI_SMCGPIO_KEY_FORMAT_GPIO)
+        base = (uint32_t)'P';
+    else if (format == NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO)
+        base = (uint32_t)'p';
+    else
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
 
     /* macsmc_gpio_key (gpio-macsmc.c:92-95):
      * base_key | hex_asc_hi(offset) << 8 | hex_asc_lo(offset), with
-     * base_key = _SMC_KEY("gP\0\0") (:254, :287). */
-    *key = ((uint32_t)'g' << 24) | ((uint32_t)'P' << 16) |
+     * base_key = _SMC_KEY("gP\0\0") (:254, :287) for apple,smc-gpio or
+     * _SMC_KEY("gp\0\0") (:291) for apple,smc-low-gpio. */
+    *key = ((uint32_t)'g' << 24) | (base << 16) |
            ((uint32_t)(uint8_t)hex_digits[(pin >> 4) & 0xFu] << 8) |
            (uint32_t)(uint8_t)hex_digits[pin & 0xFu];
     return NTASI_SMCGPIO_OK;
+}
+
+int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key)
+{
+    return ntasi_smcgpio_key_for_pin_format(
+        pin, NTASI_SMCGPIO_KEY_FORMAT_GPIO, key);
+}
+
+int ntasi_smcgpio_key_format_parse(const char *text, uint32_t *format)
+{
+    if (format == NULL)
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
+    *format = NTASI_SMCGPIO_KEY_FORMAT_GPIO;
+    if (text == NULL)
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
+    if (strcmp(text, "gP%02x") == 0)
+        return NTASI_SMCGPIO_OK;
+    if (strcmp(text, "gp%02x") == 0) {
+        *format = NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO;
+        return NTASI_SMCGPIO_OK;
+    }
+    return NTASI_SMCGPIO_ERR_REFUSED;
 }
 
 int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask)
@@ -202,4 +236,177 @@ int ntasi_smc_plan_charge_limit(uint32_t percent,
     }
 
     return NTASI_SMC_CHARGE_ERR_UNSUPPORTED;
+}
+
+bool ntasi_smc_fan_target_bits_valid(uint32_t bits)
+{
+    /* Reject negative values (sign bit) as well as +Inf and NaN. */
+    if ((bits & UINT32_C(0x80000000)) != 0u)
+        return false;
+    if ((bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000))
+        return false;
+    return true;
+}
+
+void ntasi_smc_fan_curve_init(struct ntasi_smc_fan_curve_state *state)
+{
+    if (state == NULL)
+        return;
+    state->initialized = false;
+    state->active = false;
+    state->smoothed_decic = 0;
+    state->cool_hold_ms = 0u;
+}
+
+uint32_t ntasi_smc_fan_curve_permille(int32_t temp_decic)
+{
+    static const struct {
+        int32_t temp_decic;
+        uint32_t permille;
+    } points[] = {
+        { 680,    0u }, /* 68.0 C ->   0% (Mn: quiet floor) */
+        { 720,   60u }, /* 72.0 C ->   6% (whisper-quiet desktop) */
+        { 780,  180u }, /* 78.0 C ->  18% (quiet breeze) */
+        { 840,  380u }, /* 84.0 C ->  38% (moderate cooling) */
+        { 900,  650u }, /* 90.0 C ->  65% (strong sustained cooling) */
+        { 950,  880u }, /* 95.0 C ->  88% (high cooling before throttle) */
+        { 980, 1000u }, /* 98.0 C -> 100% (full blast) */
+    };
+    size_t i;
+
+    if (temp_decic <= points[0].temp_decic)
+        return points[0].permille;
+    for (i = 1u; i < sizeof(points) / sizeof(points[0]); i++) {
+        if (temp_decic <= points[i].temp_decic) {
+            uint32_t span_t =
+                (uint32_t)(points[i].temp_decic - points[i - 1u].temp_decic);
+            uint32_t span_p = points[i].permille - points[i - 1u].permille;
+            uint32_t dt = (uint32_t)(temp_decic - points[i - 1u].temp_decic);
+            return points[i - 1u].permille +
+                   (dt * span_p + (span_t / 2u)) / span_t;
+        }
+    }
+    return 1000u;
+}
+
+void ntasi_smc_fan_curve_update(struct ntasi_smc_fan_curve_state *state,
+                                int32_t raw_decic,
+                                uint32_t dt_ms,
+                                struct ntasi_smc_fan_curve_output *out)
+{
+    bool emergency;
+    bool override_user;
+    int32_t control_decic;
+
+    if (state == NULL || out == NULL)
+        return;
+
+    if (!state->initialized) {
+        state->smoothed_decic = raw_decic;
+        state->initialized = true;
+    } else if (raw_decic > state->smoothed_decic) {
+        int32_t diff = raw_decic - state->smoothed_decic;
+        int32_t step;
+
+        if (raw_decic >= NTASI_SMC_FAN_EMERGENCY_DECIC)
+            step = (diff + 1) / 2; /* fast 1/2 EMA when >= 95 C */
+        else
+            step = (diff + 3) / 4; /* smooth 1/4 EMA filters short bursts */
+        state->smoothed_decic += step;
+    } else if (raw_decic < state->smoothed_decic) {
+        int32_t diff = state->smoothed_decic - raw_decic;
+        int32_t step = (diff + 5) / 6; /* calm 1/6 EMA on cooldown */
+        state->smoothed_decic -= step;
+    }
+
+    emergency = (raw_decic >= NTASI_SMC_FAN_EMERGENCY_DECIC) ||
+                (state->smoothed_decic >= NTASI_SMC_FAN_EMERGENCY_DECIC);
+    override_user =
+        (raw_decic >= NTASI_SMC_FAN_OVERRIDE_DECIC) ||
+        (state->smoothed_decic >= NTASI_SMC_FAN_OVERRIDE_SMOOTH_DECIC);
+
+    if (!state->active) {
+        if (state->smoothed_decic >= NTASI_SMC_FAN_START_DECIC || emergency) {
+            state->active = true;
+            state->cool_hold_ms = 0u;
+        }
+    } else {
+        if (state->smoothed_decic <= NTASI_SMC_FAN_RELEASE_DECIC &&
+            !emergency) {
+            if (dt_ms >= NTASI_SMC_FAN_RELEASE_HOLD_MS ||
+                state->cool_hold_ms >=
+                    NTASI_SMC_FAN_RELEASE_HOLD_MS - dt_ms) {
+                state->active = false;
+                state->cool_hold_ms = 0u;
+            } else {
+                state->cool_hold_ms += dt_ms;
+            }
+        } else {
+            state->cool_hold_ms = 0u;
+        }
+    }
+
+    out->active = state->active;
+    out->emergency = emergency;
+    out->override_user = override_user;
+    out->smoothed_decic = state->smoothed_decic;
+    if (!state->active) {
+        out->permille = 0u;
+        return;
+    }
+
+    control_decic = state->smoothed_decic;
+    if (emergency && raw_decic > control_decic)
+        control_decic = raw_decic;
+    out->permille = ntasi_smc_fan_curve_permille(control_decic);
+}
+
+uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
+                                uint32_t target_rpm,
+                                uint32_t min_rpm,
+                                uint32_t max_rpm,
+                                uint32_t dt_ms,
+                                bool emergency)
+{
+    uint32_t rate_up;
+    uint64_t max_step;
+
+    if (max_rpm < min_rpm)
+        max_rpm = min_rpm;
+    if (target_rpm < min_rpm)
+        target_rpm = min_rpm;
+    else if (target_rpm > max_rpm)
+        target_rpm = max_rpm;
+    if (current_rpm < min_rpm)
+        current_rpm = min_rpm;
+    else if (current_rpm > max_rpm)
+        current_rpm = max_rpm;
+
+    if (dt_ms == 0u || target_rpm == current_rpm)
+        return target_rpm;
+
+    if (target_rpm > current_rpm) {
+        uint32_t delta = target_rpm - current_rpm;
+
+        rate_up = emergency ? NTASI_SMC_FAN_SLEW_UP_EMERG_RPM_PER_SEC
+                            : NTASI_SMC_FAN_SLEW_UP_RPM_PER_SEC;
+        max_step = ((uint64_t)rate_up * (uint64_t)dt_ms + 999u) / 1000u;
+        if (max_step == 0u)
+            max_step = 1u;
+        if ((uint64_t)delta <= max_step)
+            return target_rpm;
+        return current_rpm + (uint32_t)max_step;
+    } else {
+        uint32_t delta = current_rpm - target_rpm;
+
+        max_step = ((uint64_t)NTASI_SMC_FAN_SLEW_DOWN_RPM_PER_SEC *
+                        (uint64_t)dt_ms +
+                    999u) /
+                   1000u;
+        if (max_step == 0u)
+            max_step = 1u;
+        if ((uint64_t)delta <= max_step)
+            return target_rpm;
+        return current_rpm - (uint32_t)max_step;
+    }
 }

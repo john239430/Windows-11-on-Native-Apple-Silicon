@@ -273,6 +273,8 @@ void ntasi_isp_sm_classify(const struct ntasi_isp_message *req,
                            struct ntasi_isp_sm_request *out);
 
 /* Build the reply for an allocation that succeeded at `iova`. */
+void ntasi_isp_sm_reply_allocated_id(struct ntasi_isp_message *rsp, uint64_t iova,
+                                     uint32_t surface_id);
 void ntasi_isp_sm_reply_allocated(struct ntasi_isp_message *rsp, uint64_t iova);
 /* Build the reply for the ignore-the-free case. */
 void ntasi_isp_sm_reply_ack(struct ntasi_isp_message *rsp, uint64_t req_arg0);

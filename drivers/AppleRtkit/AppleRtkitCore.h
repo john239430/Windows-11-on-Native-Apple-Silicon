@@ -32,8 +32,9 @@
 #define NTASI_RTKIT_EP_CRASHLOG 1
 #define NTASI_RTKIT_EP_SYSLOG   2
 #define NTASI_RTKIT_EP_DEBUG    3
-#define NTASI_RTKIT_EP_IOREPORT 4
-#define NTASI_RTKIT_EP_OSLOG    8
+#define NTASI_RTKIT_EP_IOREPORT      4
+#define NTASI_RTKIT_EP_COREANALYTICS 7
+#define NTASI_RTKIT_EP_OSLOG         8
 
 /* Management message types. */
 #define NTASI_RTKIT_MGMT_HELLO     1

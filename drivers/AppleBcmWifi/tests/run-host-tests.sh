@@ -33,6 +33,9 @@ build_and_run "$compiler" scan-core AppleBcmWifiScanCoreTests.c \
     "$root/AppleBcmWifiScanCore.c"
 build_and_run "$compiler" telemetry AppleBcmWifiTelemetryTests.c
 build_and_run "$compiler" signed-boot AppleBcmWifiSignedBootTests.c
+"$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+    "$root/tests/AppleBcmWifiAdtMacTests.c" -o "$out/adt-mac"
+"$out/adt-mac"
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang core-sanitize AppleBcmWifiCoreTests.c \
@@ -59,6 +62,10 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined
     build_and_run clang signed-boot-sanitize AppleBcmWifiSignedBootTests.c \
         -fsanitize=address,undefined
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined \
+        "$root/tests/AppleBcmWifiAdtMacTests.c" -o "$out/adt-mac-sanitize"
+    "$out/adt-mac-sanitize"
 fi
 
 echo "AppleBcmWifi host tests: all suites passed"

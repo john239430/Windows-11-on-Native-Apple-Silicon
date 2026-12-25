@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 12/09/2026,0.2.0.0
+DriverVer = 12/17/2026,0.2.2.0
 CatalogFile = AppleKbdBacklight.cat
 PnpLockdown = 1
 
@@ -53,6 +53,8 @@ AddReg = AppleKbdBacklight_Parameters
 ; Brightness applied at boot and whenever Dynamic Lighting hands the
 ; backlight back (LampArray autonomous mode), 0..255.
 HKR,Parameters,"DefaultBrightness",0x00010001,128
+; Seconds without key/trackpad input before the backlight goes dark (0 = never); kept on upgrade
+HKR,Parameters,"IdleOffSeconds",0x00010003,30
 
 [AppleKbdBacklight_Install.NT.Wdf]
 KmdfService = AppleKbdBacklight, AppleKbdBacklight_Wdf

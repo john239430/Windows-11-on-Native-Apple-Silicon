@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Host tests for the four AppleAopAudio protocol cores.  No hardware is
+# Host tests for the AppleAopAudio protocol cores (J414s, T8152/J804, T8142/J813).  No hardware is
 # touched: nothing opens /dev/cu.usbmodem*, no proxy connection is made, and
 # the one Python step below imports m1n1/proxyclient purely as an ADT-decoding
 # library against a pinned capture file.
@@ -53,6 +53,8 @@ run_suite aop-afk     AppleAopAfkCore.c   "$root/AppleAopAudioCore.c"
 run_suite aop-boot    AppleAopBootCore.c  "$root/AppleAopAudioCore.c"
 run_suite aop-capture AppleAopCaptureCore.c "$admac"
 run_suite aop-t8152   AppleAopT8152Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe"
+run_suite aop-t8142   AppleAopT8142Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopT8152Core.c $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe"
+run_suite aop-t6030   AppleAopT6030Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopT8152Core.c $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe -lm"
 
 # --- live-ADT topology contract -------------------------------------------
 # Parses the pinned J414s ADT capture (sha256 93d96b4a...) with m1n1's ADT

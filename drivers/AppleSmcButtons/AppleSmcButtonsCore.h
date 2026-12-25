@@ -66,7 +66,8 @@
 /* "bHLD" u32: bit 0 == power button currently held down. */
 #define NTASI_SMCBTN_KEY_POWER  { 'b', 'H', 'L', 'D' }
 #define NTASI_SMCBTN_KEY_POWER_SIZE 4u
-/* "MSLD" u8: 1 == lid open, 0 == lid closed. */
+/* "MSLD" u8: non-zero == lid closed, 0 == lid open (macsmc-input.c reports it
+ * straight as SW_LID, where 1 means closed). */
 #define NTASI_SMCBTN_KEY_LID    { 'M', 'S', 'L', 'D' }
 #define NTASI_SMCBTN_KEY_LID_SIZE 1u
 
@@ -150,5 +151,50 @@ static inline void ntasi_smcbtn_edge_init(struct ntasi_smcbtn_edge *e)
  */
 enum ntasi_smcbtn_action ntasi_smcbtn_edge_update(struct ntasi_smcbtn_edge *e,
                                                   bool down);
+
+/* -- lid switch for Windows (GUID_DEVICE_LID) ----------------------------- */
+
+/*
+ * Windows' lid protocol (poclass.h): IOCTL_GET_SYS_BUTTON_CAPS answers
+ * SYS_BUTTON_LID, every IOCTL_GET_SYS_BUTTON_EVENT completes with
+ * SYS_BUTTON_LID plus the state bits below, and IOCTL_QUERY_LID answers a
+ * BOOLEAN (TRUE = open).  The values are restated here so this file stays
+ * free of WDK headers; AppleSmcButtons.c checks them against poclass.h.
+ */
+#define NTASI_SMCBTN_SYS_BUTTON_LID         0x00000004u
+#define NTASI_SMCBTN_SYS_BUTTON_LID_OPEN    0x00010000u
+#define NTASI_SMCBTN_SYS_BUTTON_LID_CLOSED  0x00020000u
+#define NTASI_SMCBTN_SYS_BUTTON_LID_INITIAL 0x00040000u
+#define NTASI_SMCBTN_SYS_BUTTON_LID_CHANGED 0x00080000u
+
+/* Consecutive closed MSLD reads before Windows hears "closed". */
+#define NTASI_SMCBTN_LID_CLOSED_READS 2u
+
+/*
+ * What Windows has been told about the lid.  A close makes Windows sleep, so a
+ * wrong reading must fail towards "open":
+ *  - nothing is reported closed until MSLD has read open at least once in this
+ *    boot (a machine that starts with the lid shut, or a sensor whose polarity
+ *    is wrong, never sleeps on its own);
+ *  - a close needs NTASI_SMCBTN_LID_CLOSED_READS reads in a row;
+ *  - until the first report, IOCTL_QUERY_LID answers open.
+ */
+struct ntasi_smcbtn_lid {
+    bool seen_open;
+    bool reported;
+    bool reported_closed;
+    uint32_t closed_reads;
+};
+
+void ntasi_smcbtn_lid_init(struct ntasi_smcbtn_lid *l);
+
+/*
+ * Feed one MSLD read (true = closed).  Returns the event word to hand Windows,
+ * or 0 when there is nothing new to report.
+ */
+uint32_t ntasi_smcbtn_lid_update(struct ntasi_smcbtn_lid *l, bool closed);
+
+/* The answer for IOCTL_QUERY_LID: true = open. */
+bool ntasi_smcbtn_lid_reported_open(const struct ntasi_smcbtn_lid *l);
 
 #endif /* NTASI_APPLE_SMC_BUTTONS_CORE_H */

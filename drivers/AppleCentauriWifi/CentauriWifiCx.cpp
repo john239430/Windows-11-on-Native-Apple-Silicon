@@ -40,19 +40,13 @@ static const DOT11_AUTH_CIPHER_PAIR CxMulticastAlgorithms[] = {
     { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP },
 };
 
-/* Channels the firmware was measured on: 2.4 GHz 1-11 and 5 GHz UNII-1/2/3. */
-static WDI_CHANNEL_MAPPING_ENTRY CxChannels24[] = {
-    { 1, 2412 }, { 2, 2417 }, { 3, 2422 }, { 4, 2427 }, { 5, 2432 }, { 6, 2437 },
-    { 7, 2442 }, { 8, 2447 }, { 9, 2452 }, { 10, 2457 }, { 11, 2462 },
-};
-static WDI_CHANNEL_MAPPING_ENTRY CxChannels5[] = {
-    { 36, 5180 }, { 40, 5200 }, { 44, 5220 }, { 48, 5240 },
-    { 52, 5260 }, { 56, 5280 }, { 60, 5300 }, { 64, 5320 },
-    { 100, 5500 }, { 104, 5520 }, { 108, 5540 }, { 112, 5560 },
-    { 116, 5580 }, { 120, 5600 }, { 124, 5620 }, { 128, 5640 },
-    { 132, 5660 }, { 136, 5680 }, { 140, 5700 }, { 144, 5720 },
-    { 149, 5745 }, { 153, 5765 }, { 157, 5785 }, { 161, 5805 }, { 165, 5825 },
-};
+/* Country-aware 2.4 GHz (up to ch 14) and 5 GHz (up to ch 177) channel tables,
+ * populated dynamically in CxSetBandCapabilities from AppleWifiCountryBuildBandPlan
+ * so international channels (EU ch 12-13, JP ch 14, US UNII-4 169-177) are
+ * recognized by WiFiCx while firmware command 9 + command 19 enforce active
+ * over-the-air regulatory rules. */
+static WDI_CHANNEL_MAPPING_ENTRY CxChannels24[APPLE_WIFI_MAX_24GHZ_CHANNELS];
+static WDI_CHANNEL_MAPPING_ENTRY CxChannels5[APPLE_WIFI_MAX_5GHZ_CHANNELS];
 /* Extended tables first (HE/EHT, 160 MHz: the N1 is a 2x2 Wi-Fi 7 radio and the
  * firmware builds the association request from its own capabilities); the
  * legacy HT/VHT tables are what earlier builds advertised and are the fallback
@@ -126,6 +120,7 @@ static const char CxFirmwareVersion[] = "Centauri N1 Alpha";
 /*------------------------------------------------------------ capabilities */
 
 static NTSTATUS CxSetDeviceCapabilities(WDFDEVICE Device) {
+    const WIFI_DEVICE *W = WifiGetContext(Device);
     /* Pad behind the WiFiCx 1.0 struct with zeroes so newer WifiCx.sys builds
      * (e.g. 26100.4202) reading trailing 1.1/1.2 fields without a Size guard
      * never read uninitialized stack / security cookie / LR. */
@@ -150,8 +145,13 @@ static NTSTATUS CxSetDeviceCapabilities(WDFDEVICE Device) {
     capabilities.SAEAuthenticationSupported = FALSE;
     capabilities.MBOSupported = FALSE;
     capabilities.BeaconReportsImplemented = FALSE;
-    /* The firmware does not report a version string over the control path. */
-    RtlCopyMemory(capabilities.FirmwareVersion, CxFirmwareVersion, sizeof(CxFirmwareVersion));
+    /* The command 0 reply's version text when the radio already started. */
+    static_assert(sizeof(capabilities.FirmwareVersion) >= sizeof(W->FirmwareVersion) &&
+                  sizeof(W->FirmwareVersion) >= sizeof(CxFirmwareVersion), "firmware version fits");
+    if (W->FirmwareVersion[0])
+        RtlCopyMemory(capabilities.FirmwareVersion, W->FirmwareVersion, sizeof(W->FirmwareVersion));
+    else
+        RtlCopyMemory(capabilities.FirmwareVersion, CxFirmwareVersion, sizeof(CxFirmwareVersion));
     status = WifiDeviceSetDeviceCapabilities(Device, &capabilities);
     return status;
 }
@@ -175,7 +175,7 @@ static NTSTATUS CxSetStationCapabilities(WDFDEVICE Device, BOOLEAN Enterprise) {
      * EAPOL are advertised. Key install is AciSetMasterKey (0x30000): the
      * pairwise key that lands opens the port and authorizes the host. MFP stays
      * off until the BIP path is proven. */
-    capabilities.ScanSSIDListSize = 1;
+    capabilities.ScanSSIDListSize = CEN_SCAN_SSID_MAX;
     capabilities.DesiredSSIDListSize = 1;
     capabilities.PrivacyExemptionListSize = 8;
     capabilities.KeyMappingTableSize = 8;
@@ -206,13 +206,35 @@ static NTSTATUS CxSetStationCapabilities(WDFDEVICE Device, BOOLEAN Enterprise) {
     return WifiDeviceSetStationCapabilities(Device, &capabilities);
 }
 
-static NTSTATUS CxSetBandCapabilities(WDFDEVICE Device, BOOLEAN Extended) {
+static NTSTATUS CxSetBandCapabilities(WIFI_DEVICE *W, BOOLEAN Extended) {
+    struct apple_wifi_reg_channel plan[APPLE_WIFI_MAX_SCAN_CHANNELS];
+    const char *pinnedAlpha2 = (W->CountryValid && W->CountryPinned) ? reinterpret_cast<const char *>(W->Country) : NULL;
+    size_t count = AppleWifiCountryBuildBandPlan(pinnedAlpha2, 1, plan, RTL_NUMBER_OF(plan));
+    ULONG n24 = 0, n5 = 0;
+    size_t i;
     WIFI_BAND_CAPABILITIES capabilities;
+
+    for (i = 0; i < count; ++i) {
+        if (plan[i].band == APPLE_WIFI_REG_BAND_24GHZ && n24 < RTL_NUMBER_OF(CxChannels24)) {
+            CxChannels24[n24].ChannelNumber = plan[i].channel;
+            CxChannels24[n24].ChannelCenterFrequency = plan[i].center_mhz;
+            ++n24;
+        } else if (plan[i].band == APPLE_WIFI_REG_BAND_5GHZ && n5 < RTL_NUMBER_OF(CxChannels5)) {
+            CxChannels5[n5].ChannelNumber = plan[i].channel;
+            CxChannels5[n5].ChannelCenterFrequency = plan[i].center_mhz;
+            ++n5;
+        }
+    }
+    CxBandInfo[0].NumValidChannelTypes = n24;
+    CxBandInfo[1].NumValidChannelTypes = n5;
+    CxBandInfoLegacy[0].NumValidChannelTypes = n24;
+    CxBandInfoLegacy[1].NumValidChannelTypes = n5;
+
     RtlZeroMemory(&capabilities, sizeof(capabilities));
     capabilities.Size = sizeof(capabilities);
     capabilities.NumBands = RTL_NUMBER_OF(CxBandInfo);
     capabilities.BandInfoList = Extended ? CxBandInfo : CxBandInfoLegacy;
-    return WifiDeviceSetBandCapabilities(Device, &capabilities);
+    return WifiDeviceSetBandCapabilities(W->Bus.Device, &capabilities);
 }
 
 static NTSTATUS CxSetPhyCapabilities(WDFDEVICE Device, BOOLEAN Extended) {
@@ -253,10 +275,10 @@ extern "C" NTSTATUS WifiCxSetCapabilities(WIFI_DEVICE *W) {
      * earlier builds published, so a refusal cannot cost the adapter. */
     W->Cx.PhyExtended = FALSE;
     if (NT_SUCCESS(status) && W->Tune.PhyExtended &&
-        NT_SUCCESS(CxSetBandCapabilities(device, TRUE)) && NT_SUCCESS(CxSetPhyCapabilities(device, TRUE))) {
+        NT_SUCCESS(CxSetBandCapabilities(W, TRUE)) && NT_SUCCESS(CxSetPhyCapabilities(device, TRUE))) {
         W->Cx.PhyExtended = TRUE;
     } else if (NT_SUCCESS(status)) {
-        status = CxSetBandCapabilities(device, FALSE);
+        status = CxSetBandCapabilities(W, FALSE);
         if (NT_SUCCESS(status)) status = CxSetPhyCapabilities(device, FALSE);
     }
     if (NT_SUCCESS(status)) W->Cx.CapabilitiesSet = TRUE;
@@ -374,9 +396,22 @@ static VOID CxScanIndicate(WIFI_DEVICE *W) {
     WdfWaitLockRelease(W->Bus.Lock);
     CxSendIndication(W, WDI_INDICATION_SCAN_COMPLETE, completion, completionMemory);
     WdfWaitLockAcquire(W->Bus.Lock, NULL);
+    BOOLEAN wasDeferred = cx->ScanDeferred;
     cx->ScanTransaction = 0;
     cx->ScanDeferred = FALSE;
     ++cx->Scans;
+    /* If country is not explicitly pinned and the adapter is idle/disconnected
+     * after a real over-the-air scan, adopt an 802.11d Country IE consensus
+     * and refresh firmware's regulatory channel list (cmd 9 + cmd 19). */
+    if (!wasDeferred && !W->CountryPinned && W->Ready && !W->Connected &&
+        !cx->ConnectPending && !WifiScanActive(W) && CenHealthy(&W->Bus)) {
+        char voted[2] = { 0, 0 };
+        uint32_t minVotes = W->CountryValid ? 2u : 1u;
+        if (AppleWifiCountryVotesResolve(&W->CountryVotes, minVotes, voted) &&
+            (!W->CountryValid || voted[0] != (char)W->Country[0] || voted[1] != (char)W->Country[1])) {
+            (VOID)WifiCountryApply(W, voted, APPLE_WIFI_COUNTRY_SRC_80211D);
+        }
+    }
     WdfWaitLockRelease(W->Bus.Lock);
     CxRecordScanDiag(W);
 }
@@ -435,7 +470,8 @@ static BOOLEAN CxScanDeferred(WIFI_DEVICE *W, const UCHAR *Buffer, UINT Length) 
         !W->Scan.Count || W->ScanState.Phase != CenScanDone || !last || now < last ||
         now - last >= W->Tune.BusyScanDeferMs ||
         (trigger && trigger != WDI_SCAN_TRIGGER_MANUAL && trigger != WDI_SCAN_TRIGGER_BACKGROUND) ||
-        !Buffer || Length < sizeof(header))
+        !Buffer || Length < sizeof(header) ||
+        (W->Cx.LastScanDiag.SsidWords >> 16)) /* a named scan wants an answer the cache may lack */
         return FALSE;
     RtlCopyMemory(&header, Buffer, sizeof(header));
     if (header.Reserved || !header.TransactionId || header.PortId == WDI_PORT_ID_ADAPTER) return FALSE;
@@ -565,7 +601,59 @@ static NTSTATUS CxConnectBegin(WIFI_DEVICE *W, const WDI_MESSAGE_HEADER *Header,
 /* A BSS the keyless join can use with this AKM (CEN_JOIN_AKM_*). */
 static BOOLEAN CxBssUsable(const WIFI_DEVICE *W, const CEN_WIFI_BSS *B, UCHAR Akm) {
     if (B->Band > 1) return FALSE;
+    if (Akm == CEN_JOIN_AKM_OPEN) return (B->Flags & CEN_BSS_OPEN) != 0;
     return Akm == CEN_JOIN_AKM_8021X ? (W->Tune.Enterprise && (B->Flags & CEN_BSS_AKM_8021X)) : B->Wpa2Ccmp;
+}
+/* Connect preference: signal, with a usable 5 GHz radio worth 20 dB because its
+ * rate at -72 dBm still beats 2.4 GHz at any signal. Below that the bonus is
+ * gone, so a distant 5 GHz AP no longer wins over a near 2.4 GHz one. */
+static LONG CxBssScore(const CEN_WIFI_BSS *B) {
+    return (LONG)B->Rssi + (B->Band && B->Rssi >= -72 ? 20 : 0);
+}
+#define CX_SCORE_UNKNOWN (-1000)
+static LONG CxKnownScore(const WIFI_DEVICE *W, const UCHAR Bssid[6], const CEN_WDI_CONNECT *R, UCHAR Akm) {
+    for (ULONG i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
+        const CEN_WIFI_BSS *b = &W->Known[i];
+        if (RtlCompareMemory(b->Bssid, Bssid, 6) == 6 && b->SsidLength == R->SsidLength &&
+            RtlCompareMemory(b->Ssid, R->Ssid, R->SsidLength) == R->SsidLength && CxBssUsable(W, b, Akm))
+            return CxBssScore(b);
+    }
+    return CX_SCORE_UNKNOWN;
+}
+/* Orders Windows' candidates best first and adds the best BSS of the same
+ * network that Windows did not list when it beats every listed one (Windows
+ * often names a single BSSID, and not the closest). Every candidate is tried
+ * in turn, so one AP that does not answer cannot starve the rest. A roam
+ * request keeps Windows' own choice of targets. Bus.Lock held. */
+static VOID CxRankCandidates(const WIFI_DEVICE *W, CEN_WDI_CONNECT *R, UCHAR Akm) {
+    LONG score[CEN_WDI_CONNECT_BSS_LIMIT], bestScore = CX_SCORE_UNKNOWN;
+    const CEN_WIFI_BSS *best = NULL;
+    ULONG i, j;
+    for (i = 0; i < R->BssCount; ++i) score[i] = CxKnownScore(W, R->Bss[i].Bssid, R, Akm);
+    for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
+        const CEN_WIFI_BSS *b = &W->Known[i];
+        BOOLEAN listed = FALSE;
+        if (!CxBssUsable(W, b, Akm) || (b->RsnCapabilities & 0x40u) || b->SsidLength != R->SsidLength ||
+            RtlCompareMemory(b->Ssid, R->Ssid, R->SsidLength) != R->SsidLength || CxBssScore(b) <= bestScore)
+            continue;
+        for (j = 0; j < R->BssCount; ++j)
+            if (RtlCompareMemory(R->Bss[j].Bssid, b->Bssid, 6) == 6) listed = TRUE;
+        if (!listed) { best = b; bestScore = CxBssScore(b); }
+    }
+    for (i = 0; best && i < R->BssCount; ++i)
+        if (score[i] >= bestScore || (R->Roam && score[i] != CX_SCORE_UNKNOWN)) best = NULL;
+    if (best) {
+        i = R->BssCount < CEN_WDI_CONNECT_BSS_LIMIT ? R->BssCount++ : CEN_WDI_CONNECT_BSS_LIMIT - 1;
+        RtlCopyMemory(R->Bss[i].Bssid, best->Bssid, 6);
+        R->Bss[i].Channel = best->Channel; R->Bss[i].Band = best->Band;
+        score[i] = bestScore;
+    }
+    for (i = 1; i < R->BssCount; ++i) { /* stable insertion sort, best first */
+        auto entry = R->Bss[i];
+        LONG value = score[i];
+        for (j = i; j > 0 && score[j - 1] < value; --j) { R->Bss[j] = R->Bss[j - 1]; score[j] = score[j - 1]; }
+        R->Bss[j] = entry; score[j] = value;
+    }
 }
 /* The active PHY indicated in the association result: the highest the BSS
  * advertises, limited to what WiFiCx accepted in the capabilities. */
@@ -613,20 +701,28 @@ static const CEN_WIFI_BSS *CxLookupBss(WIFI_DEVICE *W, const UCHAR Bssid[6], con
  * element is SYNTHESIZED: capability ESS | Privacy (0x0011) and listen
  * interval 1 (the value WDI_GET_AUTO_POWER_SAVE reports). The RSN element body
  * is exactly the TLV 48 body WifiConnect sent (W->JoinRsn), which is what the
- * supplicant must echo in message 2. Bus.Lock held. Returns the length, 0 if
- * no RSN body was recorded. */
+ * supplicant must echo in message 2. An open join has neither the Privacy bit
+ * nor an RSN element. Bus.Lock held. Returns the length, 0 if a protected join
+ * recorded no RSN body. */
 #define CX_ASSOC_REQUEST_MAX (4u + 2u + 32u + 2u + CEN_WIFI_RSN_MAX)
 static ULONG CxAssociationRequest(WIFI_DEVICE *W, const CEN_WIFI_JOIN *Join, UCHAR *Out) {
     ULONG n = 0;
-    if (!W->JoinRsnLength || W->JoinRsnLength > CEN_WIFI_RSN_MAX || !Join->SsidLength || Join->SsidLength > 32)
+    const BOOLEAN open = Join->Akm == CEN_JOIN_AKM_OPEN;
+    if ((!open && !W->JoinRsnLength) || W->JoinRsnLength > CEN_WIFI_RSN_MAX || !Join->SsidLength || Join->SsidLength > 32)
         return 0;
-    Out[n++] = 0x11; Out[n++] = 0x00;                 /* capability: ESS, Privacy */
+    Out[n++] = open ? 0x01 : 0x11; Out[n++] = 0x00;   /* capability: ESS, Privacy */
     Out[n++] = 0x01; Out[n++] = 0x00;                 /* listen interval */
     Out[n++] = 0; Out[n++] = Join->SsidLength;        /* SSID element */
     RtlCopyMemory(Out + n, Join->Ssid, Join->SsidLength); n += Join->SsidLength;
+    if (open) return n;
     Out[n++] = 48; Out[n++] = (UCHAR)W->JoinRsnLength; /* RSN element */
     RtlCopyMemory(Out + n, W->JoinRsn, W->JoinRsnLength); n += W->JoinRsnLength;
     return n;
+}
+
+static ULONG CxAuthAlgorithm(UCHAR Akm) {
+    return Akm == CEN_JOIN_AKM_OPEN ? WDI_AUTH_ALGO_80211_OPEN
+           : Akm == CEN_JOIN_AKM_8021X ? WDI_AUTH_ALGO_RSNA : WDI_AUTH_ALGO_RSNA_PSK;
 }
 
 static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
@@ -657,6 +753,8 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
     portId = cx->ConnectPort;
     /* WPA2-Personal when offered, else WPA2-Enterprise (WifiEnterprise). */
     if (!req.RsnaPsk && req.Rsna && W->Tune.Enterprise) akm = CEN_JOIN_AKM_8021X;
+    /* Open only when Windows offered nothing else for this network. */
+    else if (!req.RsnaPsk && !req.Rsna && req.Open) akm = CEN_JOIN_AKM_OPEN;
     completeMsg = cx->ConnectComplete;
     completeMem = cx->ConnectCompleteMemory;
     cx->ConnectComplete = NULL;
@@ -666,7 +764,8 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
         status = STATUS_CANCELLED;
     } else if (!cx->RadioOn || !W->Ready || !CenHealthy(&W->Bus)) {
         status = STATUS_INVALID_DEVICE_STATE;
-    } else if (!req.SsidLength || !(req.RsnaPsk || akm == CEN_JOIN_AKM_8021X) || !req.Ccmp) {
+    } else if (!req.SsidLength ||
+               (akm != CEN_JOIN_AKM_OPEN && (!(req.RsnaPsk || akm == CEN_JOIN_AKM_8021X) || !req.Ccmp))) {
         status = STATUS_NOT_SUPPORTED;
     } else {
         /* Keyless join: no key lookup. Windows' supplicant runs the handshake
@@ -679,66 +778,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             cx->Associated = FALSE;
             RtlZeroMemory(cx->Bssid, sizeof(cx->Bssid));
         }
-        if (!req.BssCount) {
-            CHAR bestRssi = -127;
-            for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
-                const CEN_WIFI_BSS *b = &W->Known[i];
-                if (CxBssUsable(W, b, akm) && !(b->RsnCapabilities & 0x40u) &&
-                    b->SsidLength == req.SsidLength &&
-                    RtlCompareMemory(b->Ssid, req.Ssid, req.SsidLength) == req.SsidLength &&
-                    (!req.BssCount || b->Rssi > bestRssi)) {
-                    bestRssi = b->Rssi;
-                    RtlCopyMemory(req.Bss[0].Bssid, b->Bssid, 6);
-                    req.Bss[0].Channel = b->Channel;
-                    req.Bss[0].Band = b->Band;
-                    req.BssCount = 1;
-                }
-            }
-        }
-        /* If Windows passed only a single 2.4 GHz BSSID, prefer a strong
-         * matching 5 GHz (802.11ac) BSS from the known table first. */
-        if (req.BssCount == 1) {
-            const CEN_WIFI_BSS *best5 = NULL;
-            for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
-                const CEN_WIFI_BSS *b = &W->Known[i];
-                if (CxBssUsable(W, b, akm) && b->Band == 1 && !(b->RsnCapabilities & 0x40u) &&
-                    b->SsidLength == req.SsidLength &&
-                    RtlCompareMemory(b->Ssid, req.Ssid, req.SsidLength) == req.SsidLength &&
-                    RtlCompareMemory(b->Bssid, req.Bss[0].Bssid, 6) != 6 &&
-                    (!best5 || b->Rssi > best5->Rssi)) {
-                    best5 = b;
-                }
-            }
-            if (best5) {
-                req.Bss[1] = req.Bss[0];
-                RtlCopyMemory(req.Bss[0].Bssid, best5->Bssid, 6);
-                req.Bss[0].Channel = best5->Channel;
-                req.Bss[0].Band = best5->Band;
-                req.BssCount = 2;
-            }
-        }
-        /* Prefer 5 GHz (802.11ac) BSSes over 2.4 GHz when Windows supplies
-         * multiple BSSIDs for the same SSID, and rotate across matching BSSes
-         * on repeated connect retries so a single non-responding AP cannot
-         * starve the rest of the ESS. */
-        if (req.BssCount > 1) {
-            ULONG pass, j;
-            for (pass = 0; pass < req.BssCount; ++pass) {
-                for (j = 0; j + 1 < req.BssCount; ++j) {
-                    const CEN_WIFI_BSS *a = CxLookupBss(W, req.Bss[j].Bssid, req.Ssid, req.SsidLength,
-                                                        &frameCopy, &frameLen, &probeResp, akm);
-                    if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
-                    const CEN_WIFI_BSS *b = CxLookupBss(W, req.Bss[j + 1].Bssid, req.Ssid, req.SsidLength,
-                                                        &frameCopy, &frameLen, &probeResp, akm);
-                    if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
-                    if (a && b && a->Band == 0 && b->Band == 1) {
-                        auto tmp = req.Bss[j];
-                        req.Bss[j] = req.Bss[j + 1];
-                        req.Bss[j + 1] = tmp;
-                    }
-                }
-            }
-        }
+        CxRankCandidates(W, &req, akm);
         status = STATUS_NOT_FOUND;
         for (i = 0; i < req.BssCount; ++i) {
             if (cx->ConnectAbort || W->Stopping) { status = STATUS_CANCELLED; break; }
@@ -758,6 +798,12 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             join.Akm = akm;
             RtlCopyMemory(join.Ssid, req.Ssid, req.SsidLength);
             status = WifiConnect(W, &join);
+            /* No handshake follows an open join, so its port opens here; the
+             * received frames stay held until Windows has the result below. */
+            if (NT_SUCCESS(status) && akm == CEN_JOIN_AKM_OPEN) {
+                status = WifiPortOpen(W);
+                if (!NT_SUCCESS(status)) (void)WifiDisconnect(W);
+            }
             /* Only the last attempt's record survives (one registry value). */
             connectCount = WifiConnectSnapshot(W, connectRecord);
             if (NT_SUCCESS(status)) {
@@ -774,48 +820,6 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
                 break;
             }
             if (W->Bus.Faulted || cx->ConnectAbort || W->Stopping) break;
-        }
-        /* Fallback: if none of Windows' preferred BSSIDs were in our partial
-         * scan/known table, try the strongest known matching SSID candidate. */
-        if (!attempted && !cx->ConnectAbort && !W->Stopping && !W->Bus.Faulted) {
-            const CEN_WIFI_BSS *best = NULL;
-            for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
-                const CEN_WIFI_BSS *b = &W->Known[i];
-                if (CxBssUsable(W, b, akm) && !(b->RsnCapabilities & 0x40u) &&
-                    b->SsidLength == req.SsidLength &&
-                    RtlCompareMemory(b->Ssid, req.Ssid, req.SsidLength) == req.SsidLength &&
-                    (!best || b->Rssi > best->Rssi)) {
-                    best = b;
-                }
-            }
-            if (best) {
-                if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
-                const CEN_WIFI_BSS *bss = CxLookupBss(W, best->Bssid, req.Ssid, req.SsidLength,
-                                                      &frameCopy, &frameLen, &probeResp, akm);
-                if (bss) {
-                    chosenBss = *bss;
-                    attempted = TRUE;
-                    RtlZeroMemory(&join, sizeof(join));
-                    RtlCopyMemory(join.Bssid, chosenBss.Bssid, 6);
-                    join.SsidLength = req.SsidLength;
-                    join.Akm = akm;
-                    RtlCopyMemory(join.Ssid, req.Ssid, req.SsidLength);
-                    status = WifiConnect(W, &join);
-                    connectCount = WifiConnectSnapshot(W, connectRecord);
-                    if (NT_SUCCESS(status)) {
-                        cx->Associated = TRUE;
-                        cx->AssociatedPort = portId;
-                        cx->IndicatedTxKbps = cx->IndicatedRxKbps = cx->IndicatedBandwidth = 0;
-                        cx->DisconnectNotify = FALSE;
-                        RtlCopyMemory(cx->Bssid, chosenBss.Bssid, 6);
-                        cx->Band = chosenBss.Band;
-                        cx->Channel = chosenBss.Channel;
-                        cx->Rssi = chosenBss.Rssi;
-                        assocRequestLength = CxAssociationRequest(W, &join, assocRequest);
-                        ++cx->Connects;
-                    }
-                }
-            }
         }
     }
     if (!NT_SUCCESS(status)) {
@@ -852,12 +856,13 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
         assoc.Success = TRUE;
         /* Associated, unauthorized: Windows starts its 4-way handshake. The
          * gate is already EapolOnly (set in the drain at association). */
-        assoc.PortAuthorized = FALSE;
+        assoc.PortAuthorized = akm == CEN_JOIN_AKM_OPEN;
         assoc.Pmf = FALSE;
         assoc.ProbeResponse = probeResp;
-        assoc.AuthAlgorithm = akm == CEN_JOIN_AKM_8021X ? WDI_AUTH_ALGO_RSNA : WDI_AUTH_ALGO_RSNA_PSK;
+        assoc.AuthAlgorithm = CxAuthAlgorithm(akm);
         assoc.Phy = CxBssPhy(W, &chosenBss);
         cx->AuthAlgorithm = assoc.AuthAlgorithm;
+        cx->ActivePhy = assoc.Phy;
         assoc.Status = WDI_ASSOC_STATUS_SUCCESS;
         assoc.StatusCode = 0;
         assoc.Frame = frameCopy;
@@ -891,7 +896,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
         assoc.Success = FALSE;
         assoc.PortAuthorized = FALSE;
         assoc.Pmf = FALSE;
-        assoc.AuthAlgorithm = akm == CEN_JOIN_AKM_8021X ? WDI_AUTH_ALGO_RSNA : WDI_AUTH_ALGO_RSNA_PSK;
+        assoc.AuthAlgorithm = CxAuthAlgorithm(akm);
         assoc.Status = status == STATUS_CANCELLED ? WDI_ASSOC_STATUS_ABORTED : WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED;
         assoc.StatusCode = 1;
         if (NT_SUCCESS(WifiWdiEncodeAssociation(&assoc, portId, cx->PeerVersion, &msg, &len)))
@@ -921,16 +926,23 @@ static VOID CxDisassocIndicate(WIFI_DEVICE *W) {
     USHORT portId = 0;
     BOOLEAN notify = FALSE;
     UCHAR *msg = NULL;
-    ULONG len = 0;
+    ULONG len = 0, reason = WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED;
     WdfWaitLockAcquire(W->Bus.Lock, NULL);
     if (W->Cx.DisconnectNotify) {
+        /* WDI has no field for the 802.11 reason, only these classes: the
+         * firmware gave up on the AP, the AP dropped this station (4 idle,
+         * 5 full, 8 leaving), or it deauthenticated it. */
+        if (W->DisconnectLocal)
+            reason = WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN;
+        else if (W->DisconnectReason == 4 || W->DisconnectReason == 5 || W->DisconnectReason == 8)
+            reason = WDI_ASSOC_STATUS_PEER_DISASSOCIATED;
         W->Cx.DisconnectNotify = FALSE;
         RtlCopyMemory(peer, W->Cx.DisconnectBssid, 6);
         portId = W->Cx.DisconnectPort;
         notify = TRUE;
     }
     WdfWaitLockRelease(W->Bus.Lock);
-    if (notify && NT_SUCCESS(WifiWdiEncodeDisassociation(peer, WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED,
+    if (notify && NT_SUCCESS(WifiWdiEncodeDisassociation(peer, reason,
                                                          portId, W->Cx.PeerVersion, &msg, &len)))
         CxIndicate(W, WDI_INDICATION_DISASSOCIATION, msg, len);
 }
@@ -945,6 +957,7 @@ static NTSTATUS CxGetStatistics(WIFI_DEVICE *W, UCHAR *Buffer, UINT OutLength, U
     statistics.TxFrames = W->TxCompleted;
     statistics.RxFrames = W->RxDelivered;
     statistics.TxFailed = W->TxFailed;
+    statistics.Phy = W->Cx.ActivePhy;
     status = WifiWdiEncodeStatistics(&statistics, W->Cx.PeerVersion, &message, &length);
     if (!NT_SUCCESS(status)) return status;
     if (length > OutLength) {
@@ -1316,7 +1329,8 @@ static VOID CxLinkStats(WIFI_DEVICE *W) {
             link.Rssi = W->LinkRssi ? W->LinkRssi : cx->Rssi;
             link.Quality = CxRssiQuality(link.Rssi);
             link.TxKbps = tx; link.RxKbps = rx; link.BandwidthMhz = bw;
-            link.TxMcs = cx->Band ? 9u : 7u; link.RxMcs = link.TxMcs;
+            /* The firmware reports the transmit rate only. */
+            link.TxMcs = W->LinkTxMode ? W->LinkTxMcs : cx->Band ? 9u : 7u; link.RxMcs = link.TxMcs;
             cx->IndicatedTxKbps = tx; cx->IndicatedRxKbps = rx; cx->IndicatedBandwidth = bw;
             portId = cx->AssociatedPort;
             /* NetAdapterCx link speed, under the lock that orders link changes. */
@@ -1442,7 +1456,7 @@ extern "C" NTSTATUS WifiCxInitialize(WIFI_DEVICE *W, WDFDEVICE Device) {
     ULONG record[6];
     NTSTATUS status;
     /* Build tag in word 5 so a stale record cannot be mistaken for this run. */
-    const ULONG tag = 0x0216;
+    const ULONG tag = 0x0217;
 #define CxRecord(Stage, Status) do { \
         record[0] = 0x31585843u; record[1] = (Stage); record[2] = (ULONG)(Status); \
         record[3] = config.WdiVersion; record[4] = W->Cx.PeerVersion; record[5] = tag; \

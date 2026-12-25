@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "../AppleAveIoctl.h"
+#include "../AveWddmUtil.h"
 
 static void print_caps(const AVE_CAPS_OUT *c)
 {
@@ -61,6 +62,7 @@ int main(int argc, char **argv)
 {
     int caps_only = 0;
     int do_reset = 0;
+    int use_wddm = 1;
     uint32_t reset_devid = 0, reset_devtype = 0;
     uint32_t codec = APPLE_AVE_CODEC_H264;
     uint32_t width = 1920, height = 1080, fps = 60, bitrate = 8000000, frames = 60, gop = 60;
@@ -71,6 +73,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--caps-only") == 0) caps_only = 1;
         else if (strcmp(argv[i], "--reset") == 0) do_reset = 1;
+        else if (strcmp(argv[i], "--wddm") == 0) use_wddm = 1;
+        else if (strcmp(argv[i], "--no-wddm") == 0) use_wddm = 0;
         else if (strcmp(argv[i], "--h264") == 0) codec = APPLE_AVE_CODEC_H264;
         else if (strcmp(argv[i], "--hevc") == 0) codec = APPLE_AVE_CODEC_HEVC;
         else if (strcmp(argv[i], "--cbr") == 0) rc_mode = APPLE_AVE_RC_CBR;
@@ -157,6 +161,34 @@ int main(int argc, char **argv)
         }
     }
 
+    AGXW_WDDM_VIDEO_CTX wddm;
+    memset(&wddm, 0, sizeof(wddm));
+    AGXW_WDDM_NODE_STATS wddm_before, wddm_after;
+    memset(&wddm_before, 0, sizeof(wddm_before));
+    memset(&wddm_after, 0, sizeof(wddm_after));
+    int wddm_have_before = 0;
+
+    if (use_wddm) {
+        if (AgxwWddmVideoInit(&wddm, 2u)) {
+            uint32_t node_count = 0, eng_type = 0;
+            WCHAR node_name[32];
+            memset(node_name, 0, sizeof(node_name));
+            (void)AgxwWddmQueryAdapterNodeCount(&wddm, &node_count);
+            (void)AgxwWddmQueryNodeMetadata(&wddm, 2u, &eng_type, node_name);
+            wddm_have_before = AgxwWddmQueryNodeStats(&wddm, 2u, &wddm_before);
+            printf("WDDM_NODE2_INIT: active=1 agxw=%u luid=%08lx:%08lx nodes=%u engine=%u(%s) name='%ls' dummy_va=0x%llx\n",
+                   wddm.isAgxwAdapter,
+                   (unsigned long)(uint32_t)wddm.adapterLuid.HighPart,
+                   (unsigned long)(uint32_t)wddm.adapterLuid.LowPart,
+                   node_count, eng_type, AgxwWddmEngineTypeName(eng_type), node_name,
+                   (unsigned long long)wddm.dummyGpuVa);
+        } else {
+            printf("WDDM_NODE2_INIT: active=0 (non-fatal; stage=%s st=0x%08lx)\n",
+                   wddm.initFailStage ? wddm.initFailStage : "none",
+                   (unsigned long)(uint32_t)wddm.lastInitStatus);
+        }
+    }
+
     uint8_t *in_va = (uint8_t *)(uintptr_t)oout.InputUserVa;
     const uint8_t *out_va = (const uint8_t *)(uintptr_t)oout.OutputUserVa;
     uint64_t total_bytes = 0, total_hw_us = 0;
@@ -174,8 +206,13 @@ int main(int argc, char **argv)
         ein.Flags = (f == 0u) ? APPLE_AVE_ENC_FORCE_KEY : 0u;
         AVE_ENCODE_FRAME_OUT eout;
         memset(&eout, 0, sizeof(eout));
-        if (!DeviceIoControl(h, IOCTL_AVE_ENCODE_FRAME, &ein, sizeof(ein), &eout, sizeof(eout), &br, NULL)) {
+        uint64_t wtag = AgxwWddmVideoBegin(&wddm, 1500u);
+        BOOL ioctl_ok = DeviceIoControl(h, IOCTL_AVE_ENCODE_FRAME, &ein, sizeof(ein), &eout, sizeof(eout), &br, NULL);
+        if (wtag != 0ULL)
+            AgxwWddmVideoEnd(&wddm, wtag);
+        if (!ioctl_ok) {
             fprintf(stderr, "FAIL: frame %u IOCTL gle=%lu\n", f, GetLastError());
+            AgxwWddmVideoClose(&wddm);
             if (fp) fclose(fp);
             CloseHandle(h);
             return 1;
@@ -187,6 +224,7 @@ int main(int argc, char **argv)
             memset(&caps, 0, sizeof(caps));
             if (DeviceIoControl(h, IOCTL_AVE_GET_CAPS, NULL, 0, &caps, sizeof(caps), &br, NULL))
                 print_caps(&caps);
+            AgxwWddmVideoClose(&wddm);
             if (fp) fclose(fp);
             CloseHandle(h);
             return 1;
@@ -211,6 +249,28 @@ int main(int argc, char **argv)
            codec == APPLE_AVE_CODEC_HEVC ? "HEVC" : "H264",
            frames, keys, (unsigned long long)total_bytes,
            (double)total_hw_us / (double)frames, hw_fps, wall_fps);
+
+    if (use_wddm && wddm.hAdapter != 0) {
+        int have_after = AgxwWddmQueryNodeStats(&wddm, 2u, &wddm_after);
+        int64_t d_run = (wddm_have_before && have_after)
+            ? (wddm_after.globalRunningTime - wddm_before.globalRunningTime) : 0;
+        int64_t d_sys = (wddm_have_before && have_after)
+            ? (wddm_after.systemRunningTime - wddm_before.systemRunningTime) : 0;
+        uint32_t d_cs = (wddm_have_before && have_after)
+            ? (wddm_after.globalContextSwitch - wddm_before.globalContextSwitch) : 0u;
+        uint64_t d_sub = (wddm_have_before && have_after)
+            ? (wddm_after.globalPacketsSubmitted - wddm_before.globalPacketsSubmitted) : 0ULL;
+        uint64_t d_cmp = (wddm_have_before && have_after)
+            ? (wddm_after.globalPacketsCompleted - wddm_before.globalPacketsCompleted) : 0ULL;
+        printf("WDDM_NODE2_STATS: brackets=%llu/%llu errs=%llu/%llu delta_running_100ns=%lld (%.3fms) "
+               "sys_delta_100ns=%lld ctx_sw_delta=%u pkts_delta=%llu/%llu\n",
+               (unsigned long long)wddm.submittedCount, (unsigned long long)wddm.completedCount,
+               (unsigned long long)wddm.submitErrors, (unsigned long long)wddm.escapeErrors,
+               (long long)d_run, (double)d_run / 10000.0,
+               (long long)d_sys, d_cs,
+               (unsigned long long)d_sub, (unsigned long long)d_cmp);
+    }
+    AgxwWddmVideoClose(&wddm);
 
     if (fp) fclose(fp);
     DeviceIoControl(h, IOCTL_AVE_CLOSE_SESSION, NULL, 0, NULL, 0, &br, NULL);

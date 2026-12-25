@@ -9,7 +9,19 @@
 #define APPLE_TSO_USER_PATH_W   L"\\\\.\\AppleTso"
 
 #define APPLE_TSO_MAX_CPUS      64
-#define APPLE_TSO_MAX_AUTO_PIDS 64
+#define APPLE_TSO_MAX_AUTO_PIDS 512
+
+/* Default Prism BarriersOverride mask: preserves StackDerivedRegisters (bit 31),
+ * LoadThenStoreWithOneBarrier (bit 28), StackDerivedFunctionEpilogs (bit 16),
+ * and explicit x86 MFENCE/SFENCE/LFENCE barriers (bit 0), while eliding all
+ * software load/store memory-ordering barriers safely under hardware TSO. */
+#define APPLE_TSO_PRISM_BARRIERS_OVERRIDE_DEFAULT 0x90010001u
+
+/* Telemetry flags reported in APPLE_TSO_STATE_OUT.Reserved */
+#define APPLE_TSO_STATE_FLAG_PRISM_MANAGED  (1u << 0)
+#define APPLE_TSO_STATE_FLAG_IMAGE_WATCHER  (1u << 1)
+#define APPLE_TSO_STATE_FLAG_POWER_CALLBACK (1u << 2)
+#define APPLE_TSO_STATE_FLAG_HW_VERIFIED    (1u << 3)
 
 /* Apple Silicon AIDR_EL1 / ACTLR_EL1 hardware TSO feature & control bits */
 #define APPLE_AIDR_EL1_TSO_BIT  (1ULL << 9)

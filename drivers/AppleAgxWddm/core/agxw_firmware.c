@@ -206,7 +206,7 @@ static int agxw_firmware_restart_fail(
     state->init_published = 0;
     state->firmware_endpoint_started = 0;
     state->doorbell_endpoint_started = 0;
-    state->rtkit_booted = quiesce_status == 0 ? 0u : 1u;
+    state->rtkit_booted = (uint8_t)(quiesce_status == 0 ? 0u : 1u);
     state->release_status = quiesce_status;
     state->recovery_required = 1;
     state->transition_active = 0;

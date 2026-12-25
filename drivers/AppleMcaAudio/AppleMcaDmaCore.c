@@ -42,18 +42,87 @@ int ntasi_mca_dart_encode_ttbr(uint64_t l1_physical, uint32_t *out)
     }
 
     /*
-     * The TTBR holds the table address shifted right by 12 in bits [29:2].
-     * m1n1 and Linux both build it as (paddr >> 12) << 2; doing the shift in
-     * 64 bits and range-checking afterwards is what keeps a 42-bit physical
-     * address from silently wrapping into a plausible-looking register value.
+     * On T8110 DART (sio_dart on T6020/T6030), the TTBR holds the 16-KiB page
+     * frame number (paddr >> 14) in bits [29:2], matching
+     * ntasi_dart_t8110_domain_encode_ttbr() and Linux's DART_T8110_TTBR_SHIFT.
+     * That covers the full 42-bit physical address space [0, 2^42), including
+     * Apple Silicon DRAM above 0x100_0000_0000.
      */
-    shifted = (l1_physical >> 12) << 2;
+    shifted = (l1_physical >> NTASI_MCA_DART_PAGE_SHIFT) << 2;
     if ((shifted & ~(uint64_t)NTASI_MCA_DART_TTBR_ADDRESS_MASK) != 0u) {
         return NTASI_MCA_DMA_ERR_RANGE;
     }
 
     *out = (uint32_t)shifted | NTASI_MCA_DART_TTBR_VALID;
     return NTASI_MCA_DMA_OK;
+}
+
+uint32_t ntasi_mca_t6000_dart_ttbr_index(uint64_t iova)
+{
+    return (uint32_t)((iova >> 36) & 0x3u);
+}
+
+uint32_t ntasi_mca_t6000_dart_l1_index(uint64_t iova)
+{
+    return (uint32_t)((iova >> 25) & 0x7FFu);
+}
+
+int ntasi_mca_t6000_dart_encode_ttbr(uint64_t l1_physical, uint32_t *out)
+{
+    uint64_t shifted;
+
+    if (out == NULL) {
+        return NTASI_MCA_DMA_ERR_ARGUMENT;
+    }
+    if ((l1_physical & (NTASI_MCA_DART_PAGE_SIZE - 1u)) != 0u) {
+        return NTASI_MCA_DMA_ERR_GEOMETRY;
+    }
+    shifted = l1_physical >> 12;
+    if ((shifted & ~(uint64_t)NTASI_MCA_T6000_DART_TTBR_ADDR_MASK) != 0u) {
+        return NTASI_MCA_DMA_ERR_RANGE;
+    }
+    *out = (uint32_t)shifted | NTASI_MCA_T6000_DART_TTBR_VALID;
+    return NTASI_MCA_DMA_OK;
+}
+
+int ntasi_mca_t6000_dart_validate_bank(uint32_t params1, uint32_t lock_reg,
+                                       uint32_t tcr, const uint32_t ttbr[4],
+                                       uint32_t *first_nonzero_ttbr)
+{
+    uint32_t page_shift;
+    bool has_valid_ttbr = false;
+    uint32_t first_nz = 0u;
+    uint32_t i;
+
+    if (ttbr != NULL) {
+        for (i = 0u; i < NTASI_MCA_T6000_DART_TTBR_COUNT; i++) {
+            if (first_nz == 0u && ttbr[i] != 0u) {
+                first_nz = ttbr[i];
+            }
+            if ((ttbr[i] & NTASI_MCA_T6000_DART_TTBR_VALID) != 0u) {
+                has_valid_ttbr = true;
+            }
+        }
+    }
+    if (first_nonzero_ttbr != NULL) {
+        *first_nonzero_ttbr = first_nz;
+    }
+
+    page_shift = (params1 & NTASI_MCA_DART_PARAMS1_LOG2_PAGE_SIZE_MASK) >>
+                 NTASI_MCA_DART_PARAMS1_LOG2_PAGE_SIZE_SHIFT;
+    if (page_shift != NTASI_MCA_DART_PAGE_SHIFT) {
+        return NTASI_MCA_T6000_DART_ERR_PAGE_SIZE;
+    }
+    if ((lock_reg & NTASI_MCA_T6000_DART_LOCKED) != 0u) {
+        return NTASI_MCA_T6000_DART_ERR_LOCKED;
+    }
+    if (ttbr == NULL) {
+        return NTASI_MCA_T6000_DART_ERR_BUSY;
+    }
+    if ((tcr & NTASI_MCA_T6000_DART_TRANSLATE) != 0u && has_valid_ttbr) {
+        return NTASI_MCA_T6000_DART_ERR_BUSY;
+    }
+    return NTASI_MCA_T6000_DART_OK;
 }
 
 /* ========================================================= the ring ==== */

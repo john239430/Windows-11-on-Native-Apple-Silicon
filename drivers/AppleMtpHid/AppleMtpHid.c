@@ -102,7 +102,7 @@ AppleMtpExtractEndpointReport(
     status = AppleMtpParseMessage(Packet, &message);
     if (status != AppleMtpSuccess)
         return status;
-    if (Packet->Channel != APPLE_DOCKCHANNEL_CHANNEL_REPORT)
+    if (!AppleDockChannelIsReportChannel(Packet->Channel))
         return AppleMtpInvalidChannel;
     if (Packet->Interface != ExpectedInterface)
         return AppleMtpInvalidInterface;

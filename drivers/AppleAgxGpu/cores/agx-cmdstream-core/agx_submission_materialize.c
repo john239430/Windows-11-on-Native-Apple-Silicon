@@ -7,6 +7,12 @@
 
 #include <string.h>
 
+static const struct ntasi_agx_ver *submission_ver(uint32_t gpu_generation)
+{
+    return gpu_generation == NTASI_AGX_GPU_GENERATION_G13 ?
+        &ntasi_agx_ver_g13_13_5 : &ntasi_agx_ver_g14x;
+}
+
 struct pass_state {
     uint32_t ordinal[NTASI_AGX_QUEUE_PIPE_COUNT];
     uint32_t ring_count[NTASI_AGX_QUEUE_PIPE_COUNT];
@@ -240,7 +246,8 @@ static int explicit_barrier(
      * is also the one carrying uuid 0xffffbbbb (Asahi queue/mod.rs:806-816).
      * The internal render barrier below uses 0 instead. */
     if (ntasi_agx_pack_barrier(
-            &ntasi_agx_ver_g14x, addresses.firmware_stamp_dva,
+            submission_ver(resources->gpu_generation),
+            addresses.firmware_stamp_dva,
             source_stamp, source_slot, destination_stamp, 0xffffbbbbu, 1u,
             buffer, &length) != NTASI_AGX_OK ||
         length != NTASI_AGX_G14X_BARRIER_SIZE)
@@ -252,11 +259,12 @@ static int scene_build(
     const struct ntasi_agx_submission_binding_set *bindings,
     const struct ntasi_agx_submission_queue_resources *resources,
     const struct ntasi_agx_submission_command_memory *memory,
-    uint32_t command_index, uint32_t scene_slot,
+    uint32_t gpu_generation, uint32_t command_index, uint32_t scene_slot,
     struct ntasi_agx_g14x_render_scene *scene,
     struct ntasi_agx_submission_binding *scene_binding,
     bool write)
 {
+    bool g13 = gpu_generation == NTASI_AGX_GPU_GENERATION_G13;
     struct ntasi_agx_submission_binding control;
     struct ntasi_agx_submission_binding user;
     struct ntasi_agx_submission_binding heapmeta;
@@ -275,7 +283,8 @@ static int scene_build(
             return rc;                                                            \
     } while (0)
     FIND(NTASI_AGX_MEMORY_SCENE, *scene_binding);
-    FIND(NTASI_AGX_MEMORY_CONTROL_WORD, control);
+    if (!g13)
+        FIND(NTASI_AGX_MEMORY_CONTROL_WORD, control);
     FIND(NTASI_AGX_MEMORY_USER_BUFFER, user);
     FIND(NTASI_AGX_MEMORY_TVB_HEAPMETA, heapmeta);
     FIND(NTASI_AGX_MEMORY_TVB_TILEMAP, tilemap);
@@ -291,12 +300,14 @@ static int scene_build(
 
     if (scene_slot >= NTASI_AGX_BUFFER_SLOT_COUNT ||
         resources->tvb_block_count < memory->tile_info.min_tvb_blocks ||
-        scene_binding->size < NTASI_AGX_G14X_SCENE_SIZE ||
-        control.size < sizeof(uint32_t) ||
+        scene_binding->size < NTASI_AGX_G13_SCENE_SIZE ||
+        (!g13 && control.size < sizeof(uint32_t)) ||
         user.size < (memory->tile_info.measured_clusters > 1 ? 0x10080u : 0x80u) ||
         heapmeta.size < memory->tile_info.heapmeta_size ||
         tilemap.size < memory->tile_info.tilemap_size ||
-        preempt.size < NTASI_AGX_T6020_RENDER_PREEMPT_SIZE ||
+        preempt.size < ntasi_agx_render_preempt_size(
+                             gpu_generation,
+                             memory->tile_info.measured_clusters) ||
         tpc.size < memory->tile_info.tpc_allocation_size ||
         !aligned_nonzero(resources->buffer_info_dva, 8) ||
         !aligned_nonzero(resources->buffer_kernel_dva, 8) ||
@@ -328,7 +339,12 @@ static int scene_build(
     if (!write)
         return NTASI_AGX_SUBMISSION_MATERIALIZE_OK;
     raw = (uint8_t *)scene_binding->cpu_address;
-    zero_packed_bytes(raw, NTASI_AGX_G14X_SCENE_SIZE);
+    zero_packed_bytes(raw, NTASI_AGX_G13_SCENE_SIZE);
+    if (g13) {
+        put_u64le(raw + 0x18, user.dva);
+        put_u64le(raw + 0x2c, resources->buffer_stats_dva);
+        return NTASI_AGX_SUBMISSION_MATERIALIZE_OK;
+    }
     put_u64le(raw + 0x00, control.dva);
     put_u64le(raw + 0x08, control.dva);
     put_u64le(raw + 0x28, user.dva);
@@ -414,6 +430,7 @@ static int process_compute(
 
     memset(&config, 0, sizeof(config));
     memset(&buffers, 0, sizeof(buffers));
+    config.gpu_generation = resources->gpu_generation;
     config.work_command_dva = work.dva;
     config.microsequence_dva = micro.dva;
     config.notifier_dva = resources->notifier_dva;
@@ -531,8 +548,8 @@ static int process_render(
                              &fragment_event);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
-    rc = scene_build(bindings, resources, memory, command_index, scene_slot,
-                     &scene, &scene_binding, write);
+    rc = scene_build(bindings, resources, memory, resources->gpu_generation,
+                     command_index, scene_slot, &scene, &scene_binding, write);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
 
@@ -542,7 +559,8 @@ static int process_render(
      * 0, both distinct from the explicit barrier above
      * (Asahi queue/render.rs:358-368). */
     if (ntasi_agx_pack_barrier(
-            &ntasi_agx_ver_g14x, vertex_event.firmware_stamp_dva,
+            submission_ver(resources->gpu_generation),
+            vertex_event.firmware_stamp_dva,
             vertex_stamp, reservation->event_slot[0], fragment_stamp, 0, 0u,
             barrier_bytes, &barrier_length) != NTASI_AGX_OK ||
         barrier_length != NTASI_AGX_G14X_BARRIER_SIZE)
@@ -552,6 +570,10 @@ static int process_render(
     memset(&fragment, 0, sizeof(fragment));
     memset(&vertex_buffers, 0, sizeof(vertex_buffers));
     memset(&fragment_buffers, 0, sizeof(fragment_buffers));
+    vertex.gpu_generation = resources->gpu_generation;
+    vertex.core_mask[0] = resources->core_mask[0];
+    vertex.core_mask[1] = resources->core_mask[1];
+    fragment.gpu_generation = resources->gpu_generation;
     vertex.render = &command->payload.render;
     vertex.tile_info = &memory->tile_info;
     vertex.scene = &scene;
@@ -685,6 +707,7 @@ static int validate_topology(
         submit->hardware_command_count != memory->command_count ||
         bindings->command_count != memory->command_count ||
         reservation->token == 0 || reservation->queue_id != resources->queue_id ||
+        memory->gpu_generation != resources->gpu_generation ||
         resources->queue_id == 0 || resources->firmware_queue_id < 2u ||
         resources->vm_slot == 0 ||
         resources->vm_slot >= 64 || resources->tvb_block_count == 0 ||
@@ -826,8 +849,7 @@ int ntasi_agx_submission_materialize_ex(
     const struct ntasi_agx_submission_binding_set *bindings,
     const struct ntasi_agx_queue_reservation *reservation,
     const struct ntasi_agx_submission_queue_resources *resources,
-    const struct ntasi_agx_submission_user_timestamps
-        user_timestamps[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
+    const struct ntasi_agx_submission_user_timestamps *timestamps,
     const uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
     struct ntasi_agx_submission_materialized *out,
     struct ntasi_agx_submission_materialize_diag *diag)
@@ -848,13 +870,13 @@ int ntasi_agx_submission_materialize_ex(
     }
     start = diag_clock(diag);
     rc = validate_topology(diag, submit, memory, bindings, reservation, resources,
-                           user_timestamps, scene_slot);
+                           timestamps, scene_slot);
     diag_elapsed(diag, diag != NULL ? &diag->validate_ticks : NULL, start);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
     start = diag_clock(diag);
     rc = run_pass(submit, memory, bindings, reservation, resources,
-                  user_timestamps, scene_slot, false, NULL, diag);
+                  timestamps, scene_slot, false, NULL, diag);
     diag_elapsed(diag, diag != NULL ? &diag->dry_run_ticks : NULL, start);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
@@ -889,7 +911,7 @@ int ntasi_agx_submission_materialize_ex(
     memset(out, 0, sizeof(*out));
     start = diag_clock(diag);
     rc = run_pass(submit, memory, bindings, reservation, resources,
-                  user_timestamps, scene_slot, true, out, diag);
+                  timestamps, scene_slot, true, out, diag);
     diag_elapsed(diag, diag != NULL ? &diag->write_run_ticks : NULL, start);
     return rc;
 }

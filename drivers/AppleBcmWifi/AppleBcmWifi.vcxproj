@@ -37,6 +37,9 @@
     <ClCompile Include="AppleBcmWifiWdi.c" />
     <ClCompile Include="AppleBcmWifiWdiAlloc.cpp" />
     <ClCompile Include="AppleBcmWifiSignedBoot.c" />
+    <ClCompile Include="..\AppleWifiCommon\WifiCountry.c" />
+    <ClInclude Include="..\AppleWifiCommon\WifiCountry.h" />
+    <ClInclude Include="..\AppleWifiCommon\WifiCountryWin.h" />
     <ClCompile Include="..\AppleBcmCommon\AppleDartClientAbi.c" />
     <ClCompile Include="..\AppleBcmCommon\AppleBcmDartClient.c" />
     <ClCompile Include="..\AppleBcmCommon\AppleBcmMsiDiag.c" />

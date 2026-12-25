@@ -139,6 +139,22 @@ typedef enum _APPLE_BCM_WIFI_ASSOC_RESULT_STATE {
  * every real WDI message id (all < 256) so it can never collide.
  */
 #define APPLE_BCM_WIFI_WORK_APPLY_ADAPTER_MAC 0xFE01u
+/* Best-effort PASSIVE-level firmware DISASSOC after an unsolicited firmware
+ * roam moves the radio onto a different BSSID behind WiFiCx's back. */
+#define APPLE_BCM_WIFI_WORK_FW_DISASSOC 0xFE02u
+/* Deferred PASSIVE-level post-association link setup (PM_OFF + unicast TX flow
+ * ring) for open networks whose LINK-up event completes at DISPATCH_LEVEL. */
+#define APPLE_BCM_WIFI_WORK_CONFIGURE_LINK 0xFE03u
+/* Deferred PASSIVE-level 802.11d regulatory country update queued after a scan
+ * completes while disconnected and unpinned. */
+#define APPLE_BCM_WIFI_WORK_APPLY_COUNTRY 0xFE04u
+
+enum apple_bcm_wifi_unsolicited_disconnect_reason {
+    APPLE_BCM_WIFI_UNSOLICITED_LINK_LOST = 0,
+    APPLE_BCM_WIFI_UNSOLICITED_DEAUTH = 1,
+    APPLE_BCM_WIFI_UNSOLICITED_DISASSOC = 2,
+    APPLE_BCM_WIFI_UNSOLICITED_ROAM = 3,
+};
 
 /*
  * Why a task slot exists at all: WiFiCx may have exactly one scan and one
@@ -252,6 +268,11 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
      * RSNE no longer advertises a BIP IGTK the AP never agreed to.
      */
     uint8_t ConnectMfpFromRsne;
+    uint32_t ConnectAuthAlgo; /* WDI_AUTH_ALGORITHM negotiated for connect */
+    uint8_t ConnectBssMfpCapable;
+    uint8_t ConnectPairwiseKeyInstalled;
+    uint8_t ConnectHasPmkid;
+    uint8_t ConnectPmkid[16];
 
     /*
      * DOT11_RESET per-port MAC (0.139.0.0). WdiHandleDot11Reset stashes the
@@ -329,6 +350,19 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
     /* Per-connect association-result delivery state. */
     uint8_t AssocResultState; /* APPLE_BCM_WIFI_ASSOC_RESULT_STATE */
     uint8_t AssocResultSendCount; /* ASSOCIATION_RESULTs sent THIS connect (<=1) */
+
+    /*
+     * Host-visible association state, guarded by Context->WdiLock. Set to 1
+     * only when WdiCompleteConnectWorker() delivers a successful association
+     * to WiFiCx, and cleared on host disconnect, DOT11_RESET, new connect, or
+     * unsolicited disassociation. Drives one-shot WDI_INDICATION_DISASSOCIATION
+     * when firmware drops link or roams underneath Windows so WlanSvc never
+     * stays stuck "Connected, No Internet".
+     */
+    uint8_t StationAssociated;
+    uint16_t AssociatedPortId;
+    uint32_t ConnectGeneration;
+    volatile LONG FwDisassocQueued;
 } APPLE_BCM_WIFI_WDI_STATE, *PAPPLE_BCM_WIFI_WDI_STATE;
 
 /*
@@ -357,6 +391,9 @@ NTSTATUS AppleBcmWifiWdiInitialize(
  */
 VOID AppleBcmWifiWdiPublishRadioCapabilities(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiWdiPublishRadioCapabilitiesWithBaseline(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
+    const struct apple_bcm_wifi_radio_caps *BaselineCaps);
 
 /* The whole of EvtWifiDeviceSendCommand. */
 VOID AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request);
@@ -381,6 +418,18 @@ VOID AppleBcmWifiWdiCompleteDisconnect(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 VOID AppleBcmWifiWdiCompleteDot11Reset(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, BOOLEAN Success);
+BOOLEAN AppleBcmWifiWdiHasPendingConnect(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+BOOLEAN AppleBcmWifiWdiIndicateUnsolicitedDisconnect(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
+    enum apple_bcm_wifi_unsolicited_disconnect_reason Reason,
+    const uint8_t *FirmwareDisassocBssid);
+VOID AppleBcmWifiWdiQueueStrayDisassoc(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const uint8_t Bssid[6]);
+VOID AppleBcmWifiWdiReapplyMacAfterReattach(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiWdiNotifyPostReattachDisconnect(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 #endif /* _KERNEL_MODE */
 

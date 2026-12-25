@@ -60,7 +60,8 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           35: "HANDOFF", 36: "SCRUB", 37: "BINDING", 38: "SINGLE_PAGE", 39: "PAGING_DROPPED",
           40: "BINDS_DROPPED", 41: "REFUSAL",
           # 0.19.20.0 (FAILURE-MODES-g17-compute.md N)
-          42: "COMPUTE_NO_RENDER", 43: "COMPUTE_REFUSED", 44: "TIB"}
+          42: "COMPUTE_NO_RENDER", 43: "COMPUTE_REFUSED", 44: "TIB",
+          53: "CONTAINED", 54: "COLD_RESTART"}
 # Paging refusal details (PagingFailureDetail; Paging.c enum agxw_paging_update_detail
 # and the leaf/table details of AppleAgxWddmMemory.c / Paging.c).
 UPDATE_DETAIL = {0: "NONE", 1: "HEADER", 2: "PROCESS", 3: "FLAGS", 4: "64K_LEVEL",

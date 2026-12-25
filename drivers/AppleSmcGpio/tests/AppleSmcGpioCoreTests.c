@@ -52,6 +52,60 @@ static void test_key_map(void)
           "huge pin refused");
 }
 
+/* The SMCG _DSD "ntasp,smc-gpio-key-format" selects the key family: "gP"
+ * (apple,smc-gpio, the default) or "gp" (apple,smc-low-gpio, J514s gp19). */
+static void test_key_format(void)
+{
+    uint32_t format = 0xFFu;
+    uint32_t key;
+
+    check(ntasi_smcgpio_key_format_parse("gP%02x", &format) ==
+              NTASI_SMCGPIO_OK && format == NTASI_SMCGPIO_KEY_FORMAT_GPIO,
+          "gP%02x -> smc-gpio");
+    check(ntasi_smcgpio_key_format_parse("gp%02x", &format) ==
+              NTASI_SMCGPIO_OK && format == NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO,
+          "gp%02x -> smc-low-gpio");
+    /* Anything else is refused and falls back to the default family. */
+    format = 0xFFu;
+    check(ntasi_smcgpio_key_format_parse("gq%02x", &format) ==
+              NTASI_SMCGPIO_ERR_REFUSED &&
+              format == NTASI_SMCGPIO_KEY_FORMAT_GPIO,
+          "unknown format refused, default kept");
+    check(ntasi_smcgpio_key_format_parse("gp%02X", &format) ==
+              NTASI_SMCGPIO_ERR_REFUSED,
+          "case of the hex conversion matters");
+    check(ntasi_smcgpio_key_format_parse("", &format) ==
+              NTASI_SMCGPIO_ERR_REFUSED,
+          "empty format refused");
+    check(ntasi_smcgpio_key_format_parse(NULL, &format) ==
+              NTASI_SMCGPIO_ERR_ARGUMENT &&
+              format == NTASI_SMCGPIO_KEY_FORMAT_GPIO,
+          "NULL format refused");
+    check(ntasi_smcgpio_key_format_parse("gp%02x", NULL) ==
+              NTASI_SMCGPIO_ERR_ARGUMENT,
+          "NULL out refused");
+
+    check(ntasi_smcgpio_key_for_pin_format(
+              25, NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO, &key) ==
+              NTASI_SMCGPIO_OK && key == key4("gp19"),
+          "low-gpio pin 25 -> gp19");
+    check(ntasi_smcgpio_key_for_pin_format(
+              26, NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO, &key) ==
+              NTASI_SMCGPIO_OK && key == key4("gp1a"),
+          "low-gpio pin 26 -> gp1a");
+    check(ntasi_smcgpio_key_for_pin_format(
+              25, NTASI_SMCGPIO_KEY_FORMAT_GPIO, &key) ==
+              NTASI_SMCGPIO_OK && key == key4("gP19"),
+          "smc-gpio pin 25 -> gP19");
+    check(ntasi_smcgpio_key_for_pin_format(25, 2u, &key) ==
+              NTASI_SMCGPIO_ERR_ARGUMENT && key == 0,
+          "unknown format value refused");
+    check(ntasi_smcgpio_key_for_pin_format(
+              64, NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO, &key) ==
+              NTASI_SMCGPIO_ERR_ARGUMENT,
+          "low-gpio pin 64 outside the namespace");
+}
+
 /* CMD_OUTPUT | value (gpio-macsmc.c:30, :187-198). */
 static void test_output_command(void)
 {
@@ -69,13 +123,16 @@ static void test_allow_list(void)
     for (pin = 0; pin < NTASI_SMCGPIO_TOTAL_PINS; ++pin) {
         int expected = (pin == NTASI_SMCGPIO_PIN_AFE_RESET ||
                         pin == NTASI_SMCGPIO_PIN_STM_RESET ||
-                        pin == NTASI_SMCGPIO_PIN_T8142_AFE_RESET);
+                        pin == NTASI_SMCGPIO_PIN_T8142_AFE_RESET ||
+                        pin == NTASI_SMCGPIO_PIN_J613_AFE_RESET);
 
         check(ntasi_smcgpio_pin_allowed(pin) == (expected != 0),
               "only the published reset pins are allowed");
     }
     check(!ntasi_smcgpio_pin_allowed(29),
           "pin 29 has no published consumer and stays refused");
+    check(!ntasi_smcgpio_pin_allowed(24),
+          "J613 stm-reset (24) has no consumer and stays refused");
     /* Pin 22 is PCIe port power (t602x-j414-j416.dtsi:101): driving it
      * would cut power to live hardware. It must stay refused. */
     check(!ntasi_smcgpio_pin_allowed(22), "PCIe pwren pin 22 refused");
@@ -94,6 +151,10 @@ static void test_mtp_reset_mask(void)
                   NTASI_SMCGPIO_OK &&
               mask == 0x02000000u,
           "J414s afe-reset (25)");
+    check(ntasi_smcgpio_mtp_reset_mask(NTASI_SMCGPIO_PIN_J613_AFE_RESET,
+                                       &mask) == NTASI_SMCGPIO_OK &&
+              mask == 0x00000100u,
+          "J613 afe-reset (8)");
     mask = 0xFFFFFFFFu;
     check(ntasi_smcgpio_mtp_reset_mask(22, &mask) ==
                   NTASI_SMCGPIO_ERR_REFUSED &&
@@ -121,6 +182,8 @@ static void test_crosscheck(void)
           "matching ADT key accepted for pin 26");
     check(ntasi_smcgpio_key_crosscheck(28, 0x67503163u),
           "matching ADT key accepted for pin 28 (gP1c)");
+    check(ntasi_smcgpio_key_crosscheck(8, 0x67503038u),
+          "matching ADT key accepted for pin 8 (gP08)");
     /* Uppercase hex, the low-gpio "gp" base, or any other disagreement
      * refuses the pin instead of trusting either side. */
     check(!ntasi_smcgpio_key_crosscheck(26, key4("gP1A")),
@@ -329,6 +392,7 @@ static void test_charge_limit_mapping(void)
 int main(void)
 {
     test_key_map();
+    test_key_format();
     test_output_command();
     test_allow_list();
     test_mtp_reset_mask();

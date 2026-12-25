@@ -614,6 +614,45 @@ AppleSerialEvtDeviceAdd(
     return WdfTimerCreate(&timerConfig, &timerAttributes, &context->RxPollTimer);
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kSerialGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleSerialDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_SERIAL_CONTEXT context = (PAPPLE_SERIAL_CONTEXT)Context;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kSerialGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+    if (context->RxPollTimer == NULL)
+        return STATUS_SUCCESS;
+
+    if (off != 0) {
+        WdfTimerStop(context->RxPollTimer, FALSE);
+    } else if (prev != 0 && context->HardwareReady &&
+               context->RxPollIntervalMs != 0) {
+        (void)WdfTimerStart(context->RxPollTimer,
+                            -((LONGLONG)context->RxPollIntervalMs * 10000LL));
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleSerialEvtPrepareHardware(
     WDFDEVICE Device,
@@ -693,6 +732,16 @@ AppleSerialEvtPrepareHardware(
     }
 
 Exit:
+    if (NT_SUCCESS(status) && context->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kSerialGuidConsoleDisplayState,
+                AppleSerialDisplayStateCallback,
+                context,
+                &context->DisplayStateHandle))) {
+            context->DisplayStateHandle = NULL;
+        }
+    }
     if (!NT_SUCCESS(status) && context->Mmio.Base != NULL) {
         MmUnmapIoSpace(context->Mmio.Base, context->Mmio.Length);
         context->Mmio.Base = NULL;
@@ -711,6 +760,12 @@ AppleSerialEvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     context->HardwareReady = FALSE;
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
+    if (context->RxPollTimer != NULL)
+        WdfTimerStop(context->RxPollTimer, TRUE);
     if (context->Mmio.Base != NULL) {
         MmUnmapIoSpace(context->Mmio.Base, context->Mmio.Length);
         context->Mmio.Base = NULL;
@@ -762,7 +817,8 @@ AppleSerialEvtD0Entry(
     /* Always also poll: GSIV 1198 is not proven deliverable (see the note
      * at the top of this file). RxPollIntervalMs == 0 is the explicit
      * opt-out via Parameters\RxPollIntervalMs. */
-    if (context->RxPollIntervalMs != 0) {
+    if (context->RxPollIntervalMs != 0 &&
+        InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
         (void)WdfTimerStart(context->RxPollTimer,
                             -((LONGLONG)context->RxPollIntervalMs * 10000LL));
     }

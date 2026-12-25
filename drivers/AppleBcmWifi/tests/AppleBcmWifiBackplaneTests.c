@@ -472,8 +472,14 @@ TestRevisionLetter(void)
     CHECK(AppleBcmWifiWifiRevisionLetter(0x000f4388u, &letter) == 1 &&
               letter == 'C',
           "chip revision 15 maps to C0");
-    CHECK(AppleBcmWifiWifiRevisionLetter(0x00004387u, &letter) == 0,
-          "a different chip id (4387) is rejected");
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x00004387u, &letter) == 1 &&
+              letter == 'B',
+          "BCM4387 revision 0 maps to B0");
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x00044387u, &letter) == 1 &&
+              letter == 'C',
+          "BCM4387 revision 4 maps to C0");
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x00004386u, &letter) == 0,
+          "a different chip id (4386) is rejected");
 }
 
 /*

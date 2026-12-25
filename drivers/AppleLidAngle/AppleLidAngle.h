@@ -235,6 +235,8 @@ typedef struct _NTASI_LAS_ADAPTER {
 
     WDFTIMER    PollTimer;
     WDFWAITLOCK TransportLock;
+    volatile LONG DisplayOff;
+    PVOID       DisplayStateHandle;
 
     BOOLEAN HardwareReady;
 

@@ -339,6 +339,44 @@ static VOID AppleLidAngleUnmapResources(PNTASI_LAS_ADAPTER Adapter)
 
 /* ------------------------------------------------------------------ PnP -- */
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kLasGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleLidAngleDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PNTASI_LAS_ADAPTER adapter = (PNTASI_LAS_ADAPTER)Context;
+    LONG off;
+    LONG prev;
+
+    if (adapter == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kLasGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&adapter->DisplayOff, off);
+    if (adapter->PollTimer == NULL)
+        return STATUS_SUCCESS;
+
+    if (off != 0) {
+        WdfTimerStop(adapter->PollTimer, FALSE);
+    } else if (prev != 0 && adapter->HardwareReady) {
+        WdfTimerStart(adapter->PollTimer,
+                      WDF_REL_TIMEOUT_IN_MS(NTASI_LAS_POLL_INTERVAL_MS));
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AppleLidAngleEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
                                          WDFCMRESLIST ResourcesTranslated)
 {
@@ -373,6 +411,17 @@ NTSTATUS AppleLidAngleEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resource
                 (ULONG)status);
     }
 
+    if (adapter->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kLasGuidConsoleDisplayState,
+                AppleLidAngleDisplayStateCallback,
+                adapter,
+                &adapter->DisplayStateHandle))) {
+            adapter->DisplayStateHandle = NULL;
+        }
+    }
+
     AppleLidAnglePublishTelemetry(adapter, TRUE);
     return STATUS_SUCCESS;
 }
@@ -385,6 +434,10 @@ NTSTATUS AppleLidAngleEvtReleaseHardware(WDFDEVICE Device,
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PAGED_CODE();
 
+    if (adapter->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(adapter->DisplayStateHandle);
+        adapter->DisplayStateHandle = NULL;
+    }
     AppleLidAngleUnmapResources(adapter);
     return STATUS_SUCCESS;
 }
@@ -403,8 +456,10 @@ NTSTATUS AppleLidAngleEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previo
     WdfWaitLockRelease(adapter->TransportLock);
 
     if (NT_SUCCESS(status)) {
-        WdfTimerStart(adapter->PollTimer,
-                      WDF_REL_TIMEOUT_IN_MS(NTASI_LAS_POLL_INTERVAL_MS));
+        if (InterlockedCompareExchange(&adapter->DisplayOff, 0, 0) == 0) {
+            WdfTimerStart(adapter->PollTimer,
+                          WDF_REL_TIMEOUT_IN_MS(NTASI_LAS_POLL_INTERVAL_MS));
+        }
     } else {
         /*
          * D0 succeeds anyway.  See the file header: a started device with a

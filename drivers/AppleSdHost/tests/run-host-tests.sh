@@ -250,6 +250,14 @@ if "MaximumBlockCount = 0xFFFFu" not in sdhost_c or "Supported.AutoCmd12 = 1" no
     fail("AppleSdHost does not advertise multi-block PIO")
 print("AppleSdHost: immediate bounded polling preserves multi-block PIO")
 
+# ADMA2 StartTransfer phase completes immediately (data already moved in CommandWithTransfer).
+must_match(
+    sdhost_c,
+    r"case SdRequestTypeStartTransfer:.*SdTransferMethodSgDma.*SdPortCompleteRequest\(Request, STATUS_SUCCESS\);.*return STATUS_SUCCESS;",
+    "AppleSdHost rejects SDPORT's ADMA2 StartTransfer phase",
+)
+print("AppleSdHost: ADMA2 StartTransfer phase completes immediately")
+
 # PIO keeps every dword access on the fixed data port.
 must_not_match(
     sdhost_c,

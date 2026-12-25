@@ -145,7 +145,7 @@ struct agxw_vm_g17_fence {
     uint8_t slot;
     uint8_t state;
     uint8_t notify_failed;
-    uint8_t reserved;
+    uint8_t context_fault; /* FAULTED after in-place recovery: no adapter reset */
 };
 struct agxw_vm_g17_fence_ring {
     struct agxw_vm_g17_fence entries[AGXW_VM_G17_FENCES];

@@ -17,6 +17,12 @@
 #define NTASI_AGX_SUBMIT_MAX_HW_COMMANDS 64u
 #define NTASI_AGX_SUBMIT_MAX_ATTACHMENTS 16u
 
+/* 0 keeps the shipped T6020/G14X firmware-13.5 layouts. Only 13 selects the
+ * G13/G13S variants in fw/{compute,vertex,fragment,microseq}.rs. */
+#define NTASI_AGX_GPU_GENERATION_DEFAULT 0u
+#define NTASI_AGX_GPU_GENERATION_G13 13u
+#define NTASI_AGX_GPU_GENERATION_G14X 14u
+
 enum ntasi_agx_submit_plan_status {
     NTASI_AGX_SUBMIT_PLAN_OK = 0,
     NTASI_AGX_SUBMIT_PLAN_ERR_ARGUMENT = -1,

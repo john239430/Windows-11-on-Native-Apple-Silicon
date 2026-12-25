@@ -48,19 +48,34 @@ extern "C" NTSTATUS WifiScanBeginWindows(struct _WIFI_DEVICE *W, const UCHAR *Me
      * on this return as well as the explicit Cleanup success path below. */
     if (result != NDIS_STATUS_SUCCESS)
         return STATUS_INVALID_PARAMETER;
-    /* The pinned firmware recipe performs one wildcard AUTO scan. Directed
-     * SSIDs, vendor IEs, forced scan types and repetition are obligations, not
-     * hints: do not claim success for work this recipe cannot perform. */
-    bool wildcard = true;
-    for (unsigned i = 0; i < sizeof(parsed.BSSID.Address); ++i)
-        if (parsed.BSSID.Address[i] != 0xff)
-            wildcard = false;
-    for (unsigned i = 0; i < parsed.SSIDList.ElementCount; ++i)
-        if (parsed.SSIDList.pElements[i].ElementCount)
-            wildcard = false;
-    if (wildcard && !(parsed.Optional.VendorIEs_IsPresent && parsed.VendorIEs.ElementCount) &&
+    /* Named SSIDs are probed for by name (hidden networks answer only that).
+     * A specific BSSID is served by the same scan: every BSS found is reported,
+     * so the wanted one is included. Repetition and more names than one request
+     * holds are obligations this recipe cannot meet and are refused. Vendor IEs
+     * (WPS/P2P discovery) are refused for the same reason: the firmware request
+     * has no field for them. */
+    CEN_SCAN_SSID names[CEN_SCAN_SSID_MAX];
+    ULONG count = 0;
+    bool fits = true;
+    for (unsigned i = 0; i < parsed.SSIDList.ElementCount; ++i) {
+        const auto &ssid = parsed.SSIDList.pElements[i];
+        if (!ssid.ElementCount)
+            continue;
+        if (ssid.ElementCount > sizeof(names[0].Ssid) || count >= CEN_SCAN_SSID_MAX) {
+            fits = false;
+            break;
+        }
+        names[count].Length = (UCHAR)ssid.ElementCount;
+        RtlCopyMemory(names[count].Ssid, ssid.pElements, ssid.ElementCount);
+        ++count;
+    }
+    const auto type = parsed.ScanModeParameters.AllowedScanType;
+    const BOOLEAN passive = type == WDI_SCAN_TYPE_PASSIVE_ONLY;
+    if (passive)
+        count = 0;
+    if (fits && !(parsed.Optional.VendorIEs_IsPresent && parsed.VendorIEs.ElementCount) &&
         parsed.ScanModeParameters.ScanRepeatCount == 1 &&
-        parsed.ScanModeParameters.AllowedScanType == WDI_SCAN_TYPE_AUTO &&
+        (type == WDI_SCAN_TYPE_AUTO || type == WDI_SCAN_TYPE_ACTIVE_ONLY || passive) &&
         parsed.ScanModeParameters.LiveUpdatesNeeded <= 1 && parsed.DwellTime.MaximumScanTime) {
         /* WDI permits channel supersets and overridden dwell hints, provided
          * the maximum scan time is respected. Never extend the OS deadline;
@@ -68,7 +83,9 @@ extern "C" NTSTATUS WifiScanBeginWindows(struct _WIFI_DEVICE *W, const UCHAR *Me
         ULONG budget = parsed.DwellTime.MaximumScanTime;
         if (budget > CEN_SCAN_BUDGET_MS)
             budget = CEN_SCAN_BUDGET_MS;
-        status = WifiScanBegin(W, budget);
+        status = WifiScanConfigure(W, names, count, passive);
+        if (NT_SUCCESS(status))
+            status = WifiScanBegin(W, budget);
         if (status == STATUS_PENDING)
             WifiScanBindWindows(W, header.PortId, header.TransactionId);
     }

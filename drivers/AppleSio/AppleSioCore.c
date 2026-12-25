@@ -327,3 +327,236 @@ void ntasi_sio_mapping_fixup(struct ntasi_sio_mapping *mappings, int num_mapping
     for (i = 0; i < num_mappings; i++)
         mappings[i].size = align_up64(mappings[i].size, NTASI_SIO_ALIGN_16K);
 }
+
+/* -- Protocol 10 table staging (matching aura/src/sio.c) ----------------- */
+
+#include <string.h>
+
+static const uint32_t ntasi_sio_keys_dmashim_v10[6] = {
+    0x53535049u, /* "SSPI" */
+    0x53554152u, /* "SUAR" */
+    0x53415544u, /* "SAUD" */
+    0x41444D41u, /* "ADMA" */
+    0x41415544u, /* "AAUD" */
+    NTASI_SIO_KEY_SPACER,
+};
+
+static const uint32_t ntasi_sio_keys_device_type_v10[9] = {
+    0x64535049u, /* "dSPI" */
+    0x64554152u, /* "dUAR" */
+    0x644D4341u, /* "dMCA" */
+    0x64445041u, /* "dDPA" */
+    0x6450444Du, /* "dPDM" */
+    0x64414C45u, /* "dALE" */
+    0x64414D43u, /* "dAMC" */
+    0x64415044u, /* "dAPD" */
+    NTASI_SIO_KEY_SPACER,
+};
+
+struct ntasi_sio_rule_ext {
+    uint32_t blob_id; /* 0=fixed, 1=tunables, 2=map_range, 3=dmashim, 4=device_type */
+    uint32_t fw_param;
+    bool keyed;
+    uint32_t blobsize;
+    bool irq;
+    bool irq_present;
+    uint32_t nkeys;
+    const uint32_t *keys;
+};
+
+static const struct ntasi_sio_rule_ext k_rules_v9[7] = {
+    { 1u, NTASI_SIO_PARAM_TUNABLES,     false, 0u,       false, false, 0u, NULL },
+    { 0u, NTASI_SIO_PARAM_UNK_000B,     false, 0x1b80u,  false, false, 0u, NULL },
+    { 0u, NTASI_SIO_PARAM_PANIC_BUFFER, false, 0x1e000u, false, false, 0u, NULL },
+    { 0u, NTASI_SIO_PARAM_UNK_030D,     false, 0x4000u,  false, false, 0u, NULL },
+    { 2u, NTASI_SIO_PARAM_MAP_RANGE,    true,  16u,      false, false, 4u, ntasi_sio_keys_map_range },
+    { 3u, NTASI_SIO_PARAM_DMASHIM_DATA, true,  32u,      false, false, 5u, ntasi_sio_keys_dmashim },
+    { 4u, NTASI_SIO_PARAM_DEVICE_TYPE,  true,  8u,       false, false, 8u, ntasi_sio_keys_device_type },
+};
+
+static const struct ntasi_sio_rule_ext k_rules_v10[7] = {
+    { 1u, NTASI_SIO_PARAM_TUNABLES,     false, 0u,       false, false, 0u, NULL },
+    { 0u, NTASI_SIO_PARAM_UNK_000B,     false, 0x1b80u,  false, false, 0u, NULL },
+    { 0u, NTASI_SIO_PARAM_PANIC_BUFFER, false, 0x1e000u, false, false, 0u, NULL },
+    { 0u, NTASI_SIO_PARAM_UNK_030D,     false, 0x4000u,  false, false, 0u, NULL },
+    { 2u, NTASI_SIO_PARAM_MAP_RANGE,    true,  16u,      false, false, 4u, ntasi_sio_keys_map_range },
+    { 3u, NTASI_SIO_PARAM_DMASHIM_DATA, true,  32u,      true,  false, 6u, ntasi_sio_keys_dmashim_v10 },
+    { 4u, NTASI_SIO_PARAM_DEVICE_TYPE,  true,  8u,       false, false, 9u, ntasi_sio_keys_device_type_v10 },
+};
+
+static const struct ntasi_sio_rule_ext k_rules_t6041[6] = {
+    { 1u, NTASI_SIO_PARAM_TUNABLES,     false, 0u,       false, false, 0u, NULL },
+    { 0u, NTASI_SIO_PARAM_PANIC_BUFFER, false, 0x1e000u, false, false, 0u, NULL },
+    { 0u, NTASI_SIO_PARAM_UNK_030D,     false, 0x4000u,  false, false, 0u, NULL },
+    { 2u, NTASI_SIO_PARAM_MAP_RANGE,    true,  16u,      false, false, 4u, ntasi_sio_keys_map_range },
+    { 3u, NTASI_SIO_PARAM_DMASHIM_DATA, true,  32u,      true,  true,  6u, ntasi_sio_keys_dmashim_v10 },
+    { 4u, NTASI_SIO_PARAM_DEVICE_TYPE,  true,  8u,       false, false, 9u, ntasi_sio_keys_device_type_v10 },
+};
+
+static uint32_t sio_rd32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void sio_wr32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+int ntasi_sio_build_fwdata(enum ntasi_sio_fw_layout layout,
+                           uint64_t iova_base,
+                           const struct ntasi_sio_adt_blobs *blobs,
+                           uint8_t *stage_buf,
+                           size_t stage_cap,
+                           struct ntasi_sio_staged_fwdata *out)
+{
+    const struct ntasi_sio_rule_ext *rules;
+    uint32_t nrules;
+    struct ntasi_sio_mapping mappings[NTASI_SIO_MAX_FWDATA];
+    size_t region_buf_off[NTASI_SIO_MAX_FWDATA];
+    int num_mappings = 0;
+    uint32_t num_params = 0u;
+    size_t next_buf_off = 0u;
+
+    if (blobs == NULL || out == NULL)
+        return NTASI_SIO_ERR_ARGUMENT;
+
+    switch (layout) {
+    case NTASI_SIO_LAYOUT_V9:
+        rules = k_rules_v9;
+        nrules = 7u;
+        break;
+    case NTASI_SIO_LAYOUT_T6030_V10:
+        rules = k_rules_v10;
+        nrules = 7u;
+        break;
+    case NTASI_SIO_LAYOUT_T6041_V10:
+        rules = k_rules_t6041;
+        nrules = 6u;
+        break;
+    default:
+        return NTASI_SIO_ERR_ARGUMENT;
+    }
+
+    memset(out, 0, sizeof(*out));
+    memset(mappings, 0, sizeof(mappings));
+    memset(region_buf_off, 0, sizeof(region_buf_off));
+
+    for (uint32_t r = 0u; r < nrules; ++r) {
+        const struct ntasi_sio_rule_ext *rule = &rules[r];
+        const uint8_t *adt_data = NULL;
+        uint32_t adt_len = 0u;
+        uint32_t dest_size = 0u;
+        uint32_t stride = 0u;
+        struct ntasi_sio_place_result placed;
+        int prev_count;
+        int rc;
+        size_t dest_buf_off;
+
+        if (rule->blob_id == 0u) {
+            dest_size = rule->blobsize;
+        } else {
+            switch (rule->blob_id) {
+            case 1u: adt_data = blobs->tunables;    adt_len = blobs->tunables_len;    break;
+            case 2u: adt_data = blobs->map_range;   adt_len = blobs->map_range_len;   break;
+            case 3u: adt_data = blobs->dmashim;     adt_len = blobs->dmashim_len;     break;
+            case 4u: adt_data = blobs->device_type; adt_len = blobs->device_type_len; break;
+            default: return NTASI_SIO_ERR_ARGUMENT;
+            }
+            if (!rule->keyed) {
+                if (adt_len == 0u)
+                    continue;
+                if (adt_data == NULL)
+                    return NTASI_SIO_ERR_ARGUMENT;
+                dest_size = adt_len;
+            } else {
+                if (adt_data == NULL || !ntasi_sio_keyed_len_valid(adt_len, rule->blobsize))
+                    return NTASI_SIO_ERR_LENGTH;
+                stride = rule->blobsize + (rule->irq ? 4u : 0u);
+                dest_size = rule->nkeys * stride;
+            }
+        }
+
+        if (!ntasi_sio_fwparams_has_room((int)num_params))
+            return NTASI_SIO_ERR_CAPACITY;
+
+        prev_count = num_mappings;
+        rc = ntasi_sio_place_fwdata(mappings, &num_mappings, iova_base, dest_size, &placed);
+        if (rc != NTASI_SIO_OK)
+            return rc;
+
+        if (num_mappings > prev_count) {
+            int idx = num_mappings - 1;
+            size_t aligned_sz = (size_t)align_up64(mappings[idx].size, NTASI_SIO_ALIGN_16K);
+            region_buf_off[idx] = next_buf_off;
+            next_buf_off += aligned_sz;
+            if (stage_buf != NULL) {
+                if (next_buf_off > stage_cap)
+                    return NTASI_SIO_ERR_RANGE;
+                memset(stage_buf + region_buf_off[idx], 0, aligned_sz);
+            }
+            dest_buf_off = region_buf_off[idx];
+        } else {
+            int idx = num_mappings - 1;
+            size_t delta = (size_t)(placed.blob_iova - mappings[idx].iova);
+            dest_buf_off = region_buf_off[idx] + delta;
+        }
+
+        rc = ntasi_sio_fwparam_encode(rule->fw_param, placed.blob_iova, dest_size,
+                                      &out->params[num_params]);
+        if (rc != NTASI_SIO_OK)
+            return rc;
+        num_params += 2u;
+
+        if (stage_buf == NULL) {
+            /* Validate keys even in size-probe mode. */
+            if (rule->keyed) {
+                for (uint32_t off = 0u; off + rule->blobsize + 4u <= adt_len; off += rule->blobsize + 4u) {
+                    uint32_t key = sio_rd32_le(adt_data + off);
+                    uint32_t slot = 0u;
+                    if (!ntasi_sio_key_lookup(rule->keys, rule->nkeys, key, &slot))
+                        return NTASI_SIO_ERR_UNKNOWN_KEY;
+                }
+            }
+            continue;
+        }
+
+        if (dest_buf_off + dest_size > stage_cap)
+            return NTASI_SIO_ERR_RANGE;
+
+        if (rule->blob_id != 0u && !rule->keyed) {
+            memcpy(stage_buf + dest_buf_off, adt_data, adt_len);
+        } else if (rule->keyed) {
+            uint8_t *dst = stage_buf + dest_buf_off;
+            if (rule->irq && !rule->irq_present) {
+                for (uint32_t k = 0u; k < rule->nkeys; ++k)
+                    sio_wr32_le(dst + (size_t)k * stride + rule->blobsize, 0xFFFFFFFFu);
+            }
+            for (uint32_t off = 0u; off + rule->blobsize + 4u <= adt_len; off += rule->blobsize + 4u) {
+                uint32_t key = sio_rd32_le(adt_data + off);
+                uint32_t slot = 0u;
+                if (!ntasi_sio_key_lookup(rule->keys, rule->nkeys, key, &slot))
+                    return NTASI_SIO_ERR_UNKNOWN_KEY;
+                memcpy(dst + (size_t)slot * stride, adt_data + off + 4u, rule->blobsize);
+                if (rule->irq && rule->irq_present)
+                    sio_wr32_le(dst + (size_t)slot * stride + rule->blobsize, 0xFFFFFFFFu);
+            }
+        }
+    }
+
+    ntasi_sio_mapping_fixup(mappings, num_mappings);
+
+    out->num_regions = (uint32_t)num_mappings;
+    for (int i = 0; i < num_mappings; ++i) {
+        out->regions[i].iova = mappings[i].iova;
+        out->regions[i].size = mappings[i].size;
+        out->regions[i].buf_offset = region_buf_off[i];
+    }
+    out->num_params = num_params;
+    out->total_buf_bytes = next_buf_off;
+    return NTASI_SIO_OK;
+}

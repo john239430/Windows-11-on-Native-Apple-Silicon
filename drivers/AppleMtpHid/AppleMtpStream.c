@@ -46,8 +46,10 @@ AppleMtpStreamPushByte(
     Stream->Buffer[Stream->Length++] = Byte;
     if (Stream->Length == APPLE_DOCKCHANNEL_PACKET_HEADER_SIZE) {
         if (Stream->Buffer[0] != APPLE_DOCKCHANNEL_PACKET_HEADER_SIZE ||
-            (Stream->Buffer[1] != APPLE_DOCKCHANNEL_CHANNEL_COMMAND &&
-             Stream->Buffer[1] != APPLE_DOCKCHANNEL_CHANNEL_REPORT) ||
+            (Stream->Buffer[1] != APPLE_DOCKCHANNEL_CHANNEL_NOTIFY &&
+             Stream->Buffer[1] != APPLE_DOCKCHANNEL_CHANNEL_COMMAND &&
+             Stream->Buffer[1] != APPLE_DOCKCHANNEL_CHANNEL_REPORT &&
+             Stream->Buffer[1] != APPLE_DOCKCHANNEL_CHANNEL_SCM_REPORT) ||
             Stream->Buffer[5] > APPLE_DOCKCHANNEL_PACKET_MAX_INTERFACE ||
             Stream->Buffer[6] != 0U || Stream->Buffer[7] != 0U) {
             AppleMtpStreamReset(Stream);

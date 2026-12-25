@@ -22,8 +22,11 @@ build_and_run() {
 
 compiler=${CC:-cc}
 build_and_run "$compiler" sio-core AppleSioCore.c AppleSioCoreTests.c
+build_and_run "$compiler" sio-dma AppleSioDmaCore.c AppleSioDmaCoreTests.c "$root/AppleSioCore.c"
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang sio-core-sanitize AppleSioCore.c AppleSioCoreTests.c \
         -fsanitize=address,undefined
+    build_and_run clang sio-dma-sanitize AppleSioDmaCore.c AppleSioDmaCoreTests.c \
+        "$root/AppleSioCore.c" -fsanitize=address,undefined
 fi

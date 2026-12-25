@@ -303,7 +303,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 75u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 76u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -3727,6 +3727,50 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t key_last_length;               /* 4028: key length only; never key material   */
     uint32_t key_last_rsc_present;          /* 4032: receive sequence count was delivered  */
     uint32_t key_m3_completed_after_fw;      /* 4036: async M3 completion reached           */
+
+    /*
+     * Version 76 (0.149.0.0): leaving D0 and the BAR access gate.
+     *
+     * MEASURED on the J514s, three times at the same instruction: a
+     * PASSIVE_LEVEL TCM read through the BAR0 backplane window
+     * (TcmBackplaneCopyOut -> HwRead32) took a synchronous external abort,
+     * ESR 0x92000410, and killed the guest -- twice at runtime in boots whose
+     * Wi-Fi never associated (about 200 s and 271 s), once 448 s into a boot
+     * during Start -> Shut down with Fast Startup on (a hibernate, which
+     * never calls ReleaseHardware). A BAR read only aborts like that
+     * when the function does not decode it -- D3hot, or Memory Space Enable
+     * clear -- and before 0.149 the driver registered no EvtDeviceD0Exit, so
+     * the poll timer, WDI work items and the release-time quiesce all kept
+     * touching BARs after the framework had already powered the function
+     * down. These fields say whether and why the device left D0, which steps
+     * ran while it was still decoding, and how many BAR accesses the gate
+     * refused afterwards.
+     *
+     * d0_exit_target_state is the WDF_POWER_DEVICE_STATE (5 = D3Final for
+     * stop/remove/restart; 2-4 for sleep, hibernate and Fast Startup);
+     * d0_exit_plan and d0_exit_steps are APPLE_BCM_WIFI_D0_EXIT_* flags
+     * (planned, then completed); the PnP and power-policy states are the
+     * WDF_DEVICE_PNP_STATE / WDF_DEVICE_POWER_POLICY_STATE values seen inside
+     * D0Exit, which name the transition that caused it (stop, remove,
+     * surprise removal, rebalance, failed-restart). release_decode_* is the
+     * config-space D0 proof taken right before the most recent quiesce reset
+     * (enum apple_bcm_wifi_function_decode, config 0x04, PM control/status).
+     */
+    uint32_t d0_exit_count;                 /* 4040: EvtDeviceD0Exit calls this start     */
+    uint32_t d0_exit_target_state;          /* 4044: WDF_POWER_DEVICE_STATE target        */
+    uint32_t d0_exit_plan;                  /* 4048: APPLE_BCM_WIFI_D0_EXIT_* planned      */
+    uint32_t d0_exit_steps;                 /* 4052: APPLE_BCM_WIFI_D0_EXIT_* completed    */
+    uint32_t d0_exit_pnp_state;             /* 4056: WdfDeviceGetDevicePnpState            */
+    uint32_t d0_exit_power_policy_state;    /* 4060: WdfDeviceGetDevicePowerPolicyState    */
+    uint64_t d0_exit_uptime_100ns;          /* 4064: KeQueryInterruptTime at D0Exit entry  */
+    uint32_t hw_gate_refusals;              /* 4072: BAR accesses refused, gate closed     */
+    uint32_t release_decode_verdict;        /* 4076: enum apple_bcm_wifi_function_decode   */
+    uint32_t release_decode_command_status; /* 4080: config 0x04 at the D0 proof           */
+    uint32_t release_decode_pmcsr;          /* 4084: PM cap + 4 at the D0 proof            */
+    uint32_t release_quiesce_site;          /* 4088: APPLE_BCM_WIFI_QUIESCE_SITE_*         */
+    uint32_t release_gate_state;            /* 4092: APPLE_BCM_WIFI_RELEASE_GATE_*         */
+    uint32_t d0_gate_reopen_count;          /* 4096: gate reopened by Prepare/D0Entry      */
+    uint32_t reserved_v76_pad;              /* 4100: keep the record 8-byte sized          */
 };
 
 /* connect_step_mask bits (v67) -- OR'd in as each step of a connect is reached. */
@@ -3981,6 +4025,35 @@ struct apple_bcm_wifi_start_telemetry_v1 {
  * -- the next attach's own SSRESET is the recovery, exactly as it is for a
  * state inherited from iBoot on a cold boot. */
 #define APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_FAILED 0x0020u
+/* v76: the BAR access gate was closed -- EvtDeviceD0Exit already ran (and,
+ * for D3Final, already quiesced: release_quiesce_site says where), or a
+ * failed D0 entry closed it. The function is out of D0 by the WDF callback
+ * order, so no config or BAR access was issued for this attempt. */
+#define APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NOT_D0 0x0040u
+/* v76: the config-space proof taken just before the reset said the function
+ * was not in D0 or not decoding memory (release_decode_verdict says which).
+ * No BAR access was issued. */
+#define APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NOT_DECODING 0x0080u
+
+/* v76: where the most recent quiesce attempt ran (release_quiesce_site).
+ * Zero is "never attempted". */
+#define APPLE_BCM_WIFI_QUIESCE_SITE_RELEASE_HARDWARE 1u
+#define APPLE_BCM_WIFI_QUIESCE_SITE_D0_EXIT 2u
+#define APPLE_BCM_WIFI_QUIESCE_SITE_D0_ENTRY_FAILED 3u
+#define APPLE_BCM_WIFI_QUIESCE_SITE_D0_POST_FAILED 4u
+
+/* v76: what EvtDeviceReleaseHardware found (release_gate_state). */
+/* The gate was already closed on entry: D0Exit (or a failed D0 entry) ran. */
+#define APPLE_BCM_WIFI_RELEASE_GATE_CLOSED_ON_ENTRY 0x0001u
+/* ...and a quiesce had already been attempted while the function was in D0
+ * (D0Exit or a failed D0 entry), so that receipt -- release_quiesce_state
+ * and release_quiesce_site, ran or refused -- was kept as it is. */
+#define APPLE_BCM_WIFI_RELEASE_GATE_QUIESCED_IN_D0 0x0002u
+/* The gate was open, so ReleaseHardware ran HwStop and the quiesce itself
+ * (a PrepareHardware failure: the function never left D0). */
+#define APPLE_BCM_WIFI_RELEASE_GATE_OPEN_QUIESCED_HERE 0x0004u
+/* ReleaseHardware closed the gate before the DART handback and unmap. */
+#define APPLE_BCM_WIFI_RELEASE_GATE_CLOSED_HERE 0x0008u
 
 /*
  * The H2D doorbell / mailbox-data selection, receipted
@@ -4143,6 +4216,9 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_PUBLISH_SITE_GETVER_VERDICT 18u
 #define APPLE_BCM_WIFI_PUBLISH_SITE_WDI_DISPATCH 19u
 #define APPLE_BCM_WIFI_PUBLISH_SITE_CIPHER_KEYS 20u
+/* EvtDeviceD0Exit (v76): flushed after the D0-exit plan has run, so a
+ * record whose last site is 21 says the device left D0 cleanly. */
+#define APPLE_BCM_WIFI_PUBLISH_SITE_D0_EXIT 21u
 
 /* Ordered. Each is stamped once its step has COMPLETED, so the record names
  * the last thing that finished and the fault is in whatever comes next. */
@@ -4330,8 +4406,18 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 4040u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 4104u,
                "ABWT ABI size changed without a version bump");
+/* Version 76 appends the D0-exit and BAR-gate receipt at 4040. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        d0_exit_count) == 4040u,
+               "version 76 must APPEND at 4040, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        d0_exit_uptime_100ns) == 4064u,
+               "the v76 uptime must be naturally aligned at 4064");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        reserved_v76_pad) == 4100u,
+               "the v76 receipt must end at 4104");
 /* Version 75 appends ADD_CIPHER_KEYS sequencing at 3976. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         key_requests_seen) == 3976u,

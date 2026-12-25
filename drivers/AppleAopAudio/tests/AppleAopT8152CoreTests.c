@@ -341,14 +341,30 @@ static void test_converters_and_render_verdict(void)
     ntasi_t8152_convert_cin_frames(cinSrc, cinOut24, 1u, 24u);
     assert(cinOut24[0] == 0x56u && cinOut24[1] == 0x34u && cinOut24[2] == 0x12u);
 
+    /* S24_LE words: the serializer sends the low 24 bits. An MSB-aligned
+     * word (0x12340000) would put 0x340000 on the wire: noise. */
     ntasi_t8152_convert_to_cout_frames((const uint8_t *)stereo16, coutOut, 1u, 16u);
-    assert(coutOut[0] == 0x12340000);
-    assert((uint32_t)coutOut[1] == 0xF0000000u);
+    assert(coutOut[0] == 0x00123400);
+    assert((uint32_t)coutOut[1] == 0xFFF00000u);
+    assert(ntasi_t8152_s24_word_value(coutOut[0]) == 0x123400);
+    assert(ntasi_t8152_s24_word_value(coutOut[1]) == -0x100000);
+    assert(ntasi_t8152_s24_word_value(0x12340000) == 0x340000); /* the old bug */
 
     ntasi_t8152_convert_to_spkr_frames((const uint8_t *)stereo16, spkrOut, 1u, 16u);
-    assert(spkrOut[0] == 0x12340000 && spkrOut[2] == 0x12340000 && spkrOut[4] == 0x12340000);
-    assert((uint32_t)spkrOut[1] == 0xF0000000u && (uint32_t)spkrOut[3] == 0xF0000000u &&
-           (uint32_t)spkrOut[5] == 0xF0000000u);
+    assert(spkrOut[0] == 0x00123400 && spkrOut[2] == 0x00123400 && spkrOut[4] == 0x00123400);
+    assert((uint32_t)spkrOut[1] == 0xFFF00000u && (uint32_t)spkrOut[3] == 0xFFF00000u &&
+           (uint32_t)spkrOut[5] == 0xFFF00000u);
+
+    /* 32-bit and 24-bit sources: the top 24 bits, sign-extended. */
+    {
+        int32_t s32src[2] = { 0x7FFFFFFF, (int32_t)0x80000000u };
+        uint8_t s24src[6] = { 0x56u, 0x34u, 0x12u, 0x00u, 0x00u, 0x80u };
+        int32_t o[2];
+        ntasi_t8152_convert_to_cout_frames((const uint8_t *)s32src, o, 1u, 32u);
+        assert(o[0] == 0x007FFFFF && (uint32_t)o[1] == 0xFF800000u);
+        ntasi_t8152_convert_to_cout_frames(s24src, o, 1u, 24u);
+        assert(o[0] == 0x00123456 && (uint32_t)o[1] == 0xFF800000u);
+    }
 
     /* Render packet verdicts incl. 32-bit wrap */
     assert(ntasi_t8152_render_packet_verdict(10u, 4u, false, 10u, 0u) == NTASI_T8152_RPACKET_OK);
@@ -361,6 +377,63 @@ static void test_converters_and_render_verdict(void)
     assert(ntasi_t8152_render_packet_verdict(0u, 4u, false, 0xFFFFFFFFu, 0u) == NTASI_T8152_RPACKET_LATE);
 }
 
+/* The render cursor must free-run before the first SetRenderPacket (the
+ * engine pre-fills and waits for a completion: gating there deadlocks), must
+ * play silence rather than stale data for unreleased packets once in packet
+ * mode, and must honour EOS. */
+static void test_render_cursor(void)
+{
+    struct ntasi_t8152_render_cursor c;
+    bool silence = true;
+
+    memset(&c, 0, sizeof(c));
+    c.packet_count = 2u;
+    c.packet_size = 480u * 4u;   /* 480 stereo S16 frames */
+    c.frame_bytes = 4u;
+
+    /* Run, no SetRenderPacket yet: the pre-filled packet 0 is consumed. */
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 480u && !silence);
+    c.byte_offset = 100u * 4u;
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 380u && !silence);
+    assert(ntasi_t8152_render_next_chunk(&c, 50u, &silence) == 50u);
+
+    /* Packet mode: released packet plays, unreleased plays silence but moves. */
+    c.byte_offset = 0u;
+    c.current_packet = 7u;
+    c.client_packet_valid = true;
+    c.last_client_packet = 7u;
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 480u && !silence);
+    c.last_client_packet = 8u;
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 480u && !silence);
+    c.last_client_packet = 6u;
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 480u && silence);
+    /* 32-bit wrap. */
+    c.current_packet = 0u;
+    c.last_client_packet = 0xFFFFFFFFu;
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 480u && silence);
+    c.last_client_packet = 0u;
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 480u && !silence);
+
+    /* EOS: only the valid bytes of the EOS packet, then stop. */
+    c.current_packet = 9u;
+    c.last_client_packet = 9u;
+    c.eos_seen = true;
+    c.eos_packet = 9u;
+    c.eos_length = 100u * 4u;
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 100u);
+    c.byte_offset = 100u * 4u;
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 0u);
+    c.current_packet = 10u;
+    c.byte_offset = 0u;
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 0u);
+
+    /* Malformed rings render nothing. */
+    c.eos_seen = false;
+    c.frame_bytes = 7u; /* 1920 is not a whole number of 7-byte frames */
+    assert(ntasi_t8152_render_next_chunk(&c, 480u, &silence) == 0u);
+    assert(ntasi_t8152_render_next_chunk(NULL, 480u, &silence) == 0u);
+}
+
 int main(void)
 {
     test_handoff_and_arena();
@@ -369,6 +442,7 @@ int main(void)
     test_j804_amps_and_speaker_safety();
     test_cs42l84_jack();
     test_converters_and_render_verdict();
+    test_render_cursor();
     printf("apple-aop-t8152: all tests passed\n");
     return 0;
 }

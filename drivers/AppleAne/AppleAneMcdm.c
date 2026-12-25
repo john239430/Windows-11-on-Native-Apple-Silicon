@@ -446,6 +446,12 @@ AneDdiStartDevice(
         }
     }
 
+    /* Offer the ISP its peer endpoint (MLVNR) once the firmware serves requests. */
+    if (NT_SUCCESS(a->StartHwStatus)) {
+        NTSTATUS pst = AneHwPeerStart(a->Hw);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerStartStatus", (ULONG)pst);
+    }
+
     a->Started = TRUE;
     AneDiagNote(a, 29u, STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -457,6 +463,17 @@ AneDdiStopDevice(_In_ PVOID MiniportDeviceContext)
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
     if (!a)
         return STATUS_SUCCESS;
+
+    /* The ISP lets go of its endpoint while this engine is still up. */
+    if (a->Hw) {
+        ANE_HW_PEER_STATS ps;
+        AneHwPeerStats(a->Hw, &ps);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerMapped", ps.Mapped);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerReports", ps.Reports);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerErrors", ps.Errors);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerLastError", ps.LastError);
+        AneHwPeerStop(a->Hw);
+    }
 
     a->Stopping = TRUE;
     a->Started = FALSE;
@@ -488,13 +505,19 @@ AneDdiInterruptRoutine(_In_ PVOID MiniportDeviceContext, _In_ ULONG MessageNumbe
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
     if (!a || !a->Hw)
         return FALSE;
-    return AneHwIsrAck(a->Hw);
+    BOOLEAN mine = AneHwIsrAck(a->Hw);
+    /* The ISP peer's work arrives while nothing waits: let the DPC wake its service. */
+    if (mine && AneHwPeerActive(a->Hw) && a->DxgkInterface.DxgkCbQueueDpc)
+        (VOID)a->DxgkInterface.DxgkCbQueueDpc(a->DxgkInterface.DeviceHandle);
+    return mine;
 }
 
 static VOID
 AneDdiDpcRoutine(_In_ PVOID MiniportDeviceContext)
 {
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
+    if (a && a->Hw)
+        AneHwPeerKick(a->Hw);
     if (a && a->DxgkInterface.DxgkCbNotifyDpc && a->DxgkInterface.DeviceHandle) {
         a->DxgkInterface.DxgkCbNotifyDpc(a->DxgkInterface.DeviceHandle);
     }
@@ -535,10 +558,22 @@ static NTSTATUS
 AneDdiSetPowerState(_In_ PVOID MiniportDeviceContext, _In_ ULONG DeviceUid,
                     _In_ DEVICE_POWER_STATE DevicePowerState, _In_ POWER_ACTION ActionType)
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
+
     UNREFERENCED_PARAMETER(DeviceUid);
-    UNREFERENCED_PARAMETER(DevicePowerState);
     UNREFERENCED_PARAMETER(ActionType);
+
+    if (!a || !a->Hw)
+        return STATUS_SUCCESS;
+
+    /*
+     * The engine is stopped on the way down, so D0 can always boot it from the
+     * powered-off state: after a short D3, an aborted sleep and hibernation alike.
+     */
+    if (DevicePowerState != PowerDeviceD0)
+        AneHwSuspend(a->Hw);
+    else
+        a->StartHwStatus = AneHwResume(a->Hw);
     return STATUS_SUCCESS;
 }
 
@@ -651,7 +686,10 @@ static BOOLEAN AneSmcReadTemp(PDEVICE_OBJECT Dev, PFILE_OBJECT File, const char 
 
 static ULONG AneDieTempDeciC(void)
 {
-    static const char *const keys[] = { "TVD0", "Tf06", "Tf16", "Tf26", "Tf36", "Tf46" };
+    /* Live die/fabric SMC keys (avoid boot-latched peak-hold Tf*6 keys). */
+    static const char *const keys[] = {
+        "TVD0", "Tp0b", "Tp2A", "Tf04", "Tf14", "Tf24", "Tf34", "Tf44"
+    };
     LONG64 now = (LONG64)KeQueryInterruptTime();
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         now - InterlockedCompareExchange64(&gAneTempStamp, 0, 0) < 10000000LL ||

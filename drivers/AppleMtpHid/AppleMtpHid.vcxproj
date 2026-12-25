@@ -30,14 +30,17 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'"><ClCompile><PreprocessorDefinitions>APPLE_MTP_HID_ENABLE_DIAGNOSTICS=0;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile></ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="AppleDockChannel.c" />
+    <ClCompile Include="AppleMtpScmTransport.c" />
     <ClCompile Include="AppleMtpStream.c" />
     <ClCompile Include="AppleMtpProtocol.c" />
     <ClCompile Include="AppleMtpBootstrap.c" />
     <ClCompile Include="AppleMtpHid.c" />
     <ClCompile Include="AppleTrackpadHaptics.c" />
+    <ClCompile Include="..\AppleSpiHid\AppleTrackpadMouse.c" />
     <ClCompile Include="..\AppleSpiHid\AppleTrackpadPrecision.c" />
     <ClCompile Include="AppleMtpHidDriver.c" />
     <ClInclude Include="AppleDockChannel.h" />
+    <ClInclude Include="AppleMtpScmTransport.h" />
     <ClInclude Include="AppleMtpStream.h" />
     <ClInclude Include="AppleMtpProtocol.h" />
     <ClInclude Include="AppleMtpBootstrap.h" />

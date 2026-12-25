@@ -59,6 +59,10 @@ build_and_run "$compiler" bthx \
     "$root/AppleBcmBluetoothCore.c" "$root/AppleBcmBluetoothOtp.c" \
     "$root/tests/AppleBcmBluetoothBthxTests.c"
 
+build_and_run "$compiler" hfp \
+    "$root/AppleBcmBtHfpCore.c" \
+    "$root/tests/AppleBcmBluetoothHfpTests.c" -lm
+
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang otp-sanitize -fsanitize=address,undefined \
         "$root/AppleBcmBluetoothOtp.c" "$root/tests/AppleBcmBluetoothOtpTests.c"
@@ -80,6 +84,9 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang bthx-sanitize -fsanitize=address,undefined \
         "$root/AppleBcmBluetoothCore.c" "$root/AppleBcmBluetoothOtp.c" \
         "$root/tests/AppleBcmBluetoothBthxTests.c"
+    build_and_run clang hfp-sanitize -fsanitize=address,undefined \
+        "$root/AppleBcmBtHfpCore.c" \
+        "$root/tests/AppleBcmBluetoothHfpTests.c" -lm
 fi
 
 echo "AppleBcmBluetooth host tests: PASS"

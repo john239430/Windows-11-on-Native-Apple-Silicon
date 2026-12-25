@@ -71,6 +71,7 @@ enum aurora_umd_format {
     AURORA_FMT_R8_UINT                 = 62,
     AURORA_FMT_R8_SNORM                = 63,
     AURORA_FMT_R8_SINT                 = 64,
+    AURORA_FMT_A8_UNORM                = 65,
     AURORA_FMT_BC1_UNORM               = 71,
     AURORA_FMT_BC1_UNORM_SRGB          = 72,
     AURORA_FMT_BC2_UNORM               = 74,

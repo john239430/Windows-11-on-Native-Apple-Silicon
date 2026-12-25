@@ -82,10 +82,31 @@ int asi_disp_cursor_position_policy(
  * linear DCP IOSurface format, so this copies rows into the centered padded
  * surface. The caller owns the source only during SetPointerShape. dst is
  * persistent, DCP-mapped storage. */
+#define ASI_DISP_CURSOR_FLAG_MONOCHROME   0x1u
+#define ASI_DISP_CURSOR_FLAG_COLOR        0x2u
+#define ASI_DISP_CURSOR_FLAG_MASKED_COLOR 0x4u
+
 int asi_disp_cursor_copy_argb(
     const void *pixels, uint32_t width, uint32_t height, uint32_t pitch,
     uint32_t x_hot, uint32_t y_hot, void *dst, size_t dst_capacity,
     struct asi_disp_cursor_shape *out_shape);
+
+int asi_disp_cursor_copy_monochrome(
+    const void *pixels, uint32_t width, uint32_t height, uint32_t pitch,
+    uint32_t x_hot, uint32_t y_hot, void *dst, size_t dst_capacity,
+    struct asi_disp_cursor_shape *out_shape);
+
+int asi_disp_cursor_copy_masked_color(
+    const void *pixels, uint32_t width, uint32_t height, uint32_t pitch,
+    uint32_t x_hot, uint32_t y_hot, void *dst, size_t dst_capacity,
+    struct asi_disp_cursor_shape *out_shape);
+
+/* Dispatch one WDDM DXGKARG_SETPOINTERSHAPE.Flags.Value format (Monochrome,
+ * Color, or MaskedColor) into the 128x128 linear BGRA DCP cursor surface. */
+int asi_disp_cursor_copy_shape(
+    uint32_t flags, const void *pixels, uint32_t width, uint32_t height,
+    uint32_t pitch, uint32_t x_hot, uint32_t y_hot, void *dst,
+    size_t dst_capacity, struct asi_disp_cursor_shape *out_shape);
 
 /* Clip a cursor top-left position against the source raster, then widen the
  * source and destination window with transparent pixels to DCP's safe 32x32

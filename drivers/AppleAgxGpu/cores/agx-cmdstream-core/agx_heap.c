@@ -47,6 +47,10 @@ static int node_for_token(const struct ntasi_agx_heap *heap,
 
 static uint32_t first_set_bit_u64(uint64_t value)
 {
+#if defined(__clang__) || defined(__GNUC__)
+    /* All callers reject empty words. AArch64 lowers this to RBIT + CLZ. */
+    return (uint32_t)__builtin_ctzll(value);
+#else
     uint32_t bit = 0;
 
     /* value is nonzero. Six bounded branches avoid compiler-specific
@@ -74,6 +78,7 @@ static uint32_t first_set_bit_u64(uint64_t value)
     if ((value & UINT64_C(0x1)) == 0)
         bit++;
     return bit;
+#endif
 }
 
 static uint16_t lowest_free_slot(const struct ntasi_agx_heap *heap)
@@ -112,6 +117,73 @@ static void release_free_slot(struct ntasi_agx_heap *heap, uint16_t slot)
     heap->free_slot_summary |= UINT64_C(1) << word;
 }
 
+static void set_gap_before_bit(struct ntasi_agx_heap *heap, uint16_t slot,
+                               bool has_gap)
+{
+    uint32_t word = slot / 64u;
+    uint64_t mask = UINT64_C(1) << (slot % 64u);
+
+    if (has_gap) {
+        heap->gap_before_words[word] |= mask;
+        heap->gap_before_summary |= UINT64_C(1) << word;
+    } else {
+        heap->gap_before_words[word] &= ~mask;
+        if (heap->gap_before_words[word] == 0)
+            heap->gap_before_summary &= ~(UINT64_C(1) << word);
+    }
+}
+
+static void update_gap_before(struct ntasi_agx_heap *heap, uint16_t slot)
+{
+    const struct ntasi_agx_heap_node *node = &heap->nodes[slot];
+    uint16_t prev = heap->dva_previous[slot];
+    uint64_t cursor;
+
+    if (heap->config.cpu_mapped) {
+        uint16_t b = node->block;
+
+        if (prev != NTASI_AGX_HEAP_SLOT_NONE && heap->nodes[prev].block == b)
+            cursor = heap->nodes[prev].dva + heap->nodes[prev].size;
+        else
+            cursor = heap->blocks[b].dva;
+    } else {
+        if (prev != NTASI_AGX_HEAP_SLOT_NONE)
+            cursor = heap->nodes[prev].dva + heap->nodes[prev].size;
+        else
+            cursor = heap->config.base;
+    }
+    set_gap_before_bit(heap, slot, node->dva > cursor);
+}
+
+static void set_block_tail_gap_bit(struct ntasi_agx_heap *heap, uint32_t b,
+                                   bool has_gap)
+{
+    uint32_t word = b / 64u;
+    uint64_t mask = UINT64_C(1) << (b % 64u);
+
+    if (has_gap)
+        heap->block_tail_gap_words[word] |= mask;
+    else
+        heap->block_tail_gap_words[word] &= ~mask;
+}
+
+static void update_block_tail(struct ntasi_agx_heap *heap, uint32_t b)
+{
+    uint16_t last;
+    uint64_t cursor;
+    uint64_t block_end;
+
+    if (!heap->config.cpu_mapped || b >= heap->block_count)
+        return;
+    last = heap->block_last_node[b];
+    if (last != NTASI_AGX_HEAP_SLOT_NONE)
+        cursor = heap->nodes[last].dva + heap->nodes[last].size;
+    else
+        cursor = heap->blocks[b].dva;
+    block_end = heap->blocks[b].dva + heap->blocks[b].size;
+    set_block_tail_gap_bit(heap, b, cursor < block_end);
+}
+
 static void occupied_insert_after(struct ntasi_agx_heap *heap, uint16_t slot,
                                   uint16_t previous)
 {
@@ -129,13 +201,27 @@ static void occupied_insert_after(struct ntasi_agx_heap *heap, uint16_t slot,
         heap->occupied_tail = slot;
     else
         heap->dva_previous[next] = slot;
+
+    update_gap_before(heap, slot);
+    if (next != NTASI_AGX_HEAP_SLOT_NONE)
+        update_gap_before(heap, next);
+    if (heap->config.cpu_mapped) {
+        uint16_t b = heap->nodes[slot].block;
+
+        if (next == NTASI_AGX_HEAP_SLOT_NONE || heap->nodes[next].block != b) {
+            heap->block_last_node[b] = slot;
+            update_block_tail(heap, b);
+        }
+    }
 }
 
 static void occupied_remove(struct ntasi_agx_heap *heap, uint16_t slot)
 {
     uint16_t previous = heap->dva_previous[slot];
     uint16_t next = heap->dva_next[slot];
+    uint16_t b = heap->nodes[slot].block;
 
+    set_gap_before_bit(heap, slot, false);
     if (previous == NTASI_AGX_HEAP_SLOT_NONE)
         heap->occupied_head = next;
     else
@@ -146,6 +232,18 @@ static void occupied_remove(struct ntasi_agx_heap *heap, uint16_t slot)
         heap->dva_previous[next] = previous;
     heap->dva_previous[slot] = NTASI_AGX_HEAP_SLOT_NONE;
     heap->dva_next[slot] = NTASI_AGX_HEAP_SLOT_NONE;
+
+    if (next != NTASI_AGX_HEAP_SLOT_NONE)
+        update_gap_before(heap, next);
+    if (heap->config.cpu_mapped && b < heap->block_count &&
+        heap->block_last_node[b] == slot) {
+        heap->block_last_node[b] =
+            (previous != NTASI_AGX_HEAP_SLOT_NONE &&
+             heap->nodes[previous].block == b)
+                ? previous
+                : NTASI_AGX_HEAP_SLOT_NONE;
+        update_block_tail(heap, b);
+    }
 }
 
 static void node_free(struct ntasi_agx_heap *heap, uint16_t slot)
@@ -209,6 +307,8 @@ int ntasi_agx_heap_init(struct ntasi_agx_heap *heap,
         heap->dva_previous[i] = NTASI_AGX_HEAP_SLOT_NONE;
         heap->quarantine_next[i] = NTASI_AGX_HEAP_SLOT_NONE;
     }
+    for (i = 0; i < NTASI_AGX_HEAP_MAX_BLOCKS; i++)
+        heap->block_last_node[i] = NTASI_AGX_HEAP_SLOT_NONE;
     return NTASI_AGX_HEAP_OK;
 }
 
@@ -226,7 +326,8 @@ static bool consider_gap(uint64_t cursor, uint64_t end, uint64_t size,
     if (candidate_end <= end) {
         uint64_t waste = end - candidate_end;
 
-        if (waste < *best_waste) {
+        if (waste < *best_waste ||
+            (waste == *best_waste && candidate < *best_dva)) {
             *best_waste = waste;
             *best_dva = candidate;
             *best_previous = previous;
@@ -255,6 +356,118 @@ static bool find_best_gap(const struct ntasi_agx_heap *heap, uint64_t size,
     uint32_t b;
 
     *index_valid_out = false;
+    if (heap->block_count > NTASI_AGX_HEAP_MAX_BLOCKS ||
+        (heap->gap_before_summary >> NTASI_AGX_HEAP_FREE_WORDS) != 0u)
+        goto fail;
+    if (heap->active_count + heap->quarantine_count > 4u) {
+        uint64_t summary = heap->gap_before_summary;
+        uint32_t w;
+
+        while (summary != 0u) {
+            uint32_t word_idx = first_set_bit_u64(summary);
+            uint64_t bits = heap->gap_before_words[word_idx];
+
+            summary &= summary - 1u;
+            while (bits != 0u) {
+                uint32_t bit = first_set_bit_u64(bits);
+                uint16_t gslot = (uint16_t)(word_idx * 64u + bit);
+                const struct ntasi_agx_heap_node *gnode = &heap->nodes[gslot];
+                uint16_t gprev = heap->dva_previous[gslot];
+                uint16_t gb = gnode->block;
+                if (gnode->state == NTASI_AGX_HEAP_NODE_FREE ||
+                    (heap->config.cpu_mapped && gnode->block >= heap->block_count) ||
+                    (gprev == NTASI_AGX_HEAP_SLOT_NONE
+                         ? heap->occupied_head != gslot
+                         : gprev >= NTASI_AGX_HEAP_MAX_NODES ||
+                           heap->dva_next[gprev] != gslot))
+                    goto fail;
+                uint64_t gcursor =
+                    (gprev != NTASI_AGX_HEAP_SLOT_NONE &&
+                     heap->nodes[gprev].block == gb)
+                        ? (heap->nodes[gprev].dva + heap->nodes[gprev].size)
+                        : heap->blocks[gb].dva;
+                uint64_t old_best = best_waste;
+                uint64_t old_dva = best_dva;
+
+                bits &= bits - 1u;
+                if (census) {
+                    node_scans++;
+                    gap_scans++;
+                }
+                if (!consider_gap(gcursor, gnode->dva, size, alignment,
+                                  &best_waste, &best_dva, gprev,
+                                  &best_previous))
+                    goto fail;
+                if (best_waste != old_best || best_dva != old_dva)
+                    best_block = gb;
+            }
+        }
+        for (w = 0u; w < 2u; w++) {
+            uint64_t bits = heap->block_tail_gap_words[w];
+
+            while (bits != 0u) {
+                uint32_t bit = first_set_bit_u64(bits);
+                uint32_t gb = w * 64u + bit;
+                uint16_t last;
+                uint16_t tail_prev;
+                uint64_t gcursor;
+                uint64_t block_end;
+                uint64_t old_best = best_waste;
+                uint64_t old_dva = best_dva;
+
+                bits &= bits - 1u;
+                if (gb >= heap->block_count)
+                    continue;
+                last = heap->block_last_node[gb];
+                tail_prev = last;
+                if (last != NTASI_AGX_HEAP_SLOT_NONE) {
+                    if (last >= NTASI_AGX_HEAP_MAX_NODES ||
+                        heap->nodes[last].state == NTASI_AGX_HEAP_NODE_FREE ||
+                        heap->nodes[last].block != gb)
+                        goto fail;
+                    gcursor = heap->nodes[last].dva + heap->nodes[last].size;
+                } else {
+                    uint32_t pb = gb;
+
+                    gcursor = heap->blocks[gb].dva;
+                    while (pb > 0u) {
+                        pb--;
+                        if (heap->block_last_node[pb] !=
+                            NTASI_AGX_HEAP_SLOT_NONE) {
+                            tail_prev = heap->block_last_node[pb];
+                            if (tail_prev >= NTASI_AGX_HEAP_MAX_NODES ||
+                                heap->nodes[tail_prev].block != pb ||
+                                heap->nodes[tail_prev].state == NTASI_AGX_HEAP_NODE_FREE)
+                                goto fail;
+                            break;
+                        }
+                    }
+                }
+                if (!add_u64(heap->blocks[gb].dva, heap->blocks[gb].size,
+                             &block_end))
+                    goto fail;
+                if (census)
+                    gap_scans++;
+                if (!consider_gap(gcursor, block_end, size, alignment,
+                                  &best_waste, &best_dva, tail_prev,
+                                  &best_previous))
+                    goto fail;
+                if (best_waste != old_best || best_dva != old_dva)
+                    best_block = (uint16_t)gb;
+            }
+        }
+        *index_valid_out = true;
+        if (best_waste == UINT64_MAX)
+            goto fail;
+        *dva_out = best_dva;
+        *block_out = best_block;
+        *previous_out = best_previous;
+        if (census) {
+            *node_scans_out = node_scans;
+            *gap_scans_out = gap_scans;
+        }
+        return true;
+    }
     for (b = 0; b < heap->block_count; b++) {
         uint64_t cursor = heap->blocks[b].dva;
         uint64_t block_end;
@@ -354,6 +567,69 @@ static bool find_best_gpu_gap(const struct ntasi_agx_heap *heap, uint64_t size,
     uint32_t visited = 0;
 
     *index_valid_out = false;
+    if (heap->block_count > NTASI_AGX_HEAP_MAX_BLOCKS ||
+        (heap->gap_before_summary >> NTASI_AGX_HEAP_FREE_WORDS) != 0u)
+        goto fail;
+    if (heap->active_count + heap->quarantine_count > 4u) {
+        uint64_t summary = heap->gap_before_summary;
+        uint16_t tail = heap->occupied_tail;
+        if (tail >= NTASI_AGX_HEAP_MAX_NODES ||
+            heap->nodes[tail].state == NTASI_AGX_HEAP_NODE_FREE ||
+            heap->dva_next[tail] != NTASI_AGX_HEAP_SLOT_NONE)
+            goto fail;
+        uint64_t tail_cursor =
+            tail != NTASI_AGX_HEAP_SLOT_NONE
+                ? (heap->nodes[tail].dva + heap->nodes[tail].size)
+                : heap->config.base;
+
+        while (summary != 0u) {
+            uint32_t word_idx = first_set_bit_u64(summary);
+            uint64_t bits = heap->gap_before_words[word_idx];
+
+            summary &= summary - 1u;
+            while (bits != 0u) {
+                uint32_t bit = first_set_bit_u64(bits);
+                uint16_t gslot = (uint16_t)(word_idx * 64u + bit);
+                const struct ntasi_agx_heap_node *gnode = &heap->nodes[gslot];
+                uint16_t gprev = heap->dva_previous[gslot];
+                if (gnode->state == NTASI_AGX_HEAP_NODE_FREE ||
+                    (heap->config.cpu_mapped && gnode->block >= heap->block_count) ||
+                    (gprev == NTASI_AGX_HEAP_SLOT_NONE
+                         ? heap->occupied_head != gslot
+                         : gprev >= NTASI_AGX_HEAP_MAX_NODES ||
+                           heap->dva_next[gprev] != gslot))
+                    goto fail;
+                uint64_t gcursor =
+                    gprev != NTASI_AGX_HEAP_SLOT_NONE
+                        ? (heap->nodes[gprev].dva + heap->nodes[gprev].size)
+                        : heap->config.base;
+
+                bits &= bits - 1u;
+                if (census) {
+                    node_scans++;
+                    gap_scans++;
+                }
+                if (!consider_gap(gcursor, gnode->dva, size, alignment,
+                                  &best_waste, &best_dva, gprev,
+                                  &best_previous))
+                    goto fail;
+            }
+        }
+        if (census)
+            gap_scans++;
+        if (!consider_gap(tail_cursor, heap->config.end, size, alignment,
+                          &best_waste, &best_dva, tail, &best_previous) ||
+            best_waste == UINT64_MAX)
+            goto fail;
+        *index_valid_out = true;
+        *dva_out = best_dva;
+        *previous_out = best_previous;
+        if (census) {
+            *node_scans_out = node_scans;
+            *gap_scans_out = gap_scans;
+        }
+        return true;
+    }
     while (slot != NTASI_AGX_HEAP_SLOT_NONE) {
         const struct ntasi_agx_heap_node *node;
         uint64_t node_end;
@@ -543,8 +819,10 @@ int ntasi_agx_heap_reserve(struct ntasi_agx_heap *heap, uint64_t size,
 
         heap->blocks[heap->block_count].dva = heap->top;
         heap->blocks[heap->block_count].size = mapped_size;
+        heap->block_last_node[heap->block_count] = NTASI_AGX_HEAP_SLOT_NONE;
         heap->block_count++;
         heap->top = new_top;
+        update_block_tail(heap, heap->block_count - 1u);
     }
 
     claim_free_slot(heap, slot);
@@ -800,6 +1078,10 @@ int ntasi_agx_heap_rollback_to_checkpoint(
         heap->allocated_bytes -= node->real_size;
         heap->active_count--;
         node_free(heap, tokens[i].slot);
+    }
+    for (i = checkpoint->block_count; i < heap->block_count; i++) {
+        heap->block_last_node[i] = NTASI_AGX_HEAP_SLOT_NONE;
+        set_block_tail_gap_bit(heap, i, false);
     }
     memset(&heap->blocks[checkpoint->block_count], 0,
            (heap->block_count - checkpoint->block_count) *

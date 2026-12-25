@@ -52,6 +52,16 @@ uint64_t ntasi_smc_build_write_key(uint32_t key, uint8_t size)
     return msg;
 }
 
+uint64_t ntasi_smc_build_rw_key(uint32_t key, uint8_t wsize, uint8_t rsize)
+{
+    uint64_t msg =
+        ((uint64_t)NTASI_SMC_RW_KEY << NTASI_SMC_MSG_TYPE_SHIFT) & NTASI_SMC_MSG_TYPE_MASK;
+    msg |= ((uint64_t)rsize << NTASI_SMC_WRITE_KEY_SIZE_SHIFT) & NTASI_SMC_WRITE_KEY_SIZE_MASK;
+    msg |= ((uint64_t)wsize << NTASI_SMC_WRITE_KEY_WSIZE_SHIFT) & NTASI_SMC_WRITE_KEY_WSIZE_MASK;
+    msg |= ((uint64_t)key << NTASI_SMC_WRITE_KEY_KEY_SHIFT) & NTASI_SMC_WRITE_KEY_KEY_MASK;
+    return msg;
+}
+
 uint8_t ntasi_smc_write_key_size(uint64_t msg)
 {
     return (uint8_t)((msg & NTASI_SMC_WRITE_KEY_SIZE_MASK) >> NTASI_SMC_WRITE_KEY_SIZE_SHIFT);

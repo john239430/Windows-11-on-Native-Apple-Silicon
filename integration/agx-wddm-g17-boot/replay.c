@@ -931,6 +931,9 @@ static int graph_sync(void *c, const struct agxw_g17_buffer *b)
 /* ---- Cases --------------------------------------------------------------------------- */
 
 static struct agxw_g17_boot *boot;
+/* What the last run_case started with, for the cold-restart cases. */
+static struct agxw_g17_boot_ops last_ops;
+static struct agxw_g17_boot_config last_cfg;
 
 static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
 {
@@ -1002,6 +1005,8 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
     }
     ops.context = &m;
     memset(boot, 0, sizeof(*boot));
+    last_ops = ops;
+    last_cfg = cfg;
     *status_out = agxw_g17_boot_run(boot, &ops, &cfg);
     return *status_out;
 }
@@ -1013,6 +1018,110 @@ static int order_index(const char *e)
         if (!strcmp(m.order[i], e))
             return i;
     return -1;
+}
+
+/* The hardware and the boot loader's pages as a new boot hands them over; the
+ * driver's own memory (the boot record, its tables) stays as it was. */
+static void new_boot(void)
+{
+    uint8_t *pagetables = m.pagetables, *ttbs = m.ttbs, *handoff = m.handoff;
+    uint8_t *shared_l2 = m.shared_l2;
+
+    memset(&m, 0, sizeof(m));
+    m.pagetables = pagetables;
+    m.ttbs = ttbs;
+    m.handoff = handoff;
+    m.shared_l2 = shared_l2;
+    memset(pagetables, 0, 0x44000);
+    memset(ttbs, 0, PAGE);
+    memset(handoff, 0, PAGE);
+    memset(shared_l2, 0, PAGE);
+    m.pwr[0] = 0x000000ff;
+    m.boot_control = 0x30000;
+    m.gating = 0x6;
+}
+
+/* FAILURE-MODEL.md, "Cold restart after a power loss". */
+static void cold_restart_cases(void)
+{
+    static struct agxw_g17_boot before;
+    struct knobs k = {0};
+    unsigned long w0;
+    uint64_t word;
+    uint32_t saved;
+    int s;
+
+    vclock.num = vclock.den = 1, vclock.read_ps = 0;
+    run_case(&k, &s, NULL);
+    check(s == 0 && boot->running, "cold restart: the first start runs (status %d)", s);
+    w0 = mmio_writes;
+    before = *boot;
+    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT &&
+              agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg) == AGXW_G17_BOOT_ERR_STATE &&
+              mmio_writes == w0 && boot->running && !memcmp(&before, boot, sizeof(before)),
+          "R1: running firmware is never started again; nothing written");
+
+    word = ld64(m.handoff, 0);
+    st64(m.handoff, 0, 0);
+    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_LOST_HANDOFF, "R2: a new handoff page");
+    st64(m.handoff, 0, word);
+    for (size_t o = 0; o < 16; o += 8)
+    {
+        word = ld64(m.ttbs, o);
+        st64(m.ttbs, o, 0);
+        check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_LOST_ROOT, "R2: a new TTBAT root %u",
+              (unsigned)(o / 8));
+        st64(m.ttbs, o, word);
+    }
+    saved = m.pwr[1];
+    m.pwr[1] = 0;
+    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_LOST_DOMAIN && m.violations == 0,
+          "R2, R3: GFX off: seen without a coprocessor read");
+    m.pwr[1] = saved;
+    for (int r = 0; r < 2; r++)
+    {
+        saved = m.cpu[r];
+        m.cpu[r] = 0;
+        check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_LOST_CPU, "R2: role %d never started", r);
+        m.cpu[r] = saved;
+    }
+    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT && mmio_writes == w0 && m.violations == 0,
+          "R3: the probe wrote nothing and every sign put back reads as kept");
+
+    new_boot();
+    memset((void *)(uintptr_t)last_cfg.lower_root.cpu_cookie, 0, PAGE); /* the KMD hands over a clean root */
+    w0 = mmio_writes;
+    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_LOST_HANDOFF && mmio_writes == w0 &&
+              m.violations == 0,
+          "R3: after a new boot the loss is seen from memory alone");
+    s = agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg);
+    check(s == 0 && boot->trace.stage == AGXW_G17_STAGE_RUNNING && boot->trace.failed_stage == 0 &&
+              boot->running && m.violations == 0 &&
+              boot->trace.power_after[1] == (0xffu | (1u << 28)),
+          "R4: cold restart reaches RUNNING (status %d stage %u failed %u detail %llx)", s,
+          boot->trace.stage, boot->trace.failed_stage, (unsigned long long)boot->trace.detail);
+    {
+        uint32_t c[6];
+        static const uint32_t want[6] = {2, 2, 2, 1, 1, 1};
+        agxw_g17_counters(boot, c);
+        check(!memcmp(c, want, sizeof(c)), "R4: control counters start over, [[2,2,2],[1,1,1]]");
+    }
+    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT &&
+              agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg) == AGXW_G17_BOOT_ERR_STATE,
+          "R1: the restarted session is a running one");
+
+    new_boot();
+    memset((void *)(uintptr_t)last_cfg.lower_root.cpu_cookie, 0, PAGE);
+    m.k.hello_silent = 1;
+    s = agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg);
+    check(s == AGXW_G17_BOOT_ERR_TIMEOUT && !boot->running &&
+              boot->trace.failed_stage == AGXW_G17_STAGE_RTKIT_GFX1,
+          "R5: a cold restart with silent firmware fails closed (status %d)", s);
+    w0 = mmio_writes;
+    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT &&
+              agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg) == AGXW_G17_BOOT_ERR_STATE &&
+              mmio_writes == w0,
+          "R5: and is not tried again");
 }
 
 static void expect_failure(const char *name, const struct knobs *k, uint32_t stage, int status,
@@ -1570,6 +1679,8 @@ int main(int argc, char **argv)
         model_counter_base = 0;
         model_hz = model_measured_hz = UINT64_C(24000000);
     }
+
+    cold_restart_cases();
 
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
     return failures ? 1 : 0;

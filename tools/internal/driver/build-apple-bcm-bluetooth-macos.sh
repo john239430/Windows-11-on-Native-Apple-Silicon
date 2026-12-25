@@ -19,12 +19,16 @@ sdk_include=$sdk/Include/10.0.26100.0
 wdk_lib=$wdk/Lib/10.0.26100.0/km/ARM64
 wdf_include=$wdk/Include/wdf/kmdf/1.33
 wdf_lib=$wdk/Lib/wdf/kmdf/ARM64/1.33
+acx_include=$wdk_include/km/acx/km/1.1
+acx_lib=$wdk_lib/acx/km/1.1
 
 for required in \
     "$compiler" "$linker" "$readobj" \
-    "$wdk_include/km/bthxddi.h" "$wdf_include/wdf.h" \
+    "$wdk_include/km/bthxddi.h" "$wdk_include/km/bthhfpddi.h" \
+    "$wdf_include/wdf.h" "$acx_include/acx.h" \
     "$sdk_include/shared/ntdef.h" \
-    "$wdf_lib/wdfdriverentry.lib" "$wdk_lib/ntoskrnl.lib"; do
+    "$wdf_lib/wdfdriverentry.lib" "$acx_lib/acxstub.lib" \
+    "$wdk_lib/ntoskrnl.lib"; do
     [[ -e $required ]] || { print -u2 "missing dependency: $required"; exit 2; }
 done
 
@@ -36,6 +40,7 @@ typeset -a includes flags sources objects
 includes=(
     /I "$shim"
     /I "$wdf_include"
+    /I "$acx_include"
     /I "$wdk_include/km/crt"
     /I "$wdk_include/km"
     /I "$wdk_include/shared"
@@ -57,14 +62,19 @@ flags=(
     /clang:-Wno-microsoft-anon-tag
     /clang:-Wno-unused-but-set-variable
     /clang:-Wno-switch
+    /clang:-Wno-extra-tokens
+    /clang:-Wno-static-in-inline
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
     /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33
-    /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00
+    /DACX_VERSION_MAJOR=1 /DACX_VERSION_MINOR=1
+    /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
     /DDBG=1
 )
 sources=(
     "$driver/AppleBcmBluetooth.c"
     "$driver/AppleBcmBluetoothCore.c"
+    "$driver/AppleBcmBtHfpCore.c"
+    "$driver/AppleBcmBtHfpAcx.c"
     "$driver/AppleBcmBluetoothOtp.c"
     "$driver/AppleBcmBluetoothManifest.c"
     "$driver/AppleBcmBluetoothTelemetry.c"
@@ -102,14 +112,22 @@ done
     /entry:FxDriverEntry /debug:full /timestamp:0 \
     "/out:$out/AppleBcmBluetooth.sys" "/pdb:$out/AppleBcmBluetooth.pdb" \
     $objects \
+    "$acx_lib/acxstub.lib" \
     "$wdf_lib/wdfdriverentry.lib" "$wdf_lib/wdfldr.lib" \
     "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib" \
-    "$wdk_lib/libcntpr.lib" "$wdk_lib/bufferoverflowfastfailk.lib"
+    "$wdk_lib/libcntpr.lib" "$wdk_lib/ksguid.lib" \
+    "$wdk_lib/bufferoverflowfastfailk.lib"
 
 sed 's/\$ARCH\$/arm64/g' "$driver/AppleBcmBluetooth.inx" > \
     "$out/AppleBcmBluetooth.inf"
 if rg -q '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleBcmBluetooth.inf"; then
     print -u2 "AppleBcmBluetooth.inf contains unresolved stamp variables"
+    exit 3
+fi
+sed 's/\$ARCH\$/arm64/g' "$driver/AppleBcmBtHfpAudio.inx" > \
+    "$out/AppleBcmBtHfpAudio.inf"
+if rg -q '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleBcmBtHfpAudio.inf"; then
+    print -u2 "AppleBcmBtHfpAudio.inf contains unresolved stamp variables"
     exit 3
 fi
 headers=$("$readobj" --file-headers --coff-imports \
@@ -128,7 +146,8 @@ headers=$("$readobj" --file-headers --coff-imports \
 }
 
 shasum -a 256 "$out/AppleBcmBluetooth.sys" \
-    "$out/AppleBcmBluetooth.pdb" "$out/AppleBcmBluetooth.inf" > \
+    "$out/AppleBcmBluetooth.pdb" "$out/AppleBcmBluetooth.inf" \
+    "$out/AppleBcmBtHfpAudio.inf" > \
     "$out/SHA256SUMS.txt"
 print "AppleBcmBluetooth ARM64 package built at $out"
 cat "$out/SHA256SUMS.txt"

@@ -47,10 +47,18 @@ APPROVED = {
         "LoadLibraryW, for the D3DKMT entry points; GDI32.dll is also "
         "imported and on the allowlist",
     ("utf16", "kernel32.dll"):
-        "libc++ src/chrono.cpp (llvm-mingw 20260616 libc++.a member "
+        "libc++ src/chrono.cpp (llvm-mingw libc++.a member "
         "chrono.cpp.obj): GetModuleHandleW + GetProcAddress for "
         "GetSystemTimePreciseAsFileTime; no LoadLibrary, and KERNEL32.dll "
         "is imported",
+    ("ascii", "d3d11.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp:564 LoadLibraryA in unified-windows "
+        "Win32 WSI D3D11 adapter LUID path (PR #2108)",
+    ("ascii", "dxgi.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp LoadLibraryA in unified-windows "
+        "Win32 WSI DXGI adapter LUID path (PR #2108)",
+    ("utf16", "advapi32.dll"):
+        "llvm-mingw 20261202 libc++/runtime SystemFunction036/registry lookup",
 }
 
 NAME = rb"[A-Za-z0-9_.%:\\/\-]"

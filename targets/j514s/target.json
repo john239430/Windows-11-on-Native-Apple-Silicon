@@ -1,0 +1,69 @@
+{
+  "schema": "aurora.target.j514s.v1",
+  "target": "j514s",
+  "marketing_name": "MacBook Pro 14-inch (M3 Pro, Nov 2023)",
+  "model": "Mac15,6",
+  "soc": "T6030",
+  "chip_id": "0x6030",
+  "board_id": "0x04",
+  "cpu_bin": {
+    "total_cpus": 11,
+    "ecores": 6,
+    "pcores": 5,
+    "bootstrap_cpu_uid": 6,
+    "bootstrap_mpidr": "0x10100"
+  },
+  "ram_gib": 18,
+  "storage": {
+    "controller": "ANS2",
+    "sart_version": 3,
+    "acpi_hid": "ACPI\\NTAS2003",
+    "windows_allocation_fraction": 0.5
+  },
+  "aura_profiles": {
+    "usb": "j514s-v1",
+    "mtp": "j514s-v1",
+    "pcie": "j514s-v1",
+    "tso": true,
+    "cpufreq": "boot-dvfs",
+    "framebuffer": "bgra-shadow",
+    "unified_display": "j514s-v1",
+    "nested_el2": true
+  },
+  "mu": {
+    "device_slug": "j514s",
+    "fd_name": "MACBOOKPRO14M3PRO_EFI.fd",
+    "entry_offset": "0x0",
+    "appended_ramdisk_offset": "0x1e00000"
+  },
+  "baseline_drivers": [
+    "HalExtAppleInterruptController.dll",
+    "AppleNvme",
+    "AppleSerial",
+    "AppleSmcGpio",
+    "AppleSmcBattery",
+    "AppleSmcButtons",
+    "AppleSmcSensors",
+    "AppleKbdBacklight",
+    "AppleMtpHid",
+    "AppleAopSensors",
+    "AppleTso",
+    "AppleCpuFreqPep",
+    "AppleAgxWddm",
+    "AppleMcaAudio",
+    "AppleBcmWifi",
+    "AppleBcmBluetooth",
+    "AppleTypeC",
+    "AppleAvd",
+    "AppleAve",
+    "AppleUsb4",
+    "AppleUsb4Net",
+    "AppleIsp",
+    "AppleAne",
+    "AppleSdHost"
+  ],
+  "inbox_drivers": [
+    "USBXHCI (XHC0/XHC1/XHC2 gated by live guest ADT)",
+    "BasicDisplay (UEFI GOP framebuffer)"
+  ]
+}

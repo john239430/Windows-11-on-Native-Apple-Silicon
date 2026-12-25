@@ -863,9 +863,11 @@ static void test_full_index_capacity(void)
     static struct ntasi_agx_heap_token tokens[NTASI_AGX_HEAP_MAX_NODES];
     struct ntasi_agx_heap_config config = standard_config(true);
     struct ntasi_agx_heap_allocation allocation;
-    struct ntasi_agx_heap_token holes[4];
-    static const uint16_t hole_slots[] = {0, 63, 64, 511};
+    struct ntasi_agx_heap_token holes[5];
+    static const uint16_t hole_slots[] = {0, 63, 64, 511, NTASI_AGX_HEAP_MAX_NODES - 1u};
 
+    check(NTASI_AGX_HEAP_MAX_NODES >= 2048u,
+          "heap supports >= 2048 nodes for powered-context quarantine");
     config.end = config.base + UINT64_C(0x1000000);
     config.block_size = 0x100000;
     check(ntasi_agx_heap_init(&heap, &config) == NTASI_AGX_HEAP_OK,
@@ -898,7 +900,7 @@ static void test_full_index_capacity(void)
     check(ntasi_agx_heap_publish_many(&heap, tokens,
                                       NTASI_AGX_HEAP_MAX_NODES) ==
               NTASI_AGX_HEAP_OK,
-          "indexed validation publishes a full 512-token set");
+          "indexed validation publishes full-capacity token set");
     for (uint32_t slot = 0; slot < NTASI_AGX_HEAP_MAX_NODES; slot++)
         check(ntasi_agx_heap_retire(&heap, tokens[slot]) ==
                   NTASI_AGX_HEAP_OK,
@@ -906,7 +908,8 @@ static void test_full_index_capacity(void)
     check(ntasi_agx_heap_collect_garbage(&heap, UINT32_MAX) ==
                   NTASI_AGX_HEAP_MAX_NODES &&
               heap.active_count == 0 && heap.quarantine_count == 0 &&
-              heap.free_slot_summary == UINT64_C(0xff),
+              heap.free_slot_summary ==
+                  ((UINT64_C(1) << NTASI_AGX_HEAP_FREE_WORDS) - 1u),
           "one flush releases the full quarantine in FIFO order");
     validate_indexes(&heap);
 }

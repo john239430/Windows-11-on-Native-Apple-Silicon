@@ -127,11 +127,17 @@ void ntasi_sdhost_set_adma2_select(const struct ntasi_sdhost_bus *bus,
                                    bool enabled)
 {
     uint8_t control = ntasi_sdhost_read8(bus, NTASI_SDHOST_REG_HOST_CONTROL);
+    uint16_t control2 = ntasi_sdhost_read16(bus, NTASI_SDHOST_REG_HOST_CONTROL2);
 
     control &= (uint8_t)~NTASI_SDHOST_CTRL_DMA_MASK;
     if (enabled) {
         control |= NTASI_SDHOST_CTRL_DMA_ADMA2;
+        control2 |= (uint16_t)(NTASI_SDHOST_CTRL2_V4_MODE |
+                               NTASI_SDHOST_CTRL2_64BIT_ADDR);
+    } else {
+        control2 &= (uint16_t)~NTASI_SDHOST_CTRL2_64BIT_ADDR;
     }
+    ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_HOST_CONTROL2, control2);
     ntasi_sdhost_write8(bus, NTASI_SDHOST_REG_HOST_CONTROL, control);
 }
 

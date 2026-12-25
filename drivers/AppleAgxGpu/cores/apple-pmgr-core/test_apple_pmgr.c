@@ -243,7 +243,7 @@ static void fake_gpu_stall(void *opaque, uint32_t usec)
 static struct apple_pmgr_gpu_io fake_gpu_ops(struct fake_gpu_io *fake)
 {
     return (struct apple_pmgr_gpu_io){
-        fake, fake_gpu_read, fake_gpu_write, fake_gpu_stall};
+        fake, fake_gpu_read, fake_gpu_write, fake_gpu_stall, 0u};
 }
 
 static void check_gpu_active(const struct fake_gpu_io *fake, const char *what)
@@ -829,8 +829,56 @@ static void test_gpu_power_up_trace(void)
               APPLE_PMGR_TRANSITION_OK, "NULL-trace acquisition reversible");
 }
 
+static void test_bounded_drive_pending_gate_and_pwrgate_bits(void)
+{
+    struct fake_gpu_io fake;
+    struct apple_pmgr_gpu_io io;
+    uint32_t observed = 0;
+
+    fake_gpu_init(&fake);
+    io = fake_gpu_ops(&fake);
+    fake.regs[APPLE_PMGR_GPU_GFX] = 0xf0u;
+    check(apple_pmgr_gpu_drive_bounded(
+              &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE, 10, 1,
+              &observed) == APPLE_PMGR_TRANSITION_OK &&
+          fake.write_count == 1 && observed == 0xffu,
+          "cancel a pending gate even while GFX still reads active");
+    fake.regs[APPLE_PMGR_GPU_GFX] = 0x0fu;
+    check(apple_pmgr_gpu_drive_bounded(
+              &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_PWRGATE, 10, 1,
+              &observed) == APPLE_PMGR_TRANSITION_OK &&
+          fake.write_count == 2 && observed == 0u,
+          "cancel a pending wake before claiming the power gate");
+    fake.regs[APPLE_PMGR_GPU_GFX] = 0x0f001300u;
+    check(apple_pmgr_gpu_drive_bounded(
+              &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_PWRGATE, 10, 1,
+              &observed) == APPLE_PMGR_TRANSITION_OK &&
+          fake.write_count == 2 && observed == 0x0f001300u,
+          "PWRGATE accepts hardware-asserted PS_RESET without false timeout");
+    fake.regs[APPLE_PMGR_GPU_GFX] = 0x0f000800u;
+    check(apple_pmgr_gpu_drive_bounded(
+              &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_PWRGATE, 10, 1,
+              &observed) == APPLE_PMGR_TRANSITION_OK &&
+          fake.write_count == 2 && observed == 0x0f000800u,
+          "PWRGATE accepts BUSY bit without false timeout");
+    fake.regs[APPLE_PMGR_GPU_GFX] = 0x1f0003ffu;
+    check(apple_pmgr_gpu_drive_bounded(
+              &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE, 10, 1,
+              &observed) == APPLE_PMGR_TRANSITION_OK &&
+          fake.write_count == 3 && (observed & APPLE_PMGR_AUTO_ENABLE) == 0u,
+          "bounded drive clears AUTO_ENABLE to claim manual ACTIVE");
+    fake.regs[APPLE_PMGR_GPU_GFX] = 0x0f00084fu;
+    fake.no_settle_domain = APPLE_PMGR_GPU_GFX;
+    check(apple_pmgr_gpu_drive_bounded(
+              &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE, 10, 1,
+              &observed) == APPLE_PMGR_TRANSITION_TIMEOUT &&
+          observed == 0x0f00084fu,
+          "wedged CLKGATE domain never claims ACTIVE");
+}
+
 int main(void)
 {
+    test_bounded_drive_pending_gate_and_pwrgate_bits();
     test_fields();
     test_extract();
     test_set_mode_value();

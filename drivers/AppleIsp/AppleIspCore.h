@@ -473,9 +473,15 @@ uint32_t ntasi_isp_irq_mask_offset(uint32_t index);
  * that H17 firmware expects cleared before CH_SET_FILE_LOAD.
  */
 #define NTASI_ISP_SETFILE_MAGIC_IMX958 0x22240106u
+/* Additional IMX958 module tunings (Linux isp_setfiles[] ISP_IMX958_2226_0x).
+ * 2226_02 matches J815's IMX958 module and avoids dark corners seen with 2224_01.
+ * These files already use the H17-native form, so the stride fixup leaves them unchanged. */
+#define NTASI_ISP_SETFILE_MAGIC_IMX958_2226_01 0x22260101u
+#define NTASI_ISP_SETFILE_MAGIC_IMX958_2226_02 0x22260201u
 #define NTASI_ISP_SETFILE_MIN_SIZE     0x20u
 
 bool ntasi_isp_setfile_is_imx958(const uint8_t *buf, size_t len);
 uint32_t ntasi_isp_setfile_fixup_h17(uint8_t *buf, size_t len);
+uint32_t ntasi_isp_setfile_chain_end(const uint8_t *buf, size_t len);
 
 #endif /* NTASI_APPLE_ISP_CORE_H */

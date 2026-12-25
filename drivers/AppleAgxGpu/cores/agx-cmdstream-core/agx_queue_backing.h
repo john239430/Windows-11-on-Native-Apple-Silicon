@@ -22,6 +22,11 @@
 
 #define NTASI_AGX_G14X_WQ_ENTRY_COUNT 0x500u
 #define NTASI_AGX_G14X_QUEUE_INFO_SIZE 0xb0u
+/* G13 (non-G14X) QueueInfo carries unk_84_0 before unk_84_state and unk_b0
+ * after unk_a8 (drm/asahi fw/workqueue.rs, V >= V13_2 && G < G14X), shifting
+ * gpu_context from 0xa0 to 0xa4 and growing the object by 8 bytes. */
+#define NTASI_AGX_G13_QUEUE_INFO_SIZE 0xb8u
+#define NTASI_AGX_G13_QI_GPU_CONTEXT 0xa4u
 #define NTASI_AGX_G14X_RING_STATE_FW_SIZE 0x60u
 #define NTASI_AGX_G14X_RING_STATE_ALLOC_SIZE 0x70u
 #define NTASI_AGX_G14X_RING_BYTES \
@@ -62,11 +67,18 @@ struct ntasi_agx_g14x_pipe_dvas {
     uint64_t gpu_buf;
 };
 
+enum ntasi_agx_queue_backing_generation {
+    NTASI_AGX_QUEUE_BACKING_G14X = 0,
+    NTASI_AGX_QUEUE_BACKING_G13 = 1,
+};
+
 struct ntasi_agx_g14x_queue_backing_config {
     uint32_t queue_id;
     uint32_t priority;
     uint32_t ring_entry_count;
     bool disable_compute_preemption;
+    /* Zero (G14X) preserves every existing caller. */
+    enum ntasi_agx_queue_backing_generation generation;
     struct ntasi_agx_g14x_pipe_dvas pipes[NTASI_AGX_G14X_PIPE_COUNT];
     uint64_t notifier_list;
     uint64_t notifier;

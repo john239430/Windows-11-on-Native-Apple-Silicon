@@ -1,0 +1,74 @@
+{
+  "schema": "aurora.target.j714s.v1",
+  "target": "j714s",
+  "marketing_name": "MacBook Pro 14-inch (M5 Pro, 2026)",
+  "model": "Mac17,9",
+  "soc": "T6050",
+  "chip_id": "0x6050",
+  "board_id": "0x08",
+  "cpu_bin": {
+    "total_cpus": 15,
+    "mcores": 10,
+    "pcores": 5,
+    "die_slots": 18,
+    "fused_off_slots": [5, 11, 17],
+    "bootstrap_cpu_uid": 0,
+    "bootstrap_mpidr": "0x0"
+  },
+  "ram_gib": 24,
+  "storage": {
+    "controller": "ANS2",
+    "sart_version": 4,
+    "acpi_hid": "ACPI\\NTAS2004",
+    "windows_allocation_fraction": 0.5
+  },
+  "aura_profiles": {
+    "usb": "j714s-v1",
+    "mtp": "j714s-v1",
+    "tso": true,
+    "framebuffer": "bgra-shadow",
+    "nested_el2": true,
+    "guest_compatibility": "absent-pmuv3-undef"
+  },
+  "mu": {
+    "device_slug": "j714s",
+    "fd_name": "J714sMacBookPro14M5Pro_EFI.fd",
+    "entry_offset": "0x0",
+    "appended_ramdisk_offset": "0x1e00000"
+  },
+  "baseline_drivers": [
+    "HalExtAppleInterruptController.dll",
+    "AppleNvme",
+    "AppleSerial",
+    "AppleSmcGpio",
+    "AppleSmcBattery",
+    "AppleSmcButtons",
+    "AppleSmcSensors",
+    "AppleKbdBacklight",
+    "AppleMtpHid",
+    "AppleAopSensors",
+    "AppleTso",
+    "AppleCpuFreqPep",
+    "AppleAgxWddm",
+    "ApplePmp",
+    "AppleAopAudio",
+    "AppleMcaAudio",
+    "AppleCentauriBus",
+    "AppleCentauriWifi",
+    "AppleCentauriBluetooth",
+    "AppleTypeC",
+    "AppleUsb4",
+    "AppleUsb4Net",
+    "AppleSdHost",
+    "AppleMesaBio",
+    "AppleSepAttest",
+    "AppleIsp",
+    "AppleAne",
+    "AppleAvd",
+    "AppleAve"
+  ],
+  "inbox_drivers": [
+    "USBXHCI (XHC0/XHC1/XHC2 gated by live guest ADT)",
+    "BasicDisplay (UEFI GOP framebuffer)"
+  ]
+}

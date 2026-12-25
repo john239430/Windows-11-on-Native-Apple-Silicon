@@ -4,6 +4,7 @@
 extern "C" {
 #endif
 struct _WIFI_DEVICE *ReplayReset(BOOLEAN Connected);
+void ReplayNamedFirmware(void);
 CEN_SCAN_STATE *ReplayScan(void);
 ULONG ReplayCount(void);
 ULONG ReplayLinks(void);

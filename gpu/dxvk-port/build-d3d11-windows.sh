@@ -234,12 +234,12 @@ done
 if [[ $variant == umd ]]; then
     d3d11_imports=$($objdump -p "$out/bin/dxvk_d3d11.dll" |
         sed -n 's/^[[:space:]]*DLL Name: //p')
-    if print -r -- "$d3d11_imports" | rg -qix 'dxgi\.dll'; then
+    if print -r -- "$d3d11_imports" | grep -Fxiq 'dxgi.dll'; then
         print -u2 "dxvk_d3d11.dll still imports the SYSTEM dxgi.dll:"
         print -u2 -- "$d3d11_imports"
         exit 3
     fi
-    if ! print -r -- "$d3d11_imports" | rg -qix 'dxvk_dxgi\.dll'; then
+    if ! print -r -- "$d3d11_imports" | grep -Fxiq 'dxvk_dxgi.dll'; then
         print -u2 "dxvk_d3d11.dll does not import dxvk_dxgi.dll:"
         print -u2 -- "$d3d11_imports"
         exit 3

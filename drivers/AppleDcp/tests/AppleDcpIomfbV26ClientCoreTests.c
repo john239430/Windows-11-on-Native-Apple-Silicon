@@ -81,7 +81,7 @@ static uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v
 static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 /* Index of storm results by name, filled during A401. */
-static struct cb_result *r_d121, *r_d582, *r_d000, *r_d100, *r_d206, *r_d207,
+static struct cb_result *r_d121, *r_d582, *r_d000, *r_d206, *r_d207,
     *r_d003, *r_d003null, *r_d006, *r_d114, *r_d411[8], *r_d451, *r_d201,
     *r_d201bad, *r_d454, *r_d452, *r_d452out, *r_d125, *r_d127, *r_d127again,
     *r_d128, *r_d129, *r_d130, *r_d209, *r_d408[3], *r_d414, *r_d575,
@@ -95,7 +95,7 @@ static void run_storm(void)
     memset(in, 0, sizeof(in));
     r_d582 = storm_cb("D582", in, 8, 4);
     r_d000 = storm_cb("D000", NULL, 0, 4);
-    r_d100 = storm_cb("D100", NULL, 0, 0);
+    (void)storm_cb("D100", NULL, 0, 0);
     r_d206 = storm_cb("D206", NULL, 0, 4);
     r_d207 = storm_cb("D207", NULL, 0, 4);
     memset(in, 0, 4);
@@ -300,7 +300,7 @@ static void fake_prop_free(void *opaque, void *buffer)
 
 static const struct asi_dcp_h17g_client_ops ops = {
     fake_call, fake_alloc, fake_map_physical, fake_release, fake_map_piodma,
-    fake_unmap_piodma, fake_clock, fake_prop_alloc, fake_prop_free, NULL, NULL,
+    fake_unmap_piodma, fake_clock, fake_prop_alloc, fake_prop_free, NULL, NULL, NULL, NULL,
 };
 
 static const struct asi_dcp_h17g_window j813_regs[ASI_DCP_H17G_REGISTER_WINDOWS] = {
@@ -616,6 +616,194 @@ static void test_linux_tables(void)
     }
 }
 
+
+struct s2r_trace_entry {
+    char tag[5];
+    uint32_t in_len;
+    uint32_t out_len;
+    uint8_t oob;
+    uint8_t in_bytes[16];
+};
+
+struct s2r_sim {
+    struct s2r_trace_entry log[16];
+    size_t count;
+    uint32_t dart_cb_count;
+    uint32_t dart_cb_last;
+};
+
+static int s2r_call_impl(void *opaque, const char wire_tag[4],
+                         const void *input, uint32_t in_len, uint32_t out_len,
+                         uint8_t *output, uint8_t oob)
+{
+    struct s2r_sim *sim = opaque;
+    struct s2r_trace_entry *e;
+    if (sim->count >= 16)
+        return -1;
+    e = &sim->log[sim->count++];
+    memcpy(e->tag, wire_tag, 4);
+    e->tag[4] = 0;
+    e->in_len = in_len;
+    e->out_len = out_len;
+    e->oob = oob;
+    memset(e->in_bytes, 0, sizeof(e->in_bytes));
+    if (input != NULL && in_len > 0)
+        memcpy(e->in_bytes, input, in_len < 16u ? in_len : 16u);
+    if (output != NULL && out_len > 0)
+        memset(output, 0, out_len);
+    return 0;
+}
+
+static int s2r_call(void *opaque, const char wire_tag[4], const void *input,
+                    uint32_t in_len, uint32_t out_len, uint8_t *output)
+{
+    return s2r_call_impl(opaque, wire_tag, input, in_len, out_len, output, 0);
+}
+
+static int s2r_call_oob(void *opaque, const char wire_tag[4], const void *input,
+                        uint32_t in_len, uint32_t out_len, uint8_t *output)
+{
+    return s2r_call_impl(opaque, wire_tag, input, in_len, out_len, output, 1);
+}
+
+static void s2r_dart_power(void *opaque, uint32_t on)
+{
+    struct s2r_sim *sim = opaque;
+    sim->dart_cb_count++;
+    sim->dart_cb_last = on;
+}
+
+static void test_s2r_sequence(void)
+{
+    struct asi_dcp_h17g_client client;
+    struct asi_dcp_h17g_client_ops ops;
+    struct s2r_sim sim;
+    struct asi_dcp_h17g_window regs[5];
+    uint64_t clocks[2] = {24000000ull, 24000000ull};
+    uint8_t d572_in[4], d572_out[4];
+
+    memset(&ops, 0, sizeof(ops));
+    memset(&sim, 0, sizeof(sim));
+    memset(regs, 0, sizeof(regs));
+    ops.call = s2r_call;
+    ops.call_oob = s2r_call_oob;
+    ops.dart_power = s2r_dart_power;
+
+    CHECK(asi_dcp_h17g_client_init_v27_2(&client, &ops, &sim, regs, 5, 0, 0,
+                                         clocks, 2, 0x2000000ull) ==
+          ASI_DCP_H17G_CLIENT_OK);
+
+    /* Suspend: A464(0) -> A539 x2 -> A537(1) -> A539 -> A462 -> A534(0) on CMD */
+    CHECK(asi_dcp_h17g_client_s2r_power(&client, false, true, false) ==
+          ASI_DCP_H17G_CLIENT_OK);
+    CHECK(sim.count == 7);
+    CHECK(strcmp(sim.log[0].tag, "A464") == 0 && sim.log[0].in_len == 8 && sim.log[0].oob == 0);
+    CHECK(strcmp(sim.log[1].tag, "A539") == 0 && sim.log[1].in_len == 0 && sim.log[1].oob == 0);
+    CHECK(strcmp(sim.log[2].tag, "A539") == 0 && sim.log[2].in_len == 0 && sim.log[2].oob == 0);
+    CHECK(strcmp(sim.log[3].tag, "A537") == 0 && sim.log[3].in_len == 4 && sim.log[3].in_bytes[0] == 1);
+    CHECK(strcmp(sim.log[4].tag, "A539") == 0 && sim.log[4].in_len == 0);
+    CHECK(strcmp(sim.log[5].tag, "A462") == 0 && sim.log[5].in_len == 0);
+    CHECK(strcmp(sim.log[6].tag, "A534") == 0 && sim.log[6].in_len == 16 && sim.log[6].out_len == 8 && sim.log[6].oob == 0);
+    CHECK(sim.log[6].in_bytes[0] == 0 && sim.log[6].in_bytes[13] == 0xaa &&
+          sim.log[6].in_bytes[14] == 0xaa && sim.log[6].in_bytes[15] == 0xaa);
+
+    /* D572(0) callback -> tracks off + replies 4 zero bytes */
+    memset(d572_in, 0, sizeof(d572_in));
+    memset(d572_out, 0xee, sizeof(d572_out));
+    CHECK(asi_dcp_h17g_client_callback(&client, "D572", d572_in, 4, d572_out, 4) ==
+          ASI_DCP_H17G_CLIENT_OK);
+    CHECK(all_bytes(d572_out, 4, 0));
+    CHECK(client.dart_power_events == 1 && client.last_dart_power_on == 0);
+    CHECK(sim.dart_cb_count == 1 && sim.dart_cb_last == 0);
+
+    /* AP link release: A550 with 0xaaaa0000 */
+    CHECK(asi_dcp_h17g_client_s2r_release(&client) == ASI_DCP_H17G_CLIENT_OK);
+    CHECK(sim.count == 8);
+    CHECK(strcmp(sim.log[7].tag, "A550") == 0 && sim.log[7].in_len == 4 && sim.log[7].out_len == 0);
+    CHECK(sim.log[7].in_bytes[0] == 0x00 && sim.log[7].in_bytes[1] == 0x00 &&
+          sim.log[7].in_bytes[2] == 0xaa && sim.log[7].in_bytes[3] == 0xaa);
+
+    /* Wake: same prefix + A534(1) on OOBCMD */
+    sim.count = 0;
+    CHECK(asi_dcp_h17g_client_s2r_power(&client, true, true, true) ==
+          ASI_DCP_H17G_CLIENT_OK);
+    CHECK(sim.count == 7);
+    CHECK(strcmp(sim.log[6].tag, "A534") == 0 && sim.log[6].oob == 1 &&
+          sim.log[6].in_bytes[0] == 1 && sim.log[6].in_bytes[13] == 0xaa);
+
+    /* D572(1) callback */
+    d572_in[0] = 1;
+    CHECK(asi_dcp_h17g_client_callback(&client, "D572", d572_in, 4, d572_out, 4) ==
+          ASI_DCP_H17G_CLIENT_OK);
+    CHECK(client.dart_power_events == 2 && client.last_dart_power_on == 1);
+    CHECK(sim.dart_cb_count == 2 && sim.dart_cb_last == 1);
+
+    /* Verify T8142 S2R power layout matches PR 1941 */
+    CHECK(asi_dcp_s2r_layout_t8142.disp_cpu == 0x10000u);
+    CHECK(asi_dcp_s2r_layout_t8142.disp_fe == 0x318u);
+    CHECK(asi_dcp_s2r_layout_t8142.disp_sys == 0x290u);
+    CHECK(asi_dcp_s2r_layout_t8142.ret_ff == 0x11ccu);
+    CHECK(asi_dcp_s2r_layout_t8142.ret_mem == 0x11f0u);
+    CHECK(asi_dcp_s2r_layout_t8142.dcp_streams == ((1u << 23) | (1u << 24)));
+    CHECK(asi_dcp_s2r_layout_t8142.disp_streams == ((1u << 0) | (1u << 16)));
+    CHECK(asi_dcp_s2r_layout_t8142.pmc_dcp == 0u && asi_dcp_s2r_layout_t8142.no_secure_port == 1u);
+    CHECK(asi_dcp_s2r_layout_t8142.fe_first == 0u);
+    CHECK(asi_dcp_s2r_layout_t8142.has_ps_wr_dis == 1u);
+
+    /* Verify T6030 (J514s) S2R power layout matches Linux dcp_s2r_t6030 & t6030-pmgr.dtsi:
+     * disp_cpu=0x10000 (child of disp_fe), disp_fe=0x258, disp_sys=0x1c0,
+     * ret_ff=0xe6c, ret_mem=0xe90, fe_first=0, has_ps_wr_dis=0, panel_off_only=1. */
+    CHECK(asi_dcp_s2r_layout_t6030.disp_cpu == 0x10000u);
+    CHECK(asi_dcp_s2r_layout_t6030.disp_fe == 0x258u);
+    CHECK(asi_dcp_s2r_layout_t6030.disp_sys == 0x1c0u);
+    CHECK(asi_dcp_s2r_layout_t6030.ret_ff == 0xe6cu);
+    CHECK(asi_dcp_s2r_layout_t6030.ret_mem == 0xe90u);
+    CHECK(asi_dcp_s2r_layout_t6030.dcp_streams == (1u << 5));
+    CHECK(asi_dcp_s2r_layout_t6030.disp_streams == ((1u << 0) | (1u << 4)));
+    CHECK(asi_dcp_s2r_layout_t6030.pmc_dcp == 0u && asi_dcp_s2r_layout_t6030.no_secure_port == 1u);
+    CHECK(asi_dcp_s2r_layout_t6030.fe_first == 0u);
+    CHECK(asi_dcp_s2r_layout_t6030.has_ps_wr_dis == 0u);
+    CHECK(asi_dcp_s2r_layout_t6030.panel_off_only == 1u);
+
+    /* Verify T6030 v27.2 D003 extended reply reports SOC-DEV-BWR[1] offset 0x988 and size 8. */
+    {
+        struct asi_dcp_h17g_client t6030_client;
+        struct asi_dcp_h17g_window t6030_regs[5];
+        uint8_t d003_in[4] = {0, 0, 0, 0};
+        uint8_t d003_out[0x2c];
+
+        memset(t6030_regs, 0, sizeof(t6030_regs));
+        t6030_regs[4].base = 0x3503d0000ull;
+        t6030_regs[4].length = 0x4000u;
+        CHECK(asi_dcp_h17g_client_init_v27_2(&t6030_client, &ops, &sim, t6030_regs, 5,
+                                             0x3503d0988ull, 0ull, clocks, 2,
+                                             0x2000000ull) == ASI_DCP_H17G_CLIENT_OK);
+        memset(d003_out, 0xee, sizeof(d003_out));
+        CHECK(asi_dcp_h17g_client_callback(&t6030_client, "D003", d003_in,
+                                           sizeof(d003_in), d003_out,
+                                           sizeof(d003_out)) == ASI_DCP_H17G_CLIENT_OK);
+        CHECK(d003_out[0x14] == 0x88u && d003_out[0x15] == 0x09u &&
+              d003_out[0x16] == 0x00u && d003_out[0x17] == 0x00u);
+        CHECK(d003_out[0x1c] == 0x08u && d003_out[0x1d] == 0x00u &&
+              d003_out[0x1e] == 0x00u && d003_out[0x1f] == 0x00u);
+    }
+
+    /* Verify T6031 (J516c) S2R power layout matches Linux dcp_s2r_t6031 & t6031-dcp.dtsi:
+     * FM-DISP-1: disp_cpu=0x2a0, disp_fe=0x298, disp_sys=0x200, ret_ff=0xa1c, ret_mem=0xa40
+     * FM-DISP-2: fe_first=1 (DISP_FE is leaf child of DISP_CPU), has_ps_wr_dis=0
+     * dcp_streams=BIT(5), disp_streams=BIT(0)|BIT(4). */
+    CHECK(asi_dcp_s2r_layout_t6031.disp_cpu == 0x2a0u);
+    CHECK(asi_dcp_s2r_layout_t6031.disp_fe == 0x298u);
+    CHECK(asi_dcp_s2r_layout_t6031.disp_sys == 0x200u);
+    CHECK(asi_dcp_s2r_layout_t6031.ret_ff == 0xa1cu);
+    CHECK(asi_dcp_s2r_layout_t6031.ret_mem == 0xa40u);
+    CHECK(asi_dcp_s2r_layout_t6031.dcp_streams == (1u << 5));
+    CHECK(asi_dcp_s2r_layout_t6031.disp_streams == ((1u << 0) | (1u << 4)));
+    CHECK(asi_dcp_s2r_layout_t6031.pmc_dcp == 0u && asi_dcp_s2r_layout_t6031.no_secure_port == 1u);
+    CHECK(asi_dcp_s2r_layout_t6031.fe_first == 1u);
+    CHECK(asi_dcp_s2r_layout_t6031.has_ps_wr_dis == 0u);
+}
+
 int main(void)
 {
     uint16_t endian = 1;
@@ -624,6 +812,7 @@ int main(void)
     test_start_sequence();
     test_boot_failures();
     test_bounds();
+    test_s2r_sequence();
     puts("IOMFB H17G client: start sequence, callback storm, bounds and Linux "
          "table cross-check passed");
     return 0;

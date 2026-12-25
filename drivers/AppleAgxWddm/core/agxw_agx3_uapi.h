@@ -69,6 +69,7 @@ _Static_assert(sizeof(struct agxw_g17_uapi_compute_program) == 28u, "compute_pro
 #define AGXW_G17_RENDER_CACHED_PROGRAM_PROBE (1u << 7)
 #define AGXW_G17_RENDER_DBIAS_IS_INT (1u << 18)
 #define AGXW_G17_RENDER_FEW_PRIMITIVES (1u << 19)
+#define AGXW_G17_RENDER_FRAGMENT_BARRIERS (1u << 20)
 
 /* struct drm_asahi_render_ray_query_stage (asahi_drm.h:1438) */
 struct agxw_g17_uapi_ray_query_stage {

@@ -885,66 +885,124 @@ AppleBcmWifiHasWpa1Ie(const uint8_t *Ies, size_t IesLength)
     return 0;
 }
 
-static enum apple_bcm_wifi_bss_security
-AppleBcmWifiClassifyRsnIe(const uint8_t *Body, size_t BodyLength)
+int
+AppleBcmWifiParseRsnBody(const uint8_t *Body, size_t BodyLength,
+                         struct apple_bcm_wifi_rsn_info *Out)
 {
     size_t offset;
     uint16_t count;
     uint16_t i;
-    int haveSae = 0;
-    int havePsk = 0;
+
+    if (Body == NULL || Out == NULL)
+        return 0;
+    memset(Out, 0, sizeof(*Out));
 
     /* version */
-    if (BodyLength < 2u || AppleBcmScanReadLe16(Body) != 1u) {
-        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
-    }
+    if (BodyLength < 2u || AppleBcmScanReadLe16(Body) != 1u)
+        return 0;
     offset = 2u;
 
     /* group cipher suite */
-    if (BodyLength - offset < 4u) {
-        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
-    }
+    if (BodyLength - offset < 4u)
+        return 0;
     offset += 4u;
 
     /* pairwise cipher suite count + list */
-    if (BodyLength - offset < 2u) {
-        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
-    }
+    if (BodyLength - offset < 2u)
+        return 0;
     count = AppleBcmScanReadLe16(Body + offset);
     offset += 2u;
-    if ((size_t)count > (BodyLength - offset) / 4u) {
-        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
-    }
+    if ((size_t)count > (BodyLength - offset) / 4u)
+        return 0;
     offset += (size_t)count * 4u;
 
     /* AKM suite count + list */
-    if (BodyLength - offset < 2u) {
-        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
-    }
+    if (BodyLength - offset < 2u)
+        return 0;
     count = AppleBcmScanReadLe16(Body + offset);
     offset += 2u;
-    if ((size_t)count > (BodyLength - offset) / 4u) {
-        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
-    }
+    if ((size_t)count > (BodyLength - offset) / 4u)
+        return 0;
 
     for (i = 0; i < count; i++) {
         const uint8_t *suite = Body + offset + ((size_t)i * 4u);
 
-        if (suite[0] != 0x00u || suite[1] != 0x0fu || suite[2] != 0xacu) {
+        if (suite[0] != 0x00u || suite[1] != 0x0fu || suite[2] != 0xacu)
             continue;
+        switch (suite[3]) {
+        case 1u:
+            Out->akm_mask |= APPLE_BCM_WIFI_RSN_AKM_1X;
+            break;
+        case 2u:
+            Out->akm_mask |= APPLE_BCM_WIFI_RSN_AKM_PSK;
+            break;
+        case 5u:
+            Out->akm_mask |= APPLE_BCM_WIFI_RSN_AKM_1X_SHA256;
+            break;
+        case 6u:
+            Out->akm_mask |= APPLE_BCM_WIFI_RSN_AKM_PSK_SHA256;
+            break;
+        case 8u:
+            Out->akm_mask |= APPLE_BCM_WIFI_RSN_AKM_SAE;
+            break;
+        case 12u:
+            Out->akm_mask |= APPLE_BCM_WIFI_RSN_AKM_SUITE_B_192;
+            break;
+        default:
+            break;
         }
-        if (suite[3] == 8u) {
-            haveSae = 1;        /* 00-0F-AC:8 SAE */
-        } else if (suite[3] == 2u || suite[3] == 6u) {
-            havePsk = 1;        /* 00-0F-AC:2 PSK, :6 PSK-SHA256 */
+    }
+    offset += (size_t)count * 4u;
+
+    /* Optional RSN capabilities (2 bytes) */
+    if (BodyLength - offset >= 2u) {
+        Out->rsn_caps = AppleBcmScanReadLe16(Body + offset);
+        Out->has_rsn_caps = 1u;
+        offset += 2u;
+
+        /* Optional PMKID count + list + group management cipher suite */
+        if (BodyLength - offset >= 2u) {
+            uint16_t pmkidCount = AppleBcmScanReadLe16(Body + offset);
+            offset += 2u;
+            if ((size_t)pmkidCount <= (BodyLength - offset) / 16u) {
+                offset += (size_t)pmkidCount * 16u;
+                if (BodyLength - offset >= 4u &&
+                    Body[offset + 0] == 0x00u &&
+                    Body[offset + 1] == 0x0fu &&
+                    Body[offset + 2] == 0xacu) {
+                    memcpy(Out->bip_suite, Body + offset, 4u);
+                    Out->has_bip = 1u;
+                }
+            }
         }
     }
 
-    if (haveSae) {
+    return 1;
+}
+
+static enum apple_bcm_wifi_bss_security
+AppleBcmWifiClassifyRsnIe(const uint8_t *Body, size_t BodyLength)
+{
+    struct apple_bcm_wifi_rsn_info info;
+
+    if (!AppleBcmWifiParseRsnBody(Body, BodyLength, &info)) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+    }
+
+    if ((info.akm_mask & APPLE_BCM_WIFI_RSN_AKM_SAE) != 0u) {
         return APPLE_BCM_WIFI_BSS_SECURITY_WPA3_SAE;
     }
-    if (havePsk) {
+    if ((info.akm_mask &
+         (APPLE_BCM_WIFI_RSN_AKM_PSK | APPLE_BCM_WIFI_RSN_AKM_PSK_SHA256)) != 0u) {
         return APPLE_BCM_WIFI_BSS_SECURITY_WPA2_PSK;
+    }
+    if ((info.akm_mask & APPLE_BCM_WIFI_RSN_AKM_1X_SHA256) != 0u ||
+        ((info.akm_mask & APPLE_BCM_WIFI_RSN_AKM_1X) != 0u &&
+         info.has_rsn_caps != 0u && (info.rsn_caps & 0x0040u) != 0u)) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_WPA3_ENTERPRISE;
+    }
+    if ((info.akm_mask & APPLE_BCM_WIFI_RSN_AKM_1X) != 0u) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_WPA2_ENTERPRISE;
     }
     return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
 }

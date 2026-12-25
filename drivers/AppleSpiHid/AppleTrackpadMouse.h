@@ -2,6 +2,8 @@
 
 #pragma once
 
+/* A relative mouse for hosts without Precision Touchpad support (WinPE). */
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -10,6 +12,7 @@
 
 typedef struct _APPLE_TRACKPAD_MOUSE_STATE {
     int Active;
+    uint8_t Slot;
     int16_t LastX;
     int16_t LastY;
     int32_t RemainderX;
@@ -35,5 +38,22 @@ AppleTrackpadMouseTranslate(
     APPLE_TRACKPAD_MOUSE_STATE *State,
     const uint8_t *AppleReport,
     size_t AppleReportLength,
+    uint8_t MouseReport[APPLE_TRACKPAD_MOUSE_REPORT_LENGTH]
+    );
+
+/*
+ * Build one mouse report from a frame's contacts, for a transport that has
+ * already decoded them (AppleTrackpadPrecision's LastConfident arrays).  The
+ * pointer follows one contact until it lifts, so a second finger, or a change
+ * of contact, never makes it jump.
+ */
+APPLE_TRACKPAD_MOUSE_STATUS
+AppleTrackpadMouseFromContacts(
+    APPLE_TRACKPAD_MOUSE_STATE *State,
+    const uint8_t *Slots,
+    const int16_t *X,
+    const int16_t *Y,
+    size_t Count,
+    int ButtonDown,
     uint8_t MouseReport[APPLE_TRACKPAD_MOUSE_REPORT_LENGTH]
     );

@@ -19,7 +19,7 @@ WDF_STRUCT_INFO WdfStructures;
 static WIFI_DEVICE Device;
 static UCHAR Window[0x1000000];
 static USHORT Indices[4][1024];
-static UCHAR Commands[128][64];
+static UCHAR Commands[128][128];
 static ULONG CommandCount, Links, Delays;
 static USHORT LastCommandHead;
 static BOOLEAN AutoFirmware, AutoCancel;
@@ -119,7 +119,7 @@ VOID CenDoorbell(CEN_DEVICE *C, ULONG R, ULONG V) {
     if (Indices[3][1] != LastCommandHead) {
         ReplayCheck(CommandCount < 128, "bounded command transcript");
         if (CommandCount < 128)
-            RtlCopyMemory(Commands[CommandCount++], Window + 0x600000 + LastCommandHead * 2048, 64);
+            RtlCopyMemory(Commands[CommandCount++], Window + 0x600000 + LastCommandHead * 2048, 128);
         LastCommandHead = Indices[3][1];
     }
 }
@@ -196,6 +196,13 @@ WIFI_DEVICE *ReplayReset(BOOLEAN Connected) {
     Device.RxPost[3] = 95;
     Device.RxPost[4] = 191;
     return &Device;
+}
+/* Firmware that takes a channel list and names (Rev 92 and later). */
+VOID ReplayNamedFirmware(VOID) {
+    Device.Bus.Platform.Header.Size = sizeof(Device.Bus.Platform);
+    Device.Bus.Platform.FirmwareRevision = WIFI_JOIN_V2_MIN_REVISION;
+    Device.ScanChannelCount = 1;
+    Device.ScanChannels[0].channel = 6;
 }
 CEN_SCAN_STATE *ReplayScan(VOID) { return &Device.ScanState; }
 ULONG ReplayCount(VOID) { return Device.Scan.Count; }

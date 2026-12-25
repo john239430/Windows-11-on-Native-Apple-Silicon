@@ -450,6 +450,62 @@ static void test_every_builder_is_audited(void)
     check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_OK);
 }
 
+static void test_headphone_scripts_and_auditor(void)
+{
+    struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
+    struct ntasi_cs42l84_write bad = { NTASI_CS42L84_REG_DAC_A_VOL_LOW, 0xFFu, 0x18u };
+    struct ntasi_cs42l84_capture_params p;
+    const struct ntasi_cs42l84_write *w;
+    size_t count = 0;
+    size_t split = 0;
+    size_t i;
+
+    check(ntasi_cs42l84_build_headphone_start(script, NTASI_CS42L84_MAX_SCRIPT,
+                                              &count, &split) == NTASI_CS42L84_OK);
+    check(count > split && split > 0u);
+    check(index_of(script, count, NTASI_CS42L84_REG_ASP_TX_EN) == (size_t)-1);
+    check(index_of(script, count, NTASI_CS42L84_REG_CCM_CTL1) == split);
+    /* Headphone start MUST be rejected by capture auditor, accepted by headphone auditor. */
+    check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_ERR_SAFETY);
+    check(ntasi_cs42l84_audit_headphone_script(script, count) == NTASI_CS42L84_OK);
+    /* DAC starts muted and volume is latched under FRZ_CTL. */
+    w = find_write(script, count, NTASI_CS42L84_REG_DAC_CTL1);
+    check(w != NULL && w->value == 0u);
+    w = find_write(script, count, NTASI_CS42L84_REG_FRZ_CTL);
+    check(w != NULL && w->value == NTASI_CS42L84_FRZ_CTL_ENGAGE);
+    /* Positive digital boost (+12 dB) is rejected even by headphone auditor. */
+    check(ntasi_cs42l84_audit_headphone_script(&bad, 1u) == NTASI_CS42L84_ERR_SAFETY);
+    /* ADC feedback to DAC channels is rejected by headphone auditor. */
+    i = index_of(script, count, NTASI_CS42L84_REG_BUS_DAC_SRC);
+    check(i != (size_t)-1);
+    if (i != (size_t)-1) {
+        script[i].value = 0x77u;
+        check(ntasi_cs42l84_audit_headphone_script(script, count) ==
+              NTASI_CS42L84_ERR_SAFETY);
+    }
+
+    /* Incremental full-duplex enable/stop scripts. */
+    check(ntasi_cs42l84_build_headphone_enable(script, NTASI_CS42L84_MAX_SCRIPT,
+                                               &count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_audit_headphone_script(script, count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_build_headphone_stop(script, NTASI_CS42L84_MAX_SCRIPT,
+                                             &count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_OK);
+    w = find_write(script, count, NTASI_CS42L84_REG_FRZ_CTL);
+    check(w != NULL && w->mask == NTASI_CS42L84_FRZ_CTL_ENGAGE && w->value == 0u);
+
+    memset(&p, 0, sizeof(p));
+    p.sample_rate = 48000u;
+    p.sample_width = 32u;
+    p.bclk = 3072000u;
+    check(ntasi_cs42l84_build_capture_enable(&p, script, NTASI_CS42L84_MAX_SCRIPT,
+                                             &count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_build_capture_disable(script, NTASI_CS42L84_MAX_SCRIPT,
+                                              &count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_OK);
+}
+
 int main(void)
 {
     test_devid_decode();
@@ -464,6 +520,7 @@ int main(void)
     test_capture_start_script();
     test_capture_stop_script();
     test_every_builder_is_audited();
+    test_headphone_scripts_and_auditor();
 
     if (failures != 0) {
         printf("AppleCs42l84Core: %d failure(s)\n", failures);

@@ -327,7 +327,7 @@ extern "C" void CenScanReplayMain(void) {
     ReplayCheck(ReplayCommandCount() == 6, "exactly three start and three stop commands");
     for (ULONG i = 0; i < 6; ++i) {
         const UCHAR *p = ReplayCommand(i);
-        UCHAR expected[] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 110, 0, 110, 0, 0, 0};
+        UCHAR expected[] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 40, 0, 40, 0, 110, 0};
         expected[0] = (UCHAR)(i / 2 + 1);
         ReplayCheck(p && p[20] == (i % 2 ? 1 : 15) && p[22] == 1 &&
                         (i % 2 || !memcmp(p + 24, expected, 14)),
@@ -335,12 +335,34 @@ extern "C" void CenScanReplayMain(void) {
         ReplayHex("aci-command", p, i % 2 ? 24 : 38);
     }
     CheckCompletion(NDIS_STATUS_SUCCESS);
-    const ULONG unsupported[] = {DirectedSsid, ActiveOnly, VendorIe, PassiveOnly,
-                                 RepeatUntilCancelled, SpecificBssid, ZeroDeadline};
+    const ULONG unsupported[] = {DirectedSsid, VendorIe, PassiveOnly, RepeatUntilCancelled, ZeroDeadline};
     for (ULONG variant : unsupported) {
         w = ReplayReset(FALSE);
         ReplayCheck(Begin(w, variant) == STATUS_NOT_SUPPORTED && !ReplayCommandCount(),
                     "unsupported scan obligation rejected before ACI");
+    }
+    /* Rev 92 firmware: a name Windows asks for goes out as a directed probe,
+     * a passive request marks every channel passive, and the stop names the scan. */
+    const ULONG rev92[] = {DirectedSsid, PassiveOnly, Wildcard};
+    for (ULONG variant : rev92) {
+        w = ReplayReset(FALSE);
+        ReplayNamedFirmware();
+        NTSTATUS status = Begin(w, variant);
+        const UCHAR *p = ReplayCommand(0);
+        static const UCHAR name[] = {2, 1, 4, 0, 5, 2, 'N', '1'};
+        ULONG size = p ? (ULONG)(p[16] | p[17] << 8) : 0;
+        ReplayCheck(status == STATUS_PENDING && p && p[20] == 15 && p[22] == 1,
+                    "Rev 92 scan starts with the channel-list command");
+        if (!p || size > 128) continue;
+        ReplayHex("aci-named-scan", p, size);
+        BOOLEAN named = size == 24 + 14 + 9 + 9 + sizeof(name) && p[26] == 1 && !memcmp(p + size - sizeof(name), name, sizeof(name));
+        ReplayCheck(named == (variant == DirectedSsid), "only a named request carries a directed probe for that name");
+        ReplayCheck(p[43] == 6 && ((p[44] & 0x10) != 0) == (variant == PassiveOnly), "passive request marks the channel passive");
+        Ack(w);
+        Event(w, 0x80000030);
+        Ack(w);
+        const UCHAR *q = ReplayCommand(1);
+        ReplayCheck(q && q[20] == 1 && q[22] == 1 && q[16] == 25 && q[24] == p[24], "stop names the scan it ends");
     }
     const ULONG hints[] = {DwellHint, ChannelHint};
     for (ULONG variant : hints) {
@@ -357,7 +379,7 @@ extern "C" void CenScanReplayMain(void) {
                     "hinted scan completes all chunks without link changes or sleeps");
         for (ULONG i = 0; i < 6; ++i) {
             const UCHAR *p = ReplayCommand(i);
-            UCHAR expected[] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 110, 0, 110, 0, 0, 0};
+            UCHAR expected[] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 40, 0, 40, 0, 110, 0};
             expected[0] = (UCHAR)(i / 2 + 1);
             ReplayCheck(p && p[20] == (i % 2 ? 1 : 15) && p[22] == 1 &&
                             (i % 2 || !memcmp(p + 24, expected, 14)),

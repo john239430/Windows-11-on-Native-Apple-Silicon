@@ -42,8 +42,13 @@ int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,
 int asi_direct_external_set_surface_color(struct asi_direct_external *b,
     uint64_t token, uint8_t colorspace, uint8_t xfer_func,
     uint32_t edr_headroom_x1000);
+int asi_direct_external_reconfigure(struct asi_direct_external *b,
+    uint64_t token, uint32_t width, uint32_t height, uint32_t stride);
 int asi_direct_external_retired(struct asi_direct_external *b, uint64_t token,
     uint32_t *retired);
+/* Unmap a retired surface. Works while the display domains are off too: the
+ * page tables change in RAM and the TLB invalidate runs at the next power-up,
+ * so a surface never waits for the panel to come back on. */
 int asi_direct_external_unmap(struct asi_direct_external *b, uint64_t token);
 int asi_direct_external_event(struct asi_direct_external *b,
     struct apple_display_present_completion *event);
@@ -55,6 +60,19 @@ int asi_direct_external_set_brightness(struct asi_direct_external *b,
     struct asi_direct_owner *o, uint32_t nits);
 int asi_direct_external_panel_power(struct asi_direct_external *b,
     struct asi_direct_owner *o, struct asi_direct_gate *g, int on);
+/* After asi_direct_session_restart_cold: an in-flight external swap is
+ * reported ABANDONED, internal and cursor swaps are dropped and the swap id
+ * floor follows the new firmware. The caller then re-presents with
+ * asi_direct_external_panel_power(b, o, g, 1). */
+int asi_direct_external_cold_restarted(struct asi_direct_external *b);
+/* Retire the current surface while the panel is off and the firmware scans
+ * nothing of ours, so its pages can be unmapped without a swap. BUSY while
+ * the panel is on, a swap is pending, or the pipe may still read the
+ * surface; STATE while the display domains are off (the DART cannot be
+ * flushed then). The next panel-on shows the owner's own surface until the
+ * next present. */
+int asi_direct_external_release_dark(struct asi_direct_external *b,
+    const struct asi_direct_owner *o);
 /* Submit an async cursor-only swap re-presenting the currently active primary
  * surface with the session's updated cursor plane. Does not disturb external
  * completion events or primary retirement. */

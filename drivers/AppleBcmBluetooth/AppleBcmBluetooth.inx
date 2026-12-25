@@ -11,7 +11,7 @@ ClassGuid = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 ; - retain the running RTI context across same-devnode PnP restarts;
 ; - retain BCM4388 capability quirks without runtime A/B rewrites;
 ; - keep telemetry persistence configurable for hardware diagnostics.
-DriverVer = 08/20/2026,0.33.0.0
+DriverVer = 12/25/2026,0.37.14.0
 CatalogFile = AppleBcmBluetooth.cat
 PnpLockdown = 1
 

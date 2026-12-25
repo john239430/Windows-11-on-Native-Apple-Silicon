@@ -1,0 +1,56 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 12/23/2026,1.0.10.0
+CatalogFile = ApplePmp.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+ApplePmp.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%ApplePmp.DeviceDesc% = ApplePmp_Install, ACPI\AURAPMP0
+
+[ApplePmp_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+ApplePmp.sys
+
+[ApplePmp_Install.NT.Services]
+AddService = ApplePmp, %SPSVCINST_ASSOCSERVICE%, ApplePmp_Service
+
+[ApplePmp_Service]
+DisplayName = %ApplePmp.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+LoadOrderGroup = System Bus Extender
+ServiceBinary = %13%\ApplePmp.sys
+
+[ApplePmp_Install.NT.Wdf]
+KmdfService = ApplePmp, ApplePmp_Wdf
+
+[ApplePmp_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Universal Apple PMP driver"
+ApplePmp.DeviceDesc = "Apple Power Management Processor (Universal M-Series)"
+ApplePmp.ServiceDesc = "Apple Power Management Processor driver"

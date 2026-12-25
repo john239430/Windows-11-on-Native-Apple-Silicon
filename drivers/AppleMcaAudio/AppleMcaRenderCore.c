@@ -38,7 +38,35 @@ const struct ntasi_mca_render_desc ntasi_mca_j414s_render = {
     /* .internal_bclk_loopback */ true,
 };
 
+const struct ntasi_mca_render_desc ntasi_mca_headphone_render = {
+    /* .name */ "headphones",
+    /* .cluster */ NTASI_MCA_J414S_JACK_CLUSTER, /* 2 */
+    /* .unit_b */ false,                          /* TXA (0x300) */
+    /* .admac_channel */ 8u,                      /* 4*2 + 2*0 + 0 */
+    /* .channels */ 2u,
+    /* .slot_mask */ 0x03u,
+    /* .sample_bits */ 32u,
+    /* .slot_width */ 32u,
+    /* .bclk_ratio */ 64u,
+    /* .default_rate */ 48000u,
+    /* .internal_bclk_loopback */ false,
+};
+
 /* ------------------------------------------------------- authorisation -- */
+
+#define MCA_HEADPHONE_AUTH_MAGIC UINT32_C(0x4d434148)
+
+int ntasi_mca_render_authorise_headphones(bool route_ready,
+                                          struct ntasi_mca_render_auth *out)
+{
+    if (out == NULL) {
+        return NTASI_MCA_RENDER_ERR_ARGUMENT;
+    }
+
+    out->magic = route_ready ? MCA_HEADPHONE_AUTH_MAGIC : 0u;
+    out->minted_100ns = 0u;
+    return route_ready ? NTASI_MCA_RENDER_OK : NTASI_MCA_RENDER_ERR_UNAUTHORISED;
+}
 
 int ntasi_mca_render_authorise(const struct ntasi_spksafe_supervisor *sup,
                                uint64_t now_100ns,
@@ -91,9 +119,14 @@ bool ntasi_mca_render_auth_valid(const struct ntasi_mca_render_auth *auth,
  * builders enforce is that a token exists at all, which is what stops a plan
  * being produced by code that never consulted the supervisor.
  */
-static int render_auth_check(struct ntasi_mca_render_auth auth)
+static int render_auth_check(struct ntasi_mca_render_auth auth,
+                             const struct ntasi_mca_render_desc *d)
 {
-    return (auth.magic == NTASI_MCA_RENDER_AUTH_MAGIC)
+    uint32_t expected = (d == &ntasi_mca_headphone_render)
+                            ? MCA_HEADPHONE_AUTH_MAGIC
+                            : NTASI_MCA_RENDER_AUTH_MAGIC;
+
+    return (auth.magic == expected)
                ? NTASI_MCA_RENDER_OK
                : NTASI_MCA_RENDER_ERR_UNAUTHORISED;
 }
@@ -232,7 +265,8 @@ int ntasi_mca_render_validate(const struct ntasi_mca_render_desc *d)
      * different channel count would drive transducers the model does not know
      * about.
      */
-    if (d->channels != NTASI_SPKSAFE_SPEAKER_COUNT) {
+    if (d != &ntasi_mca_headphone_render &&
+        d->channels != NTASI_SPKSAFE_SPEAKER_COUNT) {
         return NTASI_MCA_RENDER_ERR_GEOMETRY;
     }
 
@@ -311,7 +345,7 @@ int ntasi_mca_render_build_serdes_plan(struct ntasi_mca_render_auth auth,
     size_t n = 0;
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -328,6 +362,10 @@ int ntasi_mca_render_build_serdes_plan(struct ntasi_mca_render_auth auth,
     if (ntasi_mca_serdes_conf(d->cluster, ntasi_mca_render_slots(d), d->slot_width,
                               true, &conf_mask, &conf_value) != NTASI_MCA_OK) {
         return NTASI_MCA_RENDER_ERR_GEOMETRY;
+    }
+    if (d == &ntasi_mca_headphone_render) {
+        /* Clear BCLK_POL for I2S IB_IF framing expected by CS42L84. */
+        conf_mask |= NTASI_MCA_SERDES_CONF_BCLK_POL;
     }
     EMIT(unit + NTASI_MCA_REG_TX_SERDES_CONF, conf_mask, conf_value);
 
@@ -357,7 +395,7 @@ int ntasi_mca_render_build_port_clocks_plan(struct ntasi_mca_render_auth auth,
     size_t n = 0;
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -401,7 +439,7 @@ int ntasi_mca_render_build_port_connect(struct ntasi_mca_render_auth auth,
 {
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -501,7 +539,7 @@ int ntasi_mca_render_build_admac_plan(struct ntasi_mca_render_auth auth,
     size_t n = 0;
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -556,7 +594,7 @@ int ntasi_mca_render_build_trigger_plan(struct ntasi_mca_render_auth auth,
     size_t n = 0;
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -596,7 +634,7 @@ int ntasi_mca_render_serdes_enable(struct ntasi_mca_render_auth auth,
 {
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -668,7 +706,7 @@ int ntasi_mca_render_format_supported(uint32_t channels, uint32_t rate,
 int ntasi_mca_render_packet_verdict(uint32_t current_packet,
                                     uint32_t packet_count,
                                     bool eos_already_seen, uint32_t packet,
-                                    uint32_t flags)
+                                    uint32_t flags, bool current_started)
 {
     uint32_t ahead;
 
@@ -686,10 +724,8 @@ int ntasi_mca_render_packet_verdict(uint32_t current_packet,
     ahead = packet - current_packet;
 
     if (ahead == 0u) {
-        /* The packet being rendered.  Late only once something has actually
-         * been rendered; see the header on the pre-roll. */
-        return (current_packet != 0u) ? NTASI_MCA_RENDER_PACKET_LATE
-                                      : NTASI_MCA_RENDER_PACKET_OK;
+        return current_started ? NTASI_MCA_RENDER_PACKET_LATE
+                               : NTASI_MCA_RENDER_PACKET_OK;
     }
     if (ahead >= packet_count) {
         /*

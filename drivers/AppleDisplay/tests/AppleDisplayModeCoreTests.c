@@ -236,6 +236,169 @@ static void test_fb_validate(void)
         check(asi_disp_timing_j815_fixed(120, &t) == ASI_DISP_ERR_RANGE,
               "j815 rejects 120 Hz");
     }
+
+    check(ASI_DISP_J313_WIDTH == 2560u && ASI_DISP_J313_HEIGHT == 1600u &&
+              ASI_DISP_J313_STRIDE == 10240u &&
+              ASI_DISP_J313_WIDTH_MM == 286u &&
+              ASI_DISP_J313_HEIGHT_MM == 179u,
+          "j313 geometry constants");
+    check(asi_disp_fb_is_j313_native(2560, 1600, 10240), "j313 native match");
+    check(!asi_disp_fb_is_j313_native(2560, 1664, 10240), "j813 not j313");
+    check(!asi_disp_fb_is_j313_native(2560, 1600, 10304), "j313 padded stride");
+    {
+        struct asi_disp_timing t;
+        check(asi_disp_timing_j313_fixed(60, &t) == ASI_DISP_OK, "j313 60 Hz");
+        check(t.hactive == 2560u && t.vactive == 1600u, "j313 active size");
+        check(asi_disp_timing_j313_fixed(120, &t) == ASI_DISP_ERR_RANGE,
+              "j313 rejects 120 Hz");
+    }
+}
+
+static void test_scaled_modes_and_rects(void)
+{
+    struct asi_disp_mode_size modes[ASI_DISP_MAX_SCALED_MODES];
+    struct asi_disp_rect dst, cur;
+    uint32_t n;
+    uint32_t i;
+    int has_1920x1200 = 0, has_1920x1080 = 0, has_1920x1248 = 0, has_1280x800 = 0;
+
+    n = asi_disp_scaled_modes_for_panel(3024u, 1964u, modes, ASI_DISP_MAX_SCALED_MODES);
+    check(n >= 8u && n <= ASI_DISP_MAX_SCALED_MODES, "j514s scaled mode count");
+    check(modes[0].width == 3024u && modes[0].height == 1964u, "mode 0 is native");
+    check(modes[1].width == 3024u && modes[1].height == 1890u, "mode 1 is notchless 16:10");
+    for (i = 0u; i < n; i++) {
+        check((modes[i].width % 16u) == 0u, "scaled width 16px aligned (64B stride)");
+        check(asi_disp_mode_is_supported_for_panel(3024u, 1964u, modes[i].width, modes[i].height),
+              "listed mode supported");
+        if (modes[i].width == 1920u && modes[i].height == 1200u) has_1920x1200 = 1;
+        if (modes[i].width == 1920u && modes[i].height == 1080u) has_1920x1080 = 1;
+        if (modes[i].width == 1920u && modes[i].height == 1248u) has_1920x1248 = 1;
+        if (modes[i].width == 1280u && modes[i].height == 800u) has_1280x800 = 1;
+    }
+    check(has_1920x1200 && has_1920x1080 && has_1920x1248 && has_1280x800,
+          "expected scaled resolutions present");
+    check(!asi_disp_mode_is_supported_for_panel(3024u, 1964u, 640u, 480u),
+          "rejects >4x upscale mode");
+    check(!asi_disp_mode_is_supported_for_panel(3024u, 1964u, 3840u, 2160u),
+          "rejects >panel mode");
+
+    /* Notch row detection across Apple Silicon notched and non-notched panels. */
+    check(asi_disp_panel_notch_rows(3024u, 1964u) == 74u, "14-inch MBP notch rows");
+    check(asi_disp_panel_notch_rows(3456u, 2234u) == 74u, "16-inch MBP notch rows");
+    check(asi_disp_panel_notch_rows(2560u, 1664u) == 64u, "13-inch MBA notch rows");
+    check(asi_disp_panel_notch_rows(2880u, 1864u) == 64u, "15-inch MBA notch rows");
+    check(asi_disp_panel_notch_rows(2560u, 1600u) == 0u, "non-notched 16:10 panel");
+    check(asi_disp_panel_notch_rows(3840u, 2160u) == 0u, "non-notched 16:9 4K panel");
+    check(asi_disp_panel_notch_rows(2560u, 1708u) == 0u, "non-notched 3:2 panel");
+
+    /* Exact notchless native mode: 3024x1890 maps 1:1 beneath the 74px notch band
+     * under Centered, AspectRatioCenteredMax, and Stretched, while Identity rejects. */
+    check(asi_disp_compute_scaled_dst_rect(3024u, 1890u, 3024u, 1964u,
+              ASI_DISP_SCALING_IDENTITY, &dst) == ASI_DISP_ERR_RANGE,
+          "3024x1890 rejects identity scaling");
+    check(asi_disp_compute_scaled_dst_rect(3024u, 1890u, 3024u, 1964u,
+              ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 74u && dst.width == 3024u && dst.height == 1890u,
+          "3024x1890 aspect-max below notch");
+    check(asi_disp_compute_scaled_dst_rect(3024u, 1890u, 3024u, 1964u,
+              ASI_DISP_SCALING_CENTERED, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 74u && dst.width == 3024u && dst.height == 1890u,
+          "3024x1890 centered below notch");
+    check(asi_disp_compute_scaled_dst_rect(3024u, 1890u, 3024u, 1964u,
+              ASI_DISP_SCALING_STRETCHED, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 74u && dst.width == 3024u && dst.height == 1890u,
+          "3024x1890 stretched stays 1:1 below notch");
+    {
+        struct asi_disp_rect cur_top = { 0u, 0u, 32u, 32u };
+        check(asi_disp_scale_cursor_rect(3024u, 1890u, &dst, &cur_top, &cur) ==
+                  ASI_DISP_OK &&
+              cur.x == 0u && cur.y == 74u && cur.width == 32u && cur.height == 32u,
+              "3024x1890 cursor at origin offset by notch rows");
+    }
+
+    /* Other notched panels expose their exact 16:10 mode at index 1. */
+    n = asi_disp_scaled_modes_for_panel(3456u, 2234u, modes, ASI_DISP_MAX_SCALED_MODES);
+    check(n <= ASI_DISP_MAX_SCALED_MODES &&
+          modes[0].width == 3456u && modes[0].height == 2234u &&
+          modes[1].width == 3456u && modes[1].height == 2160u,
+          "16-inch MBP exposes 3456x2160 notchless mode");
+    n = asi_disp_scaled_modes_for_panel(2560u, 1664u, modes, ASI_DISP_MAX_SCALED_MODES);
+    check(n <= ASI_DISP_MAX_SCALED_MODES &&
+          modes[0].width == 2560u && modes[0].height == 1664u &&
+          modes[1].width == 2560u && modes[1].height == 1600u,
+          "13-inch MBA exposes 2560x1600 notchless mode");
+    n = asi_disp_scaled_modes_for_panel(2880u, 1864u, modes, ASI_DISP_MAX_SCALED_MODES);
+    check(n <= ASI_DISP_MAX_SCALED_MODES &&
+          modes[0].width == 2880u && modes[0].height == 1864u &&
+          modes[1].width == 2880u && modes[1].height == 1800u,
+          "15-inch MBA exposes 2880x1800 notchless mode");
+
+    /* Aspect-preserving scaling on notched panel: 16:10/16:9 modes anchor below
+     * the 74px notch band so the notch area stays pure black. */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1200u, 3024u, 1964u,
+              ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 74u && dst.width == 3024u && dst.height == 1890u,
+          "1920x1200 aspect-preserved below notch on 3024x1964");
+    /* 1920x1080 -> 3024x1701 centered inside below-notch [74, 1964): y=74+(1890-1701)/2=168. */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1080u, 3024u, 1964u,
+              ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 168u && dst.width == 3024u && dst.height == 1701u,
+          "1920x1080 aspect-preserved below notch on 3024x1964");
+    /* Native-aspect scaled mode taller than 16:10 keeps full-panel scaling. */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1248u, 3024u, 1964u,
+              ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK &&
+          dst.y == 0u && dst.height == 1964u,
+          "1920x1248 native-aspect fills full panel");
+    /* Non-notched panel keeps symmetric vertical centering. */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1080u, 2560u, 1600u,
+              ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 80u && dst.width == 2560u && dst.height == 1440u,
+          "1920x1080 centered on non-notched 2560x1600");
+    /* Stretched stays below notch for 16:10/16:9 notchless modes, while filling
+     * full panel for native-aspect (notch-included) modes and non-notched panels. */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1200u, 3024u, 1964u,
+              ASI_DISP_SCALING_STRETCHED, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 74u && dst.width == 3024u && dst.height == 1890u,
+          "1920x1200 stretched stays below notch");
+    check(asi_disp_compute_scaled_dst_rect(2560u, 1600u, 3024u, 1964u,
+              ASI_DISP_SCALING_STRETCHED, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 74u && dst.width == 3024u && dst.height == 1890u,
+          "2560x1600 stretched stays below notch");
+    check(asi_disp_compute_scaled_dst_rect(2048u, 1280u, 3024u, 1964u,
+              ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 74u && dst.width == 3024u && dst.height == 1890u,
+          "2048x1280 aspect-preserved below notch");
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1248u, 3024u, 1964u,
+              ASI_DISP_SCALING_STRETCHED, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 0u && dst.width == 3024u && dst.height == 1964u,
+          "native-aspect stretched fills full panel including notch");
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1080u, 2560u, 1600u,
+              ASI_DISP_SCALING_STRETCHED, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 0u && dst.width == 2560u && dst.height == 1600u,
+          "non-notched panel stretched fills full panel");
+    /* Centered 1:1 centers inside the below-notch area on a notched panel:
+     * y = 74 + (1890 - 1200) / 2 = 419. */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1200u, 3024u, 1964u,
+              ASI_DISP_SCALING_CENTERED, &dst) == ASI_DISP_OK &&
+          dst.x == 552u && dst.y == 419u && dst.width == 1920u && dst.height == 1200u,
+          "centered 1:1 rect below notch");
+    /* >4x upscale rejected. */
+    check(asi_disp_compute_scaled_dst_rect(640u, 400u, 3024u, 1964u,
+              ASI_DISP_SCALING_STRETCHED, &dst) == ASI_DISP_ERR_RANGE,
+          "rejects >4x upscale");
+
+    /* Cursor affine scaling maps logical cursor into primary dst rect. */
+    {
+        struct asi_disp_rect cur_src = { 960u, 600u, 64u, 64u };
+        check(asi_disp_compute_scaled_dst_rect(1920u, 1200u, 3024u, 1964u,
+                  ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK,
+              "primary dst for cursor test");
+        check(asi_disp_scale_cursor_rect(1920u, 1200u, &dst, &cur_src, &cur) ==
+                  ASI_DISP_OK &&
+              cur.x == 1512u && cur.y == 1019u &&
+              cur.width == 101u && cur.height == 101u,
+              "scaled cursor rect at center below notch");
+    }
 }
 
 int main(void)
@@ -246,6 +409,7 @@ int main(void)
     test_timing_validation();
     test_fps_16_16();
     test_fb_validate();
+    test_scaled_modes_and_rects();
     printf("apple-display-mode: OK\n");
     return 0;
 }

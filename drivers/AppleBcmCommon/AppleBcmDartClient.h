@@ -82,6 +82,17 @@
 
 #define APPLE_BCM_DART_POOL_TAG 'DmcB' /* "BcmD" */
 
+#define APPLE_BCM_DART_T8020_APCIE0_PA 0x0000000681008000ULL
+#define APPLE_BCM_DART_T6000_APCIE0_PA 0x0000000581008000ULL
+#define APPLE_BCM_DART_APCIE0_SIZE 0x4000u
+#define APPLE_T8103_DART_WIFI_SID 0u
+#define APPLE_T6000_DART_WIFI_SID 1u
+
+typedef enum _APPLE_BCM_DART_BYPASS_PTE_FORMAT {
+    APPLE_BCM_DART_BYPASS_PTE_T8020 = 0,
+    APPLE_BCM_DART_BYPASS_PTE_T6000 = 1,
+} APPLE_BCM_DART_BYPASS_PTE_FORMAT;
+
 /*
  * The control code both clients issue, published here rather than hidden in
  * the .c so a caller can persist the value ITS OWN BINARY computes next to the
@@ -111,6 +122,11 @@ typedef struct _APPLE_BCM_DART_ARENA {
     SIZE_T Offset;   /* sub-allocation bump pointer */
     BOOLEAN Mapped;
     MEMORY_CACHING_TYPE CacheType;
+    /* Direct DART mapping state (used when BypassMode is active). */
+    PVOID DirectDartMmio;
+    PVOID DirectDartPtBase;
+    uint32_t DirectDartSid;
+    BOOLEAN DirectDartActive;
 } APPLE_BCM_DART_ARENA, *PAPPLE_BCM_DART_ARENA;
 
 typedef struct _APPLE_BCM_DART_CLIENT {
@@ -121,6 +137,7 @@ typedef struct _APPLE_BCM_DART_CLIENT {
 
     BOOLEAN TargetOpen;
     BOOLEAN Acquired;
+    BOOLEAN BypassMode;
     /*
      * Set by ClientClose iff the provider CONFIRMED the RELEASE (a reply was
      * received and its core_status was OK). ArenaDestroy's free decision
@@ -131,6 +148,9 @@ typedef struct _APPLE_BCM_DART_CLIENT {
     BOOLEAN ReleaseConfirmed;
     uint64_t Token;
     uint32_t Rid;
+    uint64_t BypassDartBase;
+    uint32_t BypassSid;
+    uint32_t BypassPteFormat;
 
     /* Geometry learned from the provider -- never compiled in. */
     uint64_t PartitionBase;
@@ -183,6 +203,10 @@ typedef struct _APPLE_BCM_DART_CLIENT {
 NTSTATUS AppleBcmDartClientOpen(WDFDEVICE Device,
                                 PAPPLE_BCM_DART_CLIENT Client,
                                 PCSTR LogPrefix);
+
+VOID AppleBcmDartClientSetBypassTarget(PAPPLE_BCM_DART_CLIENT Client,
+                                       uint64_t DartBase, uint32_t Sid,
+                                       uint32_t PteFormat);
 
 /*
  * Acquire this function's client slot and learn its usable IOVA partition.

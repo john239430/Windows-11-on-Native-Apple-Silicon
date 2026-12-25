@@ -6,7 +6,7 @@
 static int used_get(const struct ntasi_dart_handoff_runtime *runtime,
                     size_t page)
 {
-    return (runtime->used[page / 8u] >> (page % 8u)) & 1u;
+    return (int)(((unsigned)runtime->used[page / 8u] >> (page % 8u)) & 1u);
 }
 
 static void used_set(struct ntasi_dart_handoff_runtime *runtime, size_t page,
@@ -69,9 +69,16 @@ static void reset_table_identity(struct ntasi_dart_handoff_runtime *runtime,
                   &table->root_number, &table->root_index);
 }
 
+static const struct ntasi_dart_params *handoff_params(
+    const struct ntasi_dart_handoff_runtime *runtime)
+{
+    return runtime->params != NULL ? runtime->params : &ntasi_dart_params_t8110;
+}
+
 static int allocate_table(struct ntasi_dart_handoff_runtime *runtime,
                           size_t window)
 {
+    const struct ntasi_dart_params *params = handoff_params(runtime);
     struct ntasi_dart_handoff_table *table = &runtime->tables[window];
     uint64_t encoded;
     int status;
@@ -92,8 +99,8 @@ static int allocate_table(struct ntasi_dart_handoff_runtime *runtime,
         reset_table_identity(runtime, window);
         return NTASI_DART_HANDOFF_ERR_ALIGN;
     }
-    status = ntasi_dart_pte_encode(&ntasi_dart_params_t8110,
-                                   table->physical_address, 0, &encoded);
+    status = ntasi_dart_pte_encode(params, table->physical_address, 0,
+                                   &encoded);
     if (status != NTASI_DART_OK) {
         runtime->ops.release_table(runtime->opaque, table->cpu_address,
                                    table->physical_address);
@@ -103,8 +110,7 @@ static int allocate_table(struct ntasi_dart_handoff_runtime *runtime,
     slot_for_iova(runtime->iova_base +
                       (uint64_t)window * NTASI_DART_HANDOFF_WINDOW_SIZE,
                   &table->root_number, &table->root_index);
-    table->root_entry = (encoded & ntasi_dart_params_t8110.offset_mask) |
-                        NTASI_DART_PTE_VALID;
+    table->root_entry = (encoded & params->offset_mask) | NTASI_DART_PTE_VALID;
     memset(table->cpu_address, 0, NTASI_DART_PAGE_SIZE);
     table->owned = 1;
     return NTASI_DART_HANDOFF_OK;
@@ -134,11 +140,12 @@ static int all_pages_free(const struct ntasi_dart_handoff_runtime *runtime)
     return 1;
 }
 
-int ntasi_dart_handoff_init(
+int ntasi_dart_handoff_init_with_params(
     struct ntasi_dart_handoff_runtime *runtime,
     uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT],
     uint64_t iova_base, uint64_t length,
-    const struct ntasi_dart_handoff_ops *ops, void *opaque)
+    const struct ntasi_dart_handoff_ops *ops, void *opaque,
+    const struct ntasi_dart_params *params)
 {
     uint64_t end;
     size_t index;
@@ -148,6 +155,9 @@ int ntasi_dart_handoff_init(
         ops->publish_barrier == NULL || ops->invalidate == NULL ||
         length == 0) {
         return NTASI_DART_HANDOFF_ERR_ARGUMENT;
+    }
+    if (params == NULL) {
+        params = &ntasi_dart_params_t8110;
     }
     if (((iova_base | length) &
          (NTASI_DART_HANDOFF_WINDOW_SIZE - 1u)) != 0) {
@@ -162,10 +172,15 @@ int ntasi_dart_handoff_init(
     if (end <= iova_base) {
         return NTASI_DART_HANDOFF_ERR_RANGE;
     }
+    /* T8020 DART has a 32-bit input address space (4 GiB = 128 L1 slots). */
+    if (params == &ntasi_dart_params_t8020 && end > (UINT64_C(1) << 32)) {
+        return NTASI_DART_HANDOFF_ERR_RANGE;
+    }
 
     memset(runtime, 0, sizeof(*runtime));
     runtime->ops = *ops;
     runtime->opaque = opaque;
+    runtime->params = params;
     runtime->iova_base = iova_base;
     runtime->window_count = (uint8_t)(length /
                                       NTASI_DART_HANDOFF_WINDOW_SIZE);
@@ -199,6 +214,17 @@ int ntasi_dart_handoff_init(
     }
     runtime->initialized = 1;
     return NTASI_DART_HANDOFF_OK;
+}
+
+int ntasi_dart_handoff_init(
+    struct ntasi_dart_handoff_runtime *runtime,
+    uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT],
+    uint64_t iova_base, uint64_t length,
+    const struct ntasi_dart_handoff_ops *ops, void *opaque)
+{
+    return ntasi_dart_handoff_init_with_params(
+        runtime, roots, iova_base, length, ops, opaque,
+        &ntasi_dart_params_t8110);
 }
 
 int ntasi_dart_handoff_range_available(
@@ -296,6 +322,8 @@ static int map_pages_internal(
     size_t index;
     uint8_t newly_allocated[NTASI_DART_HANDOFF_MAX_WINDOWS] = {0};
 
+    const struct ntasi_dart_params *params;
+
     if (runtime == NULL || physical_pages == NULL || iova == NULL ||
         page_count == 0) {
         return NTASI_DART_HANDOFF_ERR_ARGUMENT;
@@ -306,10 +334,10 @@ static int map_pages_internal(
     if (page_count > runtime->page_count) {
         return NTASI_DART_HANDOFF_ERR_CAPACITY;
     }
+    params = handoff_params(runtime);
     for (index = 0; index < page_count; index++) {
         uint64_t ignored;
-        int status = ntasi_dart_pte_encode(&ntasi_dart_params_t8110,
-                                           physical_pages[index], 0,
+        int status = ntasi_dart_pte_encode(params, physical_pages[index], 0,
                                            &ignored);
         if (status != NTASI_DART_OK) {
             return status == NTASI_DART_ERR_ALIGN
@@ -393,8 +421,7 @@ static int map_pages_internal(
         size_t window = page / NTASI_DART_HANDOFF_TABLE_ENTRIES;
         size_t leaf = page % NTASI_DART_HANDOFF_TABLE_ENTRIES;
         uint64_t pte;
-        (void)ntasi_dart_pte_encode(&ntasi_dart_params_t8110,
-                                    physical_pages[index], 0, &pte);
+        (void)ntasi_dart_pte_encode(params, physical_pages[index], 0, &pte);
         runtime->tables[window].cpu_address[leaf] = pte;
         used_set(runtime, page, 1);
     }
@@ -534,5 +561,80 @@ int ntasi_dart_handoff_detach(struct ntasi_dart_handoff_runtime *runtime)
         }
     }
     memset(runtime, 0, sizeof(*runtime));
+    return NTASI_DART_HANDOFF_OK;
+}
+
+int ntasi_dart_handoff_rebase(
+    struct ntasi_dart_handoff_runtime *runtime,
+    uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT])
+{
+    size_t index;
+
+    if (runtime == NULL || roots == NULL) {
+        return NTASI_DART_HANDOFF_ERR_ARGUMENT;
+    }
+    if (runtime->initialized == 0) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    for (index = 0; index < NTASI_DART_HANDOFF_ROOT_COUNT; index++) {
+        if (roots[index] == NULL ||
+            ((uintptr_t)roots[index] & (sizeof(uint64_t) - 1u)) != 0) {
+            return NTASI_DART_HANDOFF_ERR_ALIGN;
+        }
+    }
+    for (index = 0; index < runtime->window_count; index++) {
+        const struct ntasi_dart_handoff_table *table =
+            &runtime->tables[index];
+        uint64_t entry;
+
+        if (table->owned == 0) {
+            continue;
+        }
+        entry = roots[table->root_number][table->root_index];
+        if (entry != 0 && entry != table->root_entry) {
+            return NTASI_DART_HANDOFF_ERR_STATE;
+        }
+    }
+    for (index = 0; index < NTASI_DART_HANDOFF_ROOT_COUNT; index++) {
+        runtime->roots[index] = roots[index];
+    }
+    return NTASI_DART_HANDOFF_OK;
+}
+
+int ntasi_dart_handoff_republish(
+    struct ntasi_dart_handoff_runtime *runtime, size_t window)
+{
+    struct ntasi_dart_handoff_table *table;
+    uint64_t *entry;
+
+    if (runtime == NULL) {
+        return NTASI_DART_HANDOFF_ERR_ARGUMENT;
+    }
+    if (runtime->initialized == 0) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    if (window >= runtime->window_count) {
+        return NTASI_DART_HANDOFF_ERR_RANGE;
+    }
+    table = &runtime->tables[window];
+    if (table->owned == 0) {
+        return NTASI_DART_HANDOFF_OK;
+    }
+    entry = &runtime->roots[table->root_number][table->root_index];
+    if (*entry != 0 && *entry != table->root_entry) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    if (*entry == 0) {
+        /* The leaves were written before the hibernation image was; order
+         * them ahead of the root entry all the same. */
+        runtime->ops.publish_barrier(runtime->opaque);
+        *entry = table->root_entry;
+        runtime->ops.publish_barrier(runtime->opaque);
+    }
+    if (runtime->ops.invalidate(runtime->opaque) != 0) {
+        runtime->faulted = 1;
+        return NTASI_DART_HANDOFF_ERR_INVALIDATE;
+    }
+    runtime->faulted = 0;
     return NTASI_DART_HANDOFF_OK;
 }

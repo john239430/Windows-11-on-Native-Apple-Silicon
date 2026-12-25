@@ -250,6 +250,8 @@ int agxw_create_allocation_plan(
         (allocation->flags & AGXW_ALLOC_SHAREABLE) != 0u ? 1u : 0u;
     plan.primary =
         (allocation->flags & AGXW_ALLOC_PRIMARY) != 0u ? 1u : 0u;
+    plan.explicit_cpu_sync =
+        (allocation->flags & AGXW_ALLOC_EXPLICIT_CPU_SYNC) != 0u ? 1u : 0u;
     plan.direct_scanout =
         (allocation->flags & AGXW_ALLOC_DIRECT_SCANOUT) != 0u ? 1u : 0u;
 #if AGXW_ENABLE_SCANOUT_ADOPTION

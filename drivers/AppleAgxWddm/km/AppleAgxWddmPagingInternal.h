@@ -71,6 +71,8 @@ C_ASSERT(sizeof(struct agxw_paging_dma_token) == AGXW_PAGING_DMA_TOKEN_SIZE);
 /* The portable contract owns the complete 64-KiB Honeykrisp zero anchor.
  * Keep the VA-interlock triage census on that same span. */
 #define AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE 185u
+#define AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE 187u
+#define AGXW_PAGING_DISPLAY_REMOVAL_WAIT_MS 1000u
 /* Part 4: a request past a class A bound whose GPU off was not confirmed
  * (nothing applied; the request fails). Boot 2 (item 21): 198, no longer
  * 197, which core/agxw_paging.h gives AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT
@@ -102,6 +104,7 @@ typedef struct _AGXW_PAGE_TABLE_TWIN_RECORD {
     PVOID CpuAddress;
     PHYSICAL_ADDRESS PhysicalAddress;
     ULONG State;
+    PAGXW_PAGE_TABLE_SHADOW OwnerShadow;
 } AGXW_PAGE_TABLE_TWIN_RECORD, *PAGXW_PAGE_TABLE_TWIN_RECORD;
 
 typedef struct _AGXW_PAGE_TABLE_TWIN_SLAB {
@@ -251,11 +254,28 @@ _Static_assert(PAGE_SIZE == AGXW_WDDM_PAGE_SIZE,
 #define AGXW_TWIN_BUILD_ALL_PARTS (UINT64_C(0xf) << 60)
 
 #define AGXW_PAGING_OWNER_WAIT_MS 11000u
+#define AGXW_PAGING_AGX3_RENDER_WAIT_MS 31000u
+#define AGXW_PAGING_LONG_COMPUTE_WAIT_MS 61000u
 #define AGXW_PAGING_OWNER_POLL_MS 10u
 
+static __inline ULONGLONG AgxwPagingOwnerWait100nsLocked(PAGXW_ADAPTER Adapter)
+{
+    if (AgxwUsesAgx3Backend(Adapter)) {
+        if (AgxwG17RenderHasLongComputeLocked(Adapter))
+            return (ULONGLONG)AGXW_PAGING_LONG_COMPUTE_WAIT_MS * 10000u;
+        return (ULONGLONG)AGXW_PAGING_AGX3_RENDER_WAIT_MS * 10000u;
+    }
+    return (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
+}
+
 /* Internal cross-TU paging prototypes */
+#define AGXW_SHADOW_REVOKE_BATCH_CAP 64u
+
 VOID AgxwCopyMarkSetLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
 VOID AgxwCopyMarkClearLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
+VOID AgxwDirectWbMarksResetLocked(PAGXW_PAGE_TABLE_SHADOW Twin);
+VOID AgxwDirectWbMarkSetLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
+VOID AgxwDirectWbMarkClearLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
 uint64_t AgxwUatEntryFrame(uint64_t Entry);
 uint64_t AgxwFrameBloomBit(uint64_t Frame);
 BOOLEAN AgxwFindPageTableShadowByCanonicalPhysicalLocked(
@@ -315,6 +335,9 @@ BOOLEAN AgxwPagingGpuDeadLocked(PAGXW_ADAPTER Adapter);
 VOID AgxwPagingChangeEndLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind, ULONG Changed, UINT Operation,
     UINT Level, uint64_t Va);
+VOID AgxwFlushPublishedUserUatProcessLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE Process);
 NTSTATUS AgxwPagingWalkedIdleWaitLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld);
 NTSTATUS AgxwApertureRequestLocked(

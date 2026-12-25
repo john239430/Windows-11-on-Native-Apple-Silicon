@@ -35,6 +35,9 @@
     <ClCompile Include="AppleCentauriWifi.c" />
     <ClCompile Include="..\AppleCentauriCommon\Centauri.c" />
     <ClInclude Include="..\AppleCentauriCommon\Centauri.h" />
+    <ClCompile Include="..\AppleWifiCommon\WifiCountry.c" />
+    <ClInclude Include="..\AppleWifiCommon\WifiCountry.h" />
+    <ClInclude Include="..\AppleWifiCommon\WifiCountryWin.h" />
     <ClCompile Include="CentauriWifiRadio.c" />
     <ClInclude Include="CentauriWifi.h" />
     <ClInclude Include="CentauriWifiIoctl.h" />

@@ -279,8 +279,11 @@ class AicHalHardwareContractTests(unittest.TestCase):
             "\nstatic VOID NtasiResetForwardingState", rearm_start
         )
         cls.rearm_pending = cls.source[rearm_start:rearm_end]
+        priority_drop_start = cls.source.index("\nNtasiOnRunningPriorityDrop(")
+        priority_drop_end = cls.source.index("\n}\n", priority_drop_start)
+        cls.running_priority_drop = cls.source[priority_drop_start:priority_drop_end]
         cls.queue_ipi = function_body(
-            cls.source, "NtasiQueueFastIpi", "NtasiPopPendingIpiClass"
+            cls.source, "NtasiQueueFastIpi", "NtasiPopPendingIpiClassAbovePriority"
         )
         cls.queue_local = function_body(
             cls.source, "NtasiQueueLocalRequest", "NtasiPopPendingLocalRequest"
@@ -742,7 +745,16 @@ class AicHalHardwareContractTests(unittest.TestCase):
         commit = forward_path.index("NtasiCommitFastIpiTransport")
         rearm = forward_path.index("NtasiRearmPendingWork")
         self.assertLess(commit, rearm)
-        self.assertIn("NtasiRearmPendingWork(Context, Cpu)", self.eoi)
+        forwarded_token = forward_path.index("Context->ActiveDepth[Cpu] = Depth + 1")
+        commit = forward_path.index("NtasiCommitFastIpiTransport", forwarded_token)
+        rearm = forward_path.index("NtasiRearmPendingWork", forwarded_token)
+        self.assertLess(commit, rearm)
+
+        hardware_eoi = self.eoi[self.eoi.index("FlatIrq = Active->flat_irq;"):]
+        retire = hardware_eoi.index("NtasiRemoveActiveEvent")
+        recheck = hardware_eoi.index("NtasiOnRunningPriorityDrop")
+        self.assertLess(retire, recheck)
+        self.assertIn("NtasiRearmPendingWork(Context, Cpu)", self.running_priority_drop)
 
     def test_ipi_rendezvous_preempts_forwarded_device_work(self):
         regressed = FastIpiArbitrationModel()
@@ -765,7 +777,7 @@ class AicHalHardwareContractTests(unittest.TestCase):
             "if (Result.flat_irq == NTASI_AIC_LINE_TIMER_VIRT", ipi_begin
         )
         ipi_path = self.accept[ipi_begin:ipi_end]
-        pop_ipi = ipi_path.index("NtasiPopPendingIpiClass")
+        pop_ipi = ipi_path.index("NtasiPopPendingIpiClassAbovePriority")
         pop_forward = ipi_path.index("NtasiPopForwardedLine")
         self.assertLess(pop_ipi, pop_forward)
 

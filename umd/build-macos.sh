@@ -107,6 +107,7 @@ python3 "$port/tools/staticize-wdk-c-constants.py" \
 # 3. Compile.
 # ---------------------------------------------------------------------------
 cflags=(
+    "-ffile-prefix-map=$project_dir=."
     -std=c11
     -O2
     -fno-strict-aliasing
@@ -243,11 +244,11 @@ done
 # ---------------------------------------------------------------------------
 triton_sources=(
     "$project_dir/drivers/AppleAgxWddm/core/agxw_contract.c"
-    "$port/vendor/triton/tritonDDI.c"
+    "$port/compat/tritonDDI.c"
     "$port/vendor/triton/tritonVideo.c"
     "$port/vendor/triton/tritonState.c"
     "$port/vendor/triton/tritonView.c"
-    "$port/vendor/triton/tritonQuery.c"
+    "$port/compat/tritonQuery.c"
     "$port/vendor/triton/tritonShader.c"
     "$port/vendor/triton/tritonDxbc.c"
     "$port/compat/tritonResource.c"

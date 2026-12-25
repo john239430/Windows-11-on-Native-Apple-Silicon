@@ -186,12 +186,18 @@ typedef struct _TELEMETRY_SNAPSHOT {
     float PowerSysW; /* PSTR */
     float PowerDcW;  /* PDTR */
 
-    BOOL  HasFan;    /* FNum >= 1 (MacBook Pro J804 M6) */
+    BOOL  HasFan;    /* FNum >= 1 (MacBook Pro J516c / J804 / J414s) */
+    UINT8 FanCount;  /* 1 or 2 */
     float FanRpm;    /* F0Ac */
     float FanTarget; /* F0Tg */
     float FanMin;    /* F0Mn */
     float FanMax;    /* F0Mx */
-    UINT8 FanMode;   /* F0Md: 0=Auto, 1=Manual */
+    UINT8 FanMode;   /* F0Md: 0=Auto, 1=Manual, 3=System */
+    float Fan1Rpm;   /* F1Ac (dual-fan systems) */
+    float Fan1Target;/* F1Tg */
+    float Fan1Min;   /* F1Mn */
+    float Fan1Max;   /* F1Mx */
+    UINT8 Fan1Mode;  /* F1Md */
 
     BOOL  ChargeLimOk;
     UINT8 ChargeLim80; /* CHWA: 1=80%, 0=100% */
@@ -717,17 +723,17 @@ SyncMtpControls(void)
 static void
 PollTelemetry(void)
 {
-    static const char *const kPcoreKeys[] = { "TVDP", "Tp05", "Tp00" };
-    static const char *const kEcoreKeys[] = { "TVDE", "Te07", "Te04" };
-    static const char *const kGpuKeys[]   = { "TVDG", "Tg07", "Tg04" };
-    static const char *const kAgxKeys[]   = { "Ta0O", "Ta00" };
+    static const char *const kPcoreKeys[] = { "TVDP", "Tp0b", "Tp05", "Tp00" };
+    static const char *const kEcoreKeys[] = { "TVDE", "Te05", "Te07", "Te04" };
+    static const char *const kGpuKeys[]   = { "TVDG", "Tg07", "Tg04", "Tf34" };
+    static const char *const kAgxKeys[]   = { "Ta0O", "Ta00", "Tf04" };
     static const char *const kSkinLKeys[] = { "TVS0", "Ts0P" };
     static const char *const kSkinRKeys[] = { "TVS1", "Ts1P" };
     static const char *const kSsdKeys[]   = { "TH0x", "TH0A", "TH0T" };
     SYSTEM_POWER_STATUS sps;
     DWORD ret = 0;
     UINT32 kVal = 0, kMax = 255u;
-    UINT8 fnum = 0, fmode = 0, chwa = 0;
+    UINT8 fnum = 0, fmode = 0, f1mode = 0, chwa = 0;
 
     gSnap.KblOk = KblGet(&kVal, &kMax);
     if (gSnap.KblOk) {
@@ -741,12 +747,16 @@ PollTelemetry(void)
         }
     }
 
-    gSnap.SmcOk = SmcReadFloat("TVD0", &gSnap.TDie);
+    {
+        static const char *kDieKeys[4] = { "TVD0", "Tf04", "Tp0b", "Tp01" };
+        gSnap.SmcOk = SmcReadFloatAny(kDieKeys, 4, &gSnap.TDie);
+    }
     if (gSnap.SmcOk) {
-        (void)SmcReadFloatAny(kPcoreKeys, 3, &gSnap.TPcore);
-        (void)SmcReadFloatAny(kEcoreKeys, 3, &gSnap.TEcore);
-        (void)SmcReadFloatAny(kGpuKeys,   3, &gSnap.TGpu);
-        (void)SmcReadFloatAny(kAgxKeys,   2, &gSnap.TAgx);
+        (void)SmcReadFloatAny(kPcoreKeys, 4, &gSnap.TPcore);
+        (void)SmcReadFloatAny(kEcoreKeys, 4, &gSnap.TEcore);
+        if (!SmcReadFloatAny(kGpuKeys, 3, &gSnap.TGpu) || gSnap.TGpu < 1.0f)
+            (void)SmcReadFloat("Tf34", &gSnap.TGpu);
+        (void)SmcReadFloatAny(kAgxKeys,   3, &gSnap.TAgx);
         (void)SmcReadFloatAny(kSkinLKeys, 2, &gSnap.TSkinL);
         (void)SmcReadFloatAny(kSkinRKeys, 2, &gSnap.TSkinR);
         (void)SmcReadFloat("TB0T", &gSnap.TBatt);
@@ -756,12 +766,21 @@ PollTelemetry(void)
 
         if (SmcReadU8("FNum", &fnum) && fnum >= 1u) {
             gSnap.HasFan = TRUE;
+            gSnap.FanCount = (fnum > 2u) ? 2u : fnum;
             (void)SmcReadFloat("F0Ac", &gSnap.FanRpm);
             (void)SmcReadFloat("F0Tg", &gSnap.FanTarget);
             (void)SmcReadFloat("F0Mn", &gSnap.FanMin);
             (void)SmcReadFloat("F0Mx", &gSnap.FanMax);
             if (SmcReadU8("F0Md", &fmode))
                 gSnap.FanMode = fmode;
+            if (gSnap.FanCount >= 2u) {
+                (void)SmcReadFloat("F1Ac", &gSnap.Fan1Rpm);
+                (void)SmcReadFloat("F1Tg", &gSnap.Fan1Target);
+                (void)SmcReadFloat("F1Mn", &gSnap.Fan1Min);
+                (void)SmcReadFloat("F1Mx", &gSnap.Fan1Max);
+                if (SmcReadU8("F1Md", &f1mode))
+                    gSnap.Fan1Mode = f1mode;
+            }
         }
         if (SmcReadU8("CHWA", &chwa)) {
             gSnap.ChargeLimOk = TRUE;
@@ -814,8 +833,13 @@ PollTelemetry(void)
 
     if (gTrayAdded) {
         if (gSnap.SmcOk && gSnap.HasFan) {
-            swprintf(gNid.szTip, 128, L"Aurora Control M6 | Die %.1f\x00B0C | Fan %.0f RPM | %.1fW",
-                     gSnap.TDie, gSnap.FanRpm, gSnap.PowerSysW);
+            if (gSnap.FanCount >= 2u) {
+                swprintf(gNid.szTip, 128, L"Aurora Control | Die %.1f\x00B0C | Fans %.0f/%.0f RPM | %.1fW",
+                         gSnap.TDie, gSnap.FanRpm, gSnap.Fan1Rpm, gSnap.PowerSysW);
+            } else {
+                swprintf(gNid.szTip, 128, L"Aurora Control | Die %.1f\x00B0C | Fan %.0f RPM | %.1fW",
+                         gSnap.TDie, gSnap.FanRpm, gSnap.PowerSysW);
+            }
         } else if (gSnap.SmcOk) {
             swprintf(gNid.szTip, 128, L"Aurora Control | Die %.1f\x00B0C | %.1fW | KBL %u%%",
                      gSnap.TDie, gSnap.PowerSysW,
@@ -981,10 +1005,18 @@ PaintWindow(HWND hwnd, HDC hdc)
             RECT r2 = { pad + 16, 472, pad + 320, 500 };
             SelectObject(hdc, gFontBody);
             if (gSnap.HasFan) {
-                swprintf(buf, 160, L"Fan: %.0f RPM  (Target: %.0f RPM  |  Mode: %ls  |  Range %.0f-%.0f)",
-                         gSnap.FanRpm, gSnap.FanTarget,
-                         gSnap.FanMode ? L"Manual" : L"SMC Auto",
-                         gSnap.FanMin, gSnap.FanMax);
+                const wchar_t *modeStr = (gSnap.FanMode == 1u) ? L"Manual/Curve" : L"SMC Auto";
+                if (gSnap.FanCount >= 2u) {
+                    swprintf(buf, 160, L"Fans: %.0f / %.0f RPM  (Target: %.0f / %.0f  |  %ls)",
+                             gSnap.FanRpm, gSnap.Fan1Rpm,
+                             gSnap.FanTarget, gSnap.Fan1Target,
+                             modeStr);
+                } else {
+                    swprintf(buf, 160, L"Fan: %.0f RPM  (Target: %.0f RPM  |  Mode: %ls  |  Range %.0f-%.0f)",
+                             gSnap.FanRpm, gSnap.FanTarget,
+                             modeStr,
+                             gSnap.FanMin, gSnap.FanMax);
+                }
                 SetTextColor(hdc, CLR_TEXT);
             } else {
                 wcscpy(buf, L"Fan: Hardware fan not present (fanless system)");
@@ -1384,31 +1416,47 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 ApplyMtpUpdate(&next);
             }
             return 0;
-        case ID_BTN_FAN_AUTO:
-            (void)SmcSetFanAuto(0u);
+        case ID_BTN_FAN_AUTO: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
+            for (UINT32 fi = 0u; fi < n; fi++)
+                (void)SmcSetFanAuto(fi);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
-        case ID_BTN_FAN_2500:
-            (void)SmcSetFanTarget(0u, 2500.0f);
+        }
+        case ID_BTN_FAN_2500: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
+            for (UINT32 fi = 0u; fi < n; fi++)
+                (void)SmcSetFanTarget(fi, 2500.0f);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
-        case ID_BTN_FAN_4000:
-            (void)SmcSetFanTarget(0u, 4000.0f);
+        }
+        case ID_BTN_FAN_4000: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
+            for (UINT32 fi = 0u; fi < n; fi++)
+                (void)SmcSetFanTarget(fi, 4000.0f);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
-        case ID_BTN_FAN_6000:
-            (void)SmcSetFanTarget(0u, 6000.0f);
+        }
+        case ID_BTN_FAN_6000: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
+            for (UINT32 fi = 0u; fi < n; fi++)
+                (void)SmcSetFanTarget(fi, 6000.0f);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
-        case ID_BTN_FAN_MAX:
+        }
+        case ID_BTN_FAN_MAX: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
             (void)SmcSetFanTarget(0u, gSnap.FanMax > 2000.0f ? gSnap.FanMax : 8250.0f);
+            if (n >= 2u)
+                (void)SmcSetFanTarget(1u, gSnap.Fan1Max > 2000.0f ? gSnap.Fan1Max : 8250.0f);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
+        }
         case ID_BTN_CHG_80:
             (void)SmcSetChargeLimit(80u);
             PollTelemetry();

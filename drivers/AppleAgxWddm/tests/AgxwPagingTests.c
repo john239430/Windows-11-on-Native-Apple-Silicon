@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "agxw_paging.h"
+#include "agxw_direct_wb_marks.h"
 
 static int g_checks;
 
@@ -1035,9 +1036,24 @@ struct ap_slot {
     uint64_t pages;
     uint64_t alloc_page_offset;
     uint64_t dummy_page;
+    uint64_t device; /* the device the MAP named */
+    uint64_t stamp;  /* the allocation's never-reused number */
+    uint64_t first_page; /* the physical page the range starts at */
     uint32_t tag; /* the allocation handle; 0 for none */
+    uint32_t flags;
     uint8_t in_use;
     uint8_t dummy;
+};
+/* One MAP_APERTURE_SEGMENT request. */
+struct ap_request {
+    uint64_t offset;
+    uint64_t pages;
+    uint64_t alloc; /* the MDL offset: the allocation page the range starts at */
+    uint64_t device;
+    uint64_t stamp;
+    uint64_t first_page;
+    uint32_t tag;
+    uint32_t flags;
 };
 struct ap_ledger {
     struct ap_slot s[AP_CAP];
@@ -1051,7 +1067,7 @@ static void ap_read(void *context, uint32_t index, struct agxw_aperture_entry *o
 
     out->offset = l->s[index].offset;
     out->pages = l->s[index].pages;
-    out->owner_device = 0u;
+    out->owner_device = l->s[index].device;
     out->owner_allocation = l->s[index].tag;
     out->dummy_page = l->s[index].dummy_page;
     out->in_use = l->s[index].in_use;
@@ -1099,22 +1115,42 @@ static void ap_ops(struct ap_ledger *l, struct agxw_aperture_ledger_ops *ops)
     ops->release = ap_release;
 }
 
-/* AgxwMapApertureSegment's sequence: 1 mapped, 2 exact replay (no change),
- * 0 refused (no change). `alloc` is the MDL offset (the allocation page the
- * range starts at). */
-static int ap_map_at(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint32_t tag,
-                     uint64_t alloc)
+/* AgxwMapApertureSegment's sequence: 1 mapped, 2 exact replay (at most the
+ * owner changes), 0 refused (no change; *differs says what kept it from
+ * being a replay, when the one overlap was live). */
+static int ap_map_request(struct ap_ledger *l, const struct ap_request *r, uint32_t *differs)
 {
+    const uint64_t offset = r->offset, pages = r->pages;
     struct agxw_aperture_ledger_ops ops;
     struct agxw_aperture_map_plan plan;
     struct ap_slot *s;
     int result;
 
     ap_ops(l, &ops);
+    *differs = 0u;
     result = agxw_aperture_map_plan(&ops, offset, pages, &plan);
     if (result == AGXW_APERTURE_MAP_REPLAY) {
+        struct agxw_aperture_identity entry, request;
+
         s = &l->s[plan.live_index];
-        return s->offset == offset && s->pages == pages && s->tag == tag ? 2 : 0;
+        entry.offset = s->offset;
+        entry.pages = s->pages;
+        entry.device = s->device;
+        entry.allocation = s->tag;
+        entry.stamp = s->stamp;
+        entry.flags = s->flags;
+        request.offset = offset;
+        request.pages = pages;
+        request.device = r->device;
+        request.allocation = r->tag;
+        request.stamp = r->stamp;
+        request.flags = r->flags;
+        *differs = agxw_aperture_replay_differs(&entry, &request,
+                                                s->first_page == r->first_page);
+        if (*differs != 0u)
+            return 0;
+        s->device = r->device;
+        return 2;
     }
     if (result != AGXW_APERTURE_MAP_OK)
         return 0;
@@ -1125,10 +1161,30 @@ static int ap_map_at(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint3
     memset(s, 0, sizeof(*s));
     s->offset = offset;
     s->pages = pages;
-    s->alloc_page_offset = alloc;
-    s->tag = tag;
+    s->alloc_page_offset = r->alloc;
+    s->device = r->device;
+    s->stamp = r->stamp;
+    s->first_page = r->first_page;
+    s->tag = r->tag;
+    s->flags = r->flags;
     s->in_use = 1u;
     return 1;
+}
+
+/* The request of one device whose allocations are never recycled. */
+static int ap_map_at(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint32_t tag,
+                     uint64_t alloc)
+{
+    struct ap_request r;
+    uint32_t differs;
+
+    memset(&r, 0, sizeof(r));
+    r.offset = offset;
+    r.pages = pages;
+    r.alloc = alloc;
+    r.stamp = tag;
+    r.tag = tag;
+    return ap_map_request(l, &r, &differs);
 }
 
 static int ap_map(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint32_t tag)
@@ -1221,7 +1277,9 @@ static int ap_same(const struct ap_ledger *a, const struct ap_ledger *b)
     for (uint32_t i = 0u; i < a->capacity; i++)
         if (a->s[i].in_use != b->s[i].in_use || a->s[i].dummy != b->s[i].dummy ||
             a->s[i].offset != b->s[i].offset || a->s[i].pages != b->s[i].pages ||
-            a->s[i].tag != b->s[i].tag || a->s[i].alloc_page_offset != b->s[i].alloc_page_offset)
+            a->s[i].tag != b->s[i].tag || a->s[i].alloc_page_offset != b->s[i].alloc_page_offset ||
+            a->s[i].device != b->s[i].device || a->s[i].stamp != b->s[i].stamp ||
+            a->s[i].first_page != b->s[i].first_page || a->s[i].flags != b->s[i].flags)
             return 0;
     return 1;
 }
@@ -1300,6 +1358,79 @@ static void ap_case(const char *name, int ok)
         g_ap_failed++;
 }
 
+/* The same mapping sent again. For a shared allocation the request names
+ * whichever device the memory manager determined to be the owner, NULL for
+ * the primary, so only the device may differ; the entry then has that owner
+ * and nothing else about it changes. */
+static void test_aperture_replay_owner(void)
+{
+    static const uint64_t owners[] = { 0xd2u, 0u, 0xd1u };
+    const struct ap_request first = { 10u, 10u, 0u, 0xd1u, 41u, 7000u, 5u, 1u };
+    struct ap_ledger l, before;
+    struct ap_request r;
+    uint32_t differs;
+    int ok;
+
+    ap_init(&l, AP_CAP);
+    ok = ap_map_request(&l, &first, &differs) == 1;
+    for (uint32_t i = 0u; i < sizeof(owners) / sizeof(owners[0]); i++) {
+        before = l;
+        r = first;
+        r.device = owners[i];
+        ok = ok && ap_map_request(&l, &r, &differs) == 2 && differs == 0u && ap_sound(&l) &&
+             l.count == 1u && l.s[0].device == owners[i];
+        before.s[0].device = owners[i];
+        ok = ok && ap_same(&l, &before);
+    }
+    ap_case("replay under another device, or none, is accepted and changes the owner only", ok);
+
+    /* Every other difference is refused unchanged, and named. */
+    ap_init(&l, AP_CAP);
+    ok = ap_map_request(&l, &first, &differs) == 1;
+    before = l;
+    r = first;
+    r.pages = 5u;
+    ok = ok && ap_map_request(&l, &r, &differs) == 0 && differs == AGXW_APERTURE_DIFFERS_RANGE;
+    r = first;
+    r.offset = 12u;
+    ok = ok && ap_map_request(&l, &r, &differs) == 0 && differs == AGXW_APERTURE_DIFFERS_RANGE;
+    r = first;
+    r.tag = 6u;
+    r.stamp = 42u;
+    ok = ok && ap_map_request(&l, &r, &differs) == 0 && differs == AGXW_APERTURE_DIFFERS_ALLOCATION;
+    r = first;
+    r.stamp = 42u; /* a new allocation at a recycled handle */
+    ok = ok && ap_map_request(&l, &r, &differs) == 0 && differs == AGXW_APERTURE_DIFFERS_ALLOCATION;
+    r = first;
+    r.tag = 0u;
+    r.stamp = 0u;
+    ok = ok && ap_map_request(&l, &r, &differs) == 0 && differs == AGXW_APERTURE_DIFFERS_ALLOCATION;
+    r = first;
+    r.flags = 0u;
+    ok = ok && ap_map_request(&l, &r, &differs) == 0 && differs == AGXW_APERTURE_DIFFERS_FLAGS;
+    r = first;
+    r.first_page = 7001u;
+    r.device = 0xd2u;
+    ok = ok && ap_map_request(&l, &r, &differs) == 0 && differs == AGXW_APERTURE_DIFFERS_PAGES &&
+         ap_same(&l, &before);
+    ap_case("replay that differs in anything but the device is refused unchanged", ok);
+
+    /* A named allocation nobody vouches for never matches; an allocationless
+     * mapping (a system page table) replays without one. */
+    ap_init(&l, AP_CAP);
+    r = first;
+    r.stamp = 0u;
+    ok = ap_map_request(&l, &r, &differs) == 1 && ap_map_request(&l, &r, &differs) == 0 &&
+         differs == AGXW_APERTURE_DIFFERS_ALLOCATION;
+    ap_init(&l, AP_CAP);
+    r = first;
+    r.tag = 0u;
+    r.stamp = 0u;
+    r.device = 0u;
+    ok = ok && ap_map_request(&l, &r, &differs) == 1 && ap_map_request(&l, &r, &differs) == 2;
+    ap_case("replay needs the allocation's stamp, or no allocation at all", ok);
+}
+
 static void test_aperture_map_bookkeeping(void)
 {
     struct ap_ledger l, before;
@@ -1368,6 +1499,7 @@ static void test_aperture_map_bookkeeping(void)
     before = l;
     ok = ok && ap_map(&l, 10u, 10u, 1u) == 2 && ap_same(&l, &before);
     ap_case("exact replay of a live map changes nothing", ok);
+    test_aperture_replay_owner();
 
     /* Part of a mapped range unmapped, then remapped: inside the hole it maps;
      * across into a live remnant it is refused. */
@@ -1601,6 +1733,101 @@ static void test_aperture_unmap_bookkeeping(void)
     check(g_ap_failed == 0, "aperture unmap bookkeeping cases");
 }
 
+static void test_direct_wb_marks_overlapping_copy(void)
+{
+    struct agxw_direct_wb_marks tbl;
+    struct agxw_direct_wb_marks dst;
+    uint64_t staged[AGXW_DIRECT_WB_MARK_WORDS];
+    int staged_any;
+    uint32_t i;
+
+    /* Forward overlap within one table: entry 0 is WC (unmarked), entry 1 is WB
+     * (marked). Copying 0..1 -> 1..2 must clear entry 1 and preserve the WB mark
+     * at entry 2 instead of reading entry 1 after it was already cleared. */
+    agxw_direct_wb_marks_reset(&tbl);
+    agxw_direct_wb_mark_set(&tbl, 1u);
+    check(tbl.count == 1u && agxw_direct_wb_mark_test(&tbl, 1u) == 1,
+          "direct-wb initial mark set at index 1");
+
+    staged_any = agxw_direct_wb_marks_stage_copy(&tbl, 0u, 2u, staged);
+    check(staged_any == 1, "direct-wb forward overlap stage sees mark");
+    for (i = 0u; i < 2u; i++) {
+        agxw_direct_wb_marks_apply_staged_entry(
+            &tbl, 1u + i, 1, staged, staged_any, i);
+    }
+    check(agxw_direct_wb_mark_test(&tbl, 0u) == 0, "index 0 stays unmarked");
+    check(agxw_direct_wb_mark_test(&tbl, 1u) == 0, "index 1 cleared by WC entry 0");
+    check(agxw_direct_wb_mark_test(&tbl, 2u) == 1, "index 2 preserves WB mark from entry 1");
+    check(tbl.count == 1u, "direct-wb count stays exact after forward overlap");
+
+    /* Backward overlap across a 64-bit word boundary: 63=WB, 64=WC, 65=WB -> 62..64. */
+    agxw_direct_wb_marks_reset(&tbl);
+    agxw_direct_wb_mark_set(&tbl, 63u);
+    agxw_direct_wb_mark_set(&tbl, 65u);
+    staged_any = agxw_direct_wb_marks_stage_copy(&tbl, 63u, 3u, staged);
+    check(staged_any == 1, "direct-wb cross-word stage sees marks");
+    for (i = 0u; i < 3u; i++) {
+        agxw_direct_wb_marks_apply_staged_entry(
+            &tbl, 62u + i, 1, staged, staged_any, i);
+    }
+    check(agxw_direct_wb_mark_test(&tbl, 62u) == 1, "index 62 receives WB from 63");
+    check(agxw_direct_wb_mark_test(&tbl, 63u) == 0, "index 63 cleared by WC from 64");
+    check(agxw_direct_wb_mark_test(&tbl, 64u) == 1, "index 64 receives WB from 65");
+    check(agxw_direct_wb_mark_test(&tbl, 65u) == 1, "index 65 untouched");
+    check(tbl.count == 3u, "direct-wb count stays exact across word boundary");
+
+    /* Invalid destination entry clears any staged mark on cross-table copy. */
+    agxw_direct_wb_marks_reset(&dst);
+    agxw_direct_wb_mark_set(&dst, 10u);
+    staged_any = agxw_direct_wb_marks_stage_copy(&tbl, 62u, 1u, staged);
+    agxw_direct_wb_marks_apply_staged_entry(&dst, 10u, 0, staged, staged_any, 0u);
+    check(agxw_direct_wb_mark_test(&dst, 10u) == 0 && dst.count == 0u,
+          "invalid copied entry clears destination WB mark");
+}
+
+static void test_direct_wb_range_cache_write_exclusion(void)
+{
+    static struct agxw_direct_range_cache_slot cache[AGXW_DIRECT_RANGE_CACHE_SETS]
+                                                    [AGXW_DIRECT_RANGE_CACHE_WAYS];
+    uint32_t victim = 0u;
+    const uint32_t epoch = 1u;
+    const uint64_t wb_start = UINT64_C(0x100000000);
+    const uint64_t wb_end = wb_start + UINT64_C(0x8000);
+    const uint64_t wc_start = UINT64_C(0x200000000);
+    const uint64_t wc_end = wc_start + UINT64_C(0x8000);
+
+    memset(cache, 0, sizeof(cache));
+
+    /* Submit 1 lists buffer A (which contains a direct-WB page) as a write
+     * range: it must NOT be admitted to DirectReadRangeCache, so Submit 2
+     * reading from buffer A misses the cache and runs the EL1 DC CVAC clean. */
+    agxw_direct_range_cache_maybe_insert(
+        cache, &victim, epoch, wb_start, wb_end, 1, 0, 1);
+    check(agxw_direct_range_cache_lookup(cache, epoch, wb_start, wb_end, 0) == 0,
+          "read lookup misses WB-marked write range");
+    check(agxw_direct_range_cache_lookup(cache, epoch, wb_start, wb_end, 1) == 0,
+          "write lookup misses WB-marked write range");
+
+    /* A pure write-combined write range (neither shadow nor direct-WB) IS
+     * admitted and satisfies both subsequent read and write lookups. */
+    agxw_direct_range_cache_maybe_insert(
+        cache, &victim, epoch, wc_start, wc_end, 1, 0, 0);
+    check(agxw_direct_range_cache_lookup(cache, epoch, wc_start, wc_end, 0) == 1,
+          "read lookup hits pure WC write range");
+    check(agxw_direct_range_cache_lookup(cache, epoch, wc_start, wc_end, 1) == 1,
+          "write lookup hits pure WC write range");
+
+    /* A pure WC read range satisfies read lookups only, not write lookups. */
+    agxw_direct_range_cache_maybe_insert(
+        cache, &victim, epoch, wc_end, wc_end + UINT64_C(0x4000), 0, 0, 0);
+    check(agxw_direct_range_cache_lookup(
+              cache, epoch, wc_end, wc_end + UINT64_C(0x4000), 0) == 1,
+          "read lookup hits pure WC read range");
+    check(agxw_direct_range_cache_lookup(
+              cache, epoch, wc_end, wc_end + UINT64_C(0x4000), 1) == 0,
+          "write lookup does not hit read-only cached range");
+}
+
 int main(void)
 {
     test_entry_counts();
@@ -1622,6 +1849,8 @@ int main(void)
     test_page_table_transaction_fault_injection();
     test_aperture_map_bookkeeping();
     test_aperture_unmap_bookkeeping();
+    test_direct_wb_marks_overlapping_copy();
+    test_direct_wb_range_cache_write_exclusion();
 
     printf("agxw-paging: OK (%d checks)\n", g_checks);
     return 0;

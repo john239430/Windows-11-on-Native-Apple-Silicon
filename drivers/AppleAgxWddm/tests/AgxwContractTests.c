@@ -764,7 +764,17 @@ static void test_pinned_constants(void)
     check(AGXW_MAX_CMDBUF_BYTES == 16u * 1024u * 1024u, "16 MiB cmdbuf cap");
     check(AGXW_MAX_DEVICES == 63, "63 user UAT contexts");
     check(AGXW_MAX_CONTEXTS == 256, "256 queues");
-    check(AGXW_NODE_COUNT == 1, "one engine node");
+    check(AGXW_NODE_COUNT == 5,
+          "five engine nodes (3D, Video Decode, Video Encode, Copy, Video Processing)");
+    check(AGXW_NODE_3D == 0, "node 0 is 3D/Compute");
+    check(AGXW_NODE_VIDEO_DECODE == 1, "node 1 is Video Decode");
+    check(AGXW_NODE_VIDEO_ENCODE == 2, "node 2 is Video Encode");
+    check(AGXW_NODE_COPY == 3, "node 3 is Copy");
+    check(AGXW_NODE_VIDEO_PROCESSING == 4, "node 4 is Video Processing");
+    check(sizeof(struct agxw_video_dma_private) == 24,
+          "video DMA private data is 24 bytes");
+    check(sizeof(struct agxw_video_complete) == 16,
+          "video complete escape payload is 16 bytes");
     check(AGXW_CONTRACT_VERSION == 3,
           "contract version 3 publishes submit-private support");
 
@@ -1587,6 +1597,48 @@ static void test_escape(void)
     e->payload_size = AGXW_PARAMS_GLOBAL_SIZE;
     check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == -1,
           "GET_TIME with a GET_PARAMS-sized payload rejected");
+
+    e->op = AGXW_ESC_VIDEO_COMPLETE;
+    e->payload_size = (uint32_t)sizeof(struct agxw_video_complete);
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == 0,
+          "VIDEO_COMPLETE escape accepted");
+    check(required == sizeof(struct agxw_video_complete),
+          "VIDEO_COMPLETE payload is 16");
+
+    e->payload_size = (uint32_t)sizeof(struct agxw_video_complete) - 1u;
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == -1,
+          "VIDEO_COMPLETE wrong payload size rejected");
+
+    {
+        struct agxw_video_complete vc;
+        uint32_t node;
+
+        check(agxw_video_complete_validate(NULL) == -1,
+              "NULL video_complete rejected");
+        for (node = 1u; node < AGXW_NODE_COUNT; node++) {
+            vc.node_ordinal = node;
+            vc.flags = 0u;
+            vc.tag = 0x100u + node;
+            check(agxw_video_complete_validate(&vc) == 0,
+                  "auxiliary node video_complete accepted");
+        }
+        vc.node_ordinal = AGXW_NODE_3D;
+        vc.flags = 0u;
+        vc.tag = 1u;
+        check(agxw_video_complete_validate(&vc) == -1,
+              "node 0 rejected by video_complete");
+        vc.node_ordinal = AGXW_NODE_COUNT;
+        check(agxw_video_complete_validate(&vc) == -1,
+              "out-of-range node rejected by video_complete");
+        vc.node_ordinal = AGXW_NODE_VIDEO_DECODE;
+        vc.flags = 1u;
+        check(agxw_video_complete_validate(&vc) == -1,
+              "non-zero flags rejected by video_complete");
+        vc.flags = 0u;
+        vc.tag = 0u;
+        check(agxw_video_complete_validate(&vc) == -1,
+              "zero tag rejected by video_complete");
+    }
 }
 
 static void test_clean_set_proof(void)

@@ -10,7 +10,7 @@ Provider = %ProviderName%
 ; kernel debugger. The .sys bytes change, so the version must move -- dism
 ; keeps the old image when the DriverVer matches, and this project has already
 ; shipped two different AppleDart.sys files under one version.
-DriverVer = 12/05/2026,0.24.0.0
+DriverVer = 12/19/2026,0.26.2.0
 CatalogFile = AppleNvme.cat
 PnpLockdown = 1
 
@@ -30,6 +30,7 @@ AppleNvme.sys = 1,,
 %AppleNvme.T8015.DeviceDesc% = AppleNvme_T8015, ACPI\NTAS1000
 %AppleNvme.Sart2.DeviceDesc% = AppleNvme_Sart2, ACPI\NTAS2002
 %AppleNvme.Sart3.DeviceDesc% = AppleNvme_Sart3, ACPI\NTAS2003
+%AppleNvme.Sart4.DeviceDesc% = AppleNvme_Sart4, ACPI\NTAS2004
 
 [AppleNvme_T8015.NT]
 CopyFiles = DriverCopyFiles
@@ -40,6 +41,9 @@ CopyFiles = DriverCopyFiles
 [AppleNvme_Sart3.NT]
 CopyFiles = DriverCopyFiles
 
+[AppleNvme_Sart4.NT]
+CopyFiles = DriverCopyFiles
+
 [AppleNvme_T8015.NT.HW]
 AddReg = AppleNvme_InterruptPolicy
 
@@ -47,6 +51,9 @@ AddReg = AppleNvme_InterruptPolicy
 AddReg = AppleNvme_InterruptPolicy
 
 [AppleNvme_Sart3.NT.HW]
+AddReg = AppleNvme_InterruptPolicy
+
+[AppleNvme_Sart4.NT.HW]
 AddReg = AppleNvme_InterruptPolicy
 
 [AppleNvme_InterruptPolicy]
@@ -63,6 +70,9 @@ AddService = AppleNvmeSart2, %SPSVCINST_ASSOCSERVICE%, AppleNvme_Sart2_Service
 
 [AppleNvme_Sart3.NT.Services]
 AddService = AppleNvmeSart3, %SPSVCINST_ASSOCSERVICE%, AppleNvme_Sart3_Service
+
+[AppleNvme_Sart4.NT.Services]
+AddService = AppleNvmeSart4, %SPSVCINST_ASSOCSERVICE%, AppleNvme_Sart4_Service
 
 [AppleNvme_T8015_Service]
 DisplayName = %AppleNvme.ServiceDesc%
@@ -118,6 +128,17 @@ LoadOrderGroup = "SCSI Miniport"
 ServiceBinary = %13%\AppleNvme.sys
 AddReg = AppleNvme_Sart3_Parameters
 
+; T8152/M6 (J804) uses SART v4 + ASCWrap-v8 + nvme-secure-reg-layout under
+; ACPI\NTAS2004. Stamped with the same boot-source ownership switch as SART3.
+[AppleNvme_Sart4_Service]
+DisplayName = %AppleNvme.ServiceDesc%
+ServiceType = 1
+StartType = $SART3_START_TYPE$
+ErrorControl = 1
+LoadOrderGroup = "SCSI Miniport"
+ServiceBinary = %13%\AppleNvme.sys
+AddReg = AppleNvme_Sart4_Parameters
+
 [AppleNvme_T8015_Parameters]
 HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=t8015;sart=0$READONLY_PARAMETER$"
 HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
@@ -133,6 +154,11 @@ HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=modern;sart=3$READ
 HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
 HKR,"Parameters","BusType",0x00010001,17
 
+[AppleNvme_Sart4_Parameters]
+HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=modern;sart=4$READONLY_PARAMETER$"
+HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
+HKR,"Parameters","BusType",0x00010001,17
+
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
 ProviderName = "Aurora Silicon"
@@ -141,4 +167,5 @@ DiskName = "Aurora Silicon Apple ANS storage driver"
 AppleNvme.T8015.DeviceDesc = "Apple ANS NVMe controller (T8015/SARTv0)"
 AppleNvme.Sart2.DeviceDesc = "Apple ANS NVMe controller (SARTv2)"
 AppleNvme.Sart3.DeviceDesc = "Apple ANS NVMe controller (SARTv3)"
+AppleNvme.Sart4.DeviceDesc = "Apple ANS NVMe controller (T8152/SARTv4)"
 AppleNvme.ServiceDesc = "Apple ANS NVMe boot storage miniport"

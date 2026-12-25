@@ -56,8 +56,10 @@ int ntasi_agx_t6020_resources_validate(
             NTASI_AGX_T6020_HWDATA_A_RESERVATION_SIZE ||
         ranges[NTASI_AGX_RESOURCE_HWDATA_B].length !=
             NTASI_AGX_T6020_HWDATA_B_RESERVATION_SIZE ||
-        ranges[NTASI_AGX_RESOURCE_GLOBALS].length !=
-            NTASI_AGX_T6020_GLOBALS_RESERVATION_SIZE)
+        (ranges[NTASI_AGX_RESOURCE_GLOBALS].length !=
+             NTASI_AGX_T6020_GLOBALS_RESERVATION_SIZE &&
+         ranges[NTASI_AGX_RESOURCE_GLOBALS].length !=
+             NTASI_AGX_T6000_GLOBALS_RESERVATION_SIZE))
         return NTASI_AGX_RESOURCE_ERR_SIZE;
 
     for (size_t i = 0; i < NTASI_AGX_RESOURCE_COUNT; i++) {

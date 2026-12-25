@@ -51,10 +51,12 @@ sources=(
     "$driver/AppleDockChannel.c"
     "$driver/AppleKeyboardFn.c"
     "$driver/AppleMtpStream.c"
+    "$driver/AppleMtpScmTransport.c"
     "$driver/AppleMtpProtocol.c"
     "$driver/AppleMtpBootstrap.c"
     "$driver/AppleMtpHid.c"
     "$driver/AppleTrackpadHaptics.c"
+    "$driver/../AppleSpiHid/AppleTrackpadMouse.c"
     "$driver/../AppleSpiHid/AppleTrackpadPrecision.c"
     "$driver/AppleMtpHidDriver.c"
 )

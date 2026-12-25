@@ -47,7 +47,7 @@ offsets were identical and only addresses and immediates moved.
 | `Gic3SetLineState`, GIC line hook site + original instructions | Same, stored at block `+0x58` (entry 10) | 1 of 6 pairs using `x9` |
 | `HalpStartProcessorPsci` | Unique function matching the PSCI prologue *shape* (`pacibsp`/`stp x29,x30`/`mov x29,sp`/`adrp x8`/`ldr w8`/`tbnz w8,#0`, immediates masked out) that also has exactly one `bl` xref | 2 shape matches, 1 with a caller |
 | PSCI hook site + original `bl` | That single `bl` xref | 1 of 1 |
-| `HalpInterruptController` | The unique writable-data QWORD whose live value equals the carrier controller record | runtime |
+| `HalpInterruptController` | The unique writable-data QWORD, outside the registered-controller list head, whose live value equals the carrier controller record | runtime |
 | `HalpInterruptIpiLines` | The unique writable-data QWORD whose live value equals the carrier IPI line record | runtime |
 
 ## Why the old signatures could not be used as finders
@@ -130,4 +130,9 @@ constant that a future build could invalidate.
 - Microsoft can restructure any of these functions. This converts "breaks on
   every kernel update" into "breaks when these specific shapes change"; it is
   not immunity, and the fail-closed path stays load-bearing.
-- Nothing here has run on hardware yet.
+- Hardware-proven on J416s (T6020): 26100.10248 booted to the desktop with its
+  pinned entry removed. The first attempt failed at `FIN_DYNSLOT` for two
+  reasons `nt_resolve_check` cannot see. The live slots are zero-initialised, so
+  they lie past the file-backed part of `.data`. The registered-controller list
+  head also holds the only controller's address in both links, so it has to be
+  excluded.

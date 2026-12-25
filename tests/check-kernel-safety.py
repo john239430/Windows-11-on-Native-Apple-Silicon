@@ -47,6 +47,7 @@ GUARDED_DRIVERS = (
     "drivers/AppleDisplay",
     "drivers/AppleDcp",
     "drivers/AppleMesaBio",
+    "drivers/AppleSepAttest",
 )
 
 # Drivers additionally required to make the runtime NX opt-in call. Only
@@ -54,6 +55,7 @@ GUARDED_DRIVERS = (
 REQUIRE_POOL_NX_RUNTIME = {
     "drivers/AppleDisplay": "AppleDisplay.c",
     "drivers/AppleMesaBio": "AppleMesaBio.c",
+    "drivers/AppleSepAttest": "AppleSepAttest.c",
 }
 
 
@@ -118,6 +120,12 @@ BANNED = (
         "contiguous allocator without NX",
         re.compile(r"\bMmAllocateContiguousMemory\s*\("),
         "no cache/protection control; use MmAllocateContiguousMemorySpecifyCacheNode",
+    ),
+    (
+        "mandatory out-pointer passed as NULL",
+        re.compile(r"\bKeQueryInterruptTimePrecise\s*\(\s*(NULL|0|nullptr)\s*\)"),
+        "QpcTimeStamp is _Out_, not optional: the kernel writes through it; "
+        "pass the address of a ULONG64",
     ),
 )
 
@@ -188,6 +196,7 @@ BAD_SOURCES = {
     "plain mmio": "void f(void){ MmMapIoSpace(a,b,c); }",
     "executable pool type": "void f(void){ void*p=ExAllocatePool2(NonPagedPool,1,'t'); }",
     "contiguous": "void f(void){ MmAllocateContiguousMemory(1,m); }",
+    "null precise time": "void f(void){ t = KeQueryInterruptTimePrecise(NULL); }",
     "exec mapping": "void f(void){ MmMapIoSpaceEx(a,b,PAGE_EXECUTE_READWRITE); }",
     "vague mapping": "void f(void){ MmMapIoSpaceEx(a,b,MmNonCached); }",
 }

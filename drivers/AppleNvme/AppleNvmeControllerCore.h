@@ -231,6 +231,14 @@ bool ntasi_ans_controller_take_completion(
 bool ntasi_ans_controller_handle_interrupt(
     struct ntasi_ans_controller *controller);
 
+/*
+ * Deletes I/O queues and resets the controller (CC.EN = 0, CC.SHN = 0) without
+ * issuing a normal shutdown (CC.SHN = NORMAL). Used when quiescing the front
+ * end for hibernate handoff so the polled dump copy can re-enable the same live
+ * ANS session without an RTKit wake or PMGR reset.
+ */
+int ntasi_ans_controller_quiesce(struct ntasi_ans_controller *controller);
+
 /* Deletes I/O queues, performs normal shutdown, and disables the controller. */
 int ntasi_ans_controller_stop(struct ntasi_ans_controller *controller);
 

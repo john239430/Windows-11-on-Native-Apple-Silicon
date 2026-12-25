@@ -348,7 +348,7 @@ static bool iomfb_parse_color_modes_ex(struct iomfb_property_ctx *ctx,
         uint32_t pair;
 
         memset(&color, 0, sizeof(color));
-        color.is_virtual = relaxed_v27 ? 0u : 1u;
+        color.is_virtual = (uint8_t)(relaxed_v27 ? 0u : 1u);
         if (!iomfb_property_container(ctx, IOMFB_PROPERTY_DICTIONARY, &pairs))
             return false;
         for (pair = 0u; pair < pairs; pair++) {
@@ -779,6 +779,27 @@ int asi_dcp_iomfb_client_set_digital_out_mode(
     if (status != ASI_DCP_IOMFB_OK)
         return status;
     return rd_u32(response, sizeof(response), 0u, firmware_result)
+               ? ASI_DCP_IOMFB_OK
+               : ASI_DCP_IOMFB_ERR_CALL;
+}
+
+int asi_dcp_iomfb_client_set_power_state(struct asi_dcp_iomfb_client *client,
+                                         bool on, uint32_t *firmware_result)
+{
+    /* {u64 state; u8 bool; u8 int_null; u8 pad[2]} -> {u32; u32 ret}
+     * (Asahi struct dcp_set_power_state_req/_resp). */
+    uint8_t request[12] = {on ? 1u : 0u};
+    uint8_t response[8];
+    int status;
+
+    if (client == NULL || firmware_result == NULL || client->ops.call == NULL)
+        return ASI_DCP_IOMFB_ERR_ARGUMENT;
+    status = iomfb_call(client, ASI_DCP_IOMFB_SET_POWER_STATE, request,
+                        sizeof(request), sizeof(response), response,
+                        sizeof(response));
+    if (status != ASI_DCP_IOMFB_OK)
+        return status;
+    return rd_u32(response, sizeof(response), 4u, firmware_result)
                ? ASI_DCP_IOMFB_OK
                : ASI_DCP_IOMFB_ERR_CALL;
 }
@@ -1305,8 +1326,12 @@ static int iomfb_cb_prop_end(struct asi_dcp_iomfb_client *client,
         int status;
 
         memset(&parsed, 0, sizeof(parsed));
-        status = asi_dcp_iomfb_parse_timing_elements(
-            client->chunk_data, client->chunk_length, &parsed);
+        status = client->panel_16 != 0u
+                     ? asi_dcp_iomfb_parse_timing_elements_for_size(
+                           client->chunk_data, client->chunk_length,
+                           3456u, 2234u, &parsed)
+                     : asi_dcp_iomfb_parse_timing_elements(
+                           client->chunk_data, client->chunk_length, &parsed);
         if (result != NULL) {
             memset(result, 0, sizeof(*result));
             result->has_timing_catalog = 1u;

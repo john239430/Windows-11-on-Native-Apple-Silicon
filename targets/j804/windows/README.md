@@ -1,6 +1,16 @@
-# J804 Windows: carrier-hosted Windows 11 ARM64
+# J804 Windows: legacy carrier profile (superseded by unified 4-tier J804)
 
-## Model
+> **Unification status:** J804 (M6 MacBook Pro, `T8152`) now participates in the unified 4-tier
+> stack (`mu` `Tools/mu-build j804` + `J804BoardPkg` + `T8152FamilyPkg`, Aura unified direct
+> handoffs, and canonical Glass drivers: `AppleNvme` `NTAS2004`, `AicHal` `T815AIC3`,
+> `AppleMtpHid` SCM-over-RTKit `NTAS0050`, `AppleTypeC`/`AppleUsb4` `AURA8158`/`8159`,
+> `AppleCentauriBus` `AURA8130`, `AppleAopSensors` broker-first, and `AppleCpuFreqPep`
+> `AURA8142`). This legacy carrier directory (`m6input.sys` / `ACPI\NTAS2040`, carrier AHCI
+> `AHC0`, carrier `PNP0D10`, and out-of-tree `g18wddm.sys` scripts) is retained solely as a
+> backward-compatible fallback until the unified path completes live J804 hardware sign-off
+> and `AppleAgxWddm.sys` gains a G18G backend. See [`docs/driver-unification.md`](../../../docs/driver-unification.md).
+
+## Legacy Carrier Model
 
 ```
  Windows 11 ARM64 (26100)                     guest, EL1/EL0

@@ -1,0 +1,60 @@
+; SPDX-License-Identifier: MIT
+; AppleUsb4Net.inf - NDIS 6.30 Ethernet Miniport for Apple Silicon USB4 ThunderboltIP (USB4NET)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = AppleUsb4Net.cat
+DriverVer   = 12/23/2026,1.0.0.2
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NT$ARCH$
+
+[Standard.NT$ARCH$]
+%AppleUsb4Net.DeviceDesc% = AppleUsb4Net.ndi, ROOT\AURORA_USB4NET
+
+[AppleUsb4Net.ndi]
+Characteristics = 0x81 ; NCF_VIRTUAL | NCF_HAS_UI
+*IfType         = 6    ; IF_TYPE_ETHERNET_CSMACD
+*MediaType      = 0    ; NdisMedium802_3
+*PhysicalMediaType = 14 ; NdisPhysicalMedium802_3
+AddReg          = AppleUsb4Net.Reg
+CopyFiles       = AppleUsb4Net.CopyFiles
+
+[AppleUsb4Net.ndi.Services]
+AddService = AppleUsb4Net, 2, AppleUsb4Net.Service
+
+[AppleUsb4Net.Reg]
+HKR, , BusNumber, 0, "0"
+HKR, Ndi, Service, 0, "AppleUsb4Net"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+
+[AppleUsb4Net.Service]
+DisplayName    = %AppleUsb4Net.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\AppleUsb4Net.sys
+LoadOrderGroup = NDIS
+
+[AppleUsb4Net.CopyFiles]
+AppleUsb4Net.sys
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+AppleUsb4Net.sys = 1
+
+[DestinationDirs]
+AppleUsb4Net.CopyFiles = 13
+
+[Strings]
+ManufacturerName         = "Aurora Silicon"
+DiskName                 = "Aurora Silicon USB4 Thunderbolt Networking Disk"
+AppleUsb4Net.DeviceDesc  = "Apple Silicon USB4 / Thunderbolt Networking Adapter"
+AppleUsb4Net.ServiceDesc = "Apple Silicon USB4 ThunderboltIP NDIS Miniport"

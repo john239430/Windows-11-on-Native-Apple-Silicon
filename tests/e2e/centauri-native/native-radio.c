@@ -175,8 +175,8 @@ static VOID CaptureCommands(USHORT Head) {
             c->ScanActive = ScanActive;
             RtlCopyMemory(c->Bytes, p, size);
             if (id >= 131072 || (id != 0 && id != 1 && id != 2 && id != 6 && id != 7 && id != 9 &&
-                                 id != 43 && id != 49 && id != 51 && id != 52 && id != 65551 &&
-                                 id != 65537))
+                                 id != 10 && id != 19 && id != 43 && id != 49 && id != 51 && id != 52 &&
+                                 id != 65551 && id != 65537))
                 ReplayHex("aci-command", p, size);
             if (id == 0x33) status = 0x187;
             for (i = 0; i < ReplyPolicyCount; ++i)
@@ -467,6 +467,8 @@ VOID FwBind(PVOID DeviceHandle, PVOID Lock, PVOID Timer) {
     CenFifoInitialize(&Device.Rx);
     RtlCopyMemory(Device.Address, address, 6);
     Device.Country[0] = 'U'; Device.Country[1] = 'S'; Device.Country[2] = 1;
+    Device.CountryValid = TRUE; Device.CountryPinned = TRUE;
+    Device.CountrySource = APPLE_WIFI_COUNTRY_SRC_REGISTRY;
     Device.Bus.Lease = &Device;
     Device.Bus.Function = CEN_ALPHA;
     Device.Bus.Bar = (PUCHAR)(ULONG_PTR)0xb80200000ULL;

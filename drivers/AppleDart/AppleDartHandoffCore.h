@@ -64,6 +64,7 @@ struct ntasi_dart_handoff_runtime {
     uint64_t *roots[NTASI_DART_HANDOFF_ROOT_COUNT];
     struct ntasi_dart_handoff_ops ops;
     void *opaque;
+    const struct ntasi_dart_params *params;
     uint64_t iova_base;
     uint32_t page_count;
     uint8_t window_count;
@@ -78,6 +79,15 @@ int ntasi_dart_handoff_init(
     uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT],
     uint64_t iova_base, uint64_t length,
     const struct ntasi_dart_handoff_ops *ops, void *opaque);
+
+/* Generation-explicit variant (e.g. &ntasi_dart_params_t8020 on T8103).
+ * NULL params defaults to &ntasi_dart_params_t8110. */
+int ntasi_dart_handoff_init_with_params(
+    struct ntasi_dart_handoff_runtime *runtime,
+    uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT],
+    uint64_t iova_base, uint64_t length,
+    const struct ntasi_dart_handoff_ops *ops, void *opaque,
+    const struct ntasi_dart_params *params);
 
 /*
  * Map page_count physical pages into one contiguous IOVA range. On
@@ -112,5 +122,27 @@ int ntasi_dart_handoff_unmap(struct ntasi_dart_handoff_runtime *runtime,
 
 /* Detach only after every mapping has been successfully unmapped. */
 int ntasi_dart_handoff_detach(struct ntasi_dart_handoff_runtime *runtime);
+
+/*
+ * Hibernation (S4) resume: iBoot cold-booted the coprocessor and built fresh
+ * root tables, in its own carveout, so the roots this runtime published into
+ * are gone while every owned table and leaf (Windows RAM) came back intact.
+ *
+ * rebase only points the runtime at the new roots. It writes nothing and
+ * refuses (ERR_STATE) unless every owned table's slot in the new roots is
+ * either empty or already holds that table: a foreign entry there means the
+ * slot is not ours to take back.
+ *
+ * republish writes one owned window's root entry back into an empty slot (an
+ * entry that is already ours is left alone), then flushes. A window this
+ * runtime does not own is a no-op. The caller narrows the flush first where
+ * its invalidate needs a range. ERR_INVALIDATE leaves the entry published
+ * and the runtime faulted, as map does.
+ */
+int ntasi_dart_handoff_rebase(
+    struct ntasi_dart_handoff_runtime *runtime,
+    uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT]);
+int ntasi_dart_handoff_republish(
+    struct ntasi_dart_handoff_runtime *runtime, size_t window);
 
 #endif

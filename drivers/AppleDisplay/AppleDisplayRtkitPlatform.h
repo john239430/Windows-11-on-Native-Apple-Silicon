@@ -39,6 +39,9 @@ enum apple_display_dcp_client_mode {
  * degrade into a failed device. The real work is in the mode-set sequence,
  * not the deadline. */
 #define APPLE_DISPLAY_RTKIT_POLL_LIMIT 4096u
+#define APPLE_DISPLAY_IBOOT_NO_MESSAGE_STALL_US 50u
+#define APPLE_DISPLAY_IBOOT_POLL_LIMIT 40000u
+#define APPLE_DISPLAY_SYSTEM_EP_POLL_LIMIT 2000u
 #define APPLE_DISPLAY_HPD_RETRY_COUNT 20u
 
 enum apple_display_dcp_boot_stage {
@@ -352,6 +355,17 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
     _In_ uint32_t DstX, _In_ uint32_t DstY,
     _In_ uint32_t RectWidth, _In_ uint32_t RectHeight,
     _Out_ PBOOLEAN Admitted);
+/* Update the staged zpos-1 cursor state in-place so the immediately following
+ * primary PublishSurfaceV3 carries the latest cursor position/shape atomically
+ * with zero extra DCP swap RPCs. Caller holds DcpRuntimeLock. */
+NTSTATUS AppleDisplayRtkitPlatformStageCursorLocked(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t Generation,
+    _In_ BOOLEAN Visible, _In_ uint64_t DeviceAddress,
+    _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride,
+    _In_ uint32_t SrcX, _In_ uint32_t SrcY,
+    _In_ uint32_t DstX, _In_ uint32_t DstY,
+    _In_ uint32_t RectWidth, _In_ uint32_t RectHeight);
 
 /* Snapshot acceptance and whether DesiredGeneration is still owned by an
  * active/coalesced transaction.  The caller serializes this with the DCP
@@ -501,8 +515,8 @@ VOID AppleDisplayDcpepPumpWake(VOID);
  * the ISR takes the message, the reader pops an emptied FIFO. NULL disarms and
  * restores direct hardware reads, which is the no-interrupt-grant path and the
  * path the firmware boot handshake runs on. */
-struct asi_disp_isr_ring;
-VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_ring *Ring);
+struct asi_disp_isr_large_ring;
+VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_large_ring *Ring);
 BOOLEAN AppleDisplayDcpepRingIsArmed(VOID);
 
 /* Record that the DCP line delivered an interrupt of its own. Arming waits on
@@ -547,6 +561,21 @@ extern volatile LONG AppleDisplayIsrGateReason;
 extern volatile LONG AppleDisplayIsrRingBackpressure;
 extern volatile LONG64 AppleDisplaySwapStartFailures;
 extern volatile LONG AppleDisplaySwapStartFailReason;
+extern volatile LONG AppleDisplayCloseAdmissionsSite;
+extern volatile LONG AppleDisplayCloseAdmissionsCount;
+
+#define APPLE_DISPLAY_CLOSE_SITE_D589_MISS         1u
+#define APPLE_DISPLAY_CLOSE_SITE_D592_ABORT        2u
+#define APPLE_DISPLAY_CLOSE_SITE_D592_ABORT_MISS   3u
+#define APPLE_DISPLAY_CLOSE_SITE_FAIL_PENDING      4u
+#define APPLE_DISPLAY_CLOSE_SITE_TX_FINISH         5u
+#define APPLE_DISPLAY_CLOSE_SITE_A407_FAIL         6u
+#define APPLE_DISPLAY_CLOSE_SITE_A408_PUSH_FAIL    7u
+#define APPLE_DISPLAY_CLOSE_SITE_A408_MALFORMED    8u
+#define APPLE_DISPLAY_CLOSE_SITE_A408_ACCEPT_FAIL  9u
+#define APPLE_DISPLAY_CLOSE_SITE_TOKEN_MAP_MISS    10u
+#define APPLE_DISPLAY_CLOSE_SITE_WAIT_CMD_TIMEOUT  11u
+#define APPLE_DISPLAY_CLOSE_SITE_WAIT_PROBE_FAIL   12u
 extern volatile LONG64 AppleDisplaySwapStartTicks;
 extern volatile LONG64 AppleDisplaySwapStartCount;
 extern volatile LONG64 AppleDisplaySwapStartMax;

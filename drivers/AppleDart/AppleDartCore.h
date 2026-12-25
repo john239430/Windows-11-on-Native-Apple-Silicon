@@ -49,10 +49,11 @@ struct ntasi_dart_params {
     uint64_t pte_flags;   /* flags OR'd into every leaf PTE (incl. VALID) */
 };
 
-/* Canonical parameter sets from m1n1 (dart_t8020 / dart_t6000 / dart_t8110). */
+/* Canonical parameter sets from m1n1 (dart_t8020 / dart_t6000 / dart_t8110 / dart_gen3). */
 extern const struct ntasi_dart_params ntasi_dart_params_t8020;
 extern const struct ntasi_dart_params ntasi_dart_params_t6000;
 extern const struct ntasi_dart_params ntasi_dart_params_t8110;
+extern const struct ntasi_dart_params ntasi_dart_params_gen3;
 
 /* Lowest set bit of a contiguous mask = the FIELD_PREP/FIELD_GET shift. */
 uint32_t ntasi_dart_field_shift(uint64_t mask);

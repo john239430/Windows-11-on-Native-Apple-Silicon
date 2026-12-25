@@ -176,8 +176,8 @@ int asi_dcpep_rx_classify(uint8_t ctx, bool ack, enum asi_dcpep_rx_route *route)
         *route = ASI_DCPEP_RX_CB;
         return ASI_DCPEP_OK;
     }
-    if (ctx == ASI_DCPEP_CTX_OOBCMD) {
-        *route = ASI_DCPEP_RX_OOBCB; /* dcpep.py:145-146, see header note */
+    if (ctx == ASI_DCPEP_CTX_OOBCMD || ctx == ASI_DCPEP_CTX_OOBCB) {
+        *route = ASI_DCPEP_RX_OOBCB; /* dcpep.py:145-146; H17G/v27 sends OOBCB */
         return ASI_DCPEP_OK;
     }
     if (ctx == ASI_DCPEP_CTX_ASYNC) {
@@ -625,6 +625,11 @@ int asi_dcpep_swap_submit_v13_5_pack(
             SWAP_REC_DST_RECTS_OFFSET + cursor_slot * SWAP_REC_RECT_SIZE,
             config->cursor_dst_x, config->cursor_dst_y,
             config->cursor_rect_width, config->cursor_rect_height);
+        swap_enabled |= UINT32_C(1) << cursor_slot;
+    } else if (config->cursor_clear) {
+        /* Explicitly update cursor_slot with zeroed surface/rects/IOVA so DCP
+         * disables the hardware cursor overlay instead of leaving the previous
+         * cursor image frozen on screen when Windows hides/switches cursor. */
         swap_enabled |= UINT32_C(1) << cursor_slot;
     }
     if (config->clear_surfaces)

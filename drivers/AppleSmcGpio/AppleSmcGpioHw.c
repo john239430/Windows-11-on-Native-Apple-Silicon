@@ -418,6 +418,37 @@ AppleSmcHwWriteU32(
 }
 
 NTSTATUS
+AppleSmcHwWriteU64(
+    _Inout_ PAPPLE_SMC_HW Hw,
+    _In_ uint32_t Key,
+    _In_ uint64_t Value
+    )
+{
+    NTSTATUS status = HwRequireUp(Hw);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    return AppleSmcHwStatusFromSession(
+        ntasi_smc_session_write_u64(&Hw->Session, Key, Value));
+}
+
+NTSTATUS
+AppleSmcHwRwU32(
+    _Inout_ PAPPLE_SMC_HW Hw,
+    _In_ uint32_t Key,
+    _In_ uint32_t WriteValue,
+    _Out_ uint32_t *ReadValue
+    )
+{
+    NTSTATUS status = HwRequireUp(Hw);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    return AppleSmcHwStatusFromSession(
+        ntasi_smc_session_rw_u32(&Hw->Session, Key, WriteValue, ReadValue));
+}
+
+NTSTATUS
 AppleSmcHwWriteSmall(
     _Inout_ PAPPLE_SMC_HW Hw,
     _In_ uint32_t Key,

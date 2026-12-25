@@ -236,11 +236,14 @@ static void test_rx_classify(void)
     check(asi_dcpep_rx_classify(ASI_DCPEP_CTX_OOBCMD, false, &route) == ASI_DCPEP_OK &&
               route == ASI_DCPEP_RX_OOBCB,
           "rx_classify cb OOBCMD ctx routes to OOBCB channel");
-    /* CMD and OOBCB have no meaning in the non-ack branch. */
+    /* H17G/v27.2 DCP firmware sends callbacks during OOBCMD calls with ctx==OOBCB
+     * (Linux iomfb.c dcpep_got_msg -> dcp_channel_offset(DCP_CONTEXT_OOBCB) = 0x68000). */
+    check(asi_dcpep_rx_classify(ASI_DCPEP_CTX_OOBCB, false, &route) == ASI_DCPEP_OK &&
+              route == ASI_DCPEP_RX_OOBCB,
+          "rx_classify cb OOBCB ctx routes to OOBCB channel");
+    /* CMD has no meaning in the non-ack branch. */
     check(asi_dcpep_rx_classify(ASI_DCPEP_CTX_CMD, false, &route) == ASI_DCPEP_ERR_TYPE,
           "rx_classify cb on CMD is unknown (dcpep.py:152)");
-    check(asi_dcpep_rx_classify(ASI_DCPEP_CTX_OOBCB, false, &route) == ASI_DCPEP_ERR_TYPE,
-          "rx_classify cb on OOBCB is unknown (dcpep.py:152)");
 
     check(asi_dcpep_rx_classify(0, false, NULL) == ASI_DCPEP_ERR_ARGUMENT, "rx_classify null route");
 

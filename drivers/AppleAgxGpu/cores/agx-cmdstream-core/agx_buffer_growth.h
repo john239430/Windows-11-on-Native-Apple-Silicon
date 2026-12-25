@@ -45,6 +45,7 @@ struct ntasi_agx_buffer_growth_buffers {
     struct ntasi_agx_g14x_blob block_list;
     struct ntasi_agx_g14x_blob block_control;
     struct ntasi_agx_g14x_blob info;
+    uint32_t info_shift;
 };
 
 int ntasi_agx_buffer_growth_init(

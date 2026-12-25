@@ -245,29 +245,29 @@ int ntasi_agx_g14x_buffer_backing_init(
     info = buffers->info.data;
     memset(info, 0, NTASI_AGX_G14X_BUFFER_INFO_SIZE);
     put_u32le(info + 0x0c, UINT32_MAX);
-    put_u64le(info + NTASI_AGX_G14X_BUFFER_INFO_PAGE_LIST,
+    put_u64le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_PAGE_LIST, config->info_shift),
               config->page_list);
-    put_u32le(info + NTASI_AGX_G14X_BUFFER_INFO_PAGE_LIST_SIZE,
+    put_u32le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_PAGE_LIST_SIZE, config->info_shift),
               (uint32_t)NTASI_AGX_QUEUE_MEMORY_PAGE_LIST_SIZE);
-    put_u32le(info + NTASI_AGX_G14X_BUFFER_INFO_PAGE_COUNT,
+    put_u32le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_PAGE_COUNT, config->info_shift),
               NTASI_AGX_QUEUE_MEMORY_INITIAL_TVB_BLOCKS * 4u);
-    put_u32le(info + NTASI_AGX_G14X_BUFFER_INFO_MAX_BLOCKS,
+    put_u32le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_MAX_BLOCKS, config->info_shift),
               (uint32_t)NTASI_AGX_QUEUE_MEMORY_TVB_MAX_BLOCKS);
-    put_u32le(info + NTASI_AGX_G14X_BUFFER_INFO_BLOCK_COUNT,
+    put_u32le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_BLOCK_COUNT, config->info_shift),
               NTASI_AGX_QUEUE_MEMORY_INITIAL_TVB_BLOCKS);
-    put_u64le(info + NTASI_AGX_G14X_BUFFER_INFO_BLOCK_LIST,
+    put_u64le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_BLOCK_LIST, config->info_shift),
               config->block_list);
-    put_u64le(info + NTASI_AGX_G14X_BUFFER_INFO_BLOCK_CONTROL,
+    put_u64le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_BLOCK_CONTROL, config->info_shift),
               config->block_control);
-    put_u32le(info + NTASI_AGX_G14X_BUFFER_INFO_LAST_PAGE,
+    put_u32le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_LAST_PAGE, config->info_shift),
               NTASI_AGX_QUEUE_MEMORY_INITIAL_TVB_BLOCKS * 4u - 1u);
-    put_u32le(info + NTASI_AGX_G14X_BUFFER_INFO_BLOCK_SIZE,
+    put_u32le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_BLOCK_SIZE, config->info_shift),
               (uint32_t)NTASI_AGX_QUEUE_MEMORY_TVB_BLOCK_SIZE);
-    put_u64le(info + NTASI_AGX_G14X_BUFFER_INFO_COUNTER, config->counter);
-    put_u32le(info + NTASI_AGX_G14X_BUFFER_INFO_UNK_80, 1);
-    put_u32le(info + NTASI_AGX_G14X_BUFFER_INFO_MAX_PAGES,
+    put_u64le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_COUNTER, config->info_shift), config->counter);
+    put_u32le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_UNK_80, config->info_shift), 1);
+    put_u32le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_MAX_PAGES, config->info_shift),
               (uint32_t)NTASI_AGX_QUEUE_MEMORY_TVB_MAX_PAGES);
-    put_u32le(info + NTASI_AGX_G14X_BUFFER_INFO_MAX_PAGES_NOMEMLESS,
+    put_u32le(info + ntasi_agx_buffer_info_offset(NTASI_AGX_G14X_BUFFER_INFO_MAX_PAGES_NOMEMLESS, config->info_shift),
               UINT32_C(8772));
 
     memset(buffers->kernel_buffer.data, 0,

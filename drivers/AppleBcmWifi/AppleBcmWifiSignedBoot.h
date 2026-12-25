@@ -337,11 +337,13 @@ int AppleBcmWifiBuildFirmwareFooters(
  * skipped. Optional there means "linux-firmware may not carry a .sig for the
  * older parts"; it does not mean this part will boot without one.
  *
- * So on 4387/4388 -- the two Apple parts whose firmware packages in this
- * project always carry a .sig, and the two the `asahi` tree gives signed-boot
- * firmware names to (pcie.c:73-75, :116-118) -- a missing signature is a
- * refusal, and the path actually taken is recorded in telemetry either way so
- * the claim stays falsifiable from one offline read.
+ * So on 4388 -- the Apple part whose firmware package in this project carries
+ * a .sig, and one of the two the `asahi` tree gives signed-boot firmware names
+ * to (pcie.c:73-75, :116-118) -- a missing signature is a refusal, and the
+ * path actually taken is recorded in telemetry either way so the claim stays
+ * falsifiable from one offline read.  BCM4387 C2 ships no .sig in the macOS
+ * package and brcmfmac loads only .bin/.clm_blob/.txcap_blob/.txt for it, so
+ * it boots unsigned here.
  */
 int AppleBcmWifiChipRequiresSignedFirmware(uint32_t ChipCommonId);
 

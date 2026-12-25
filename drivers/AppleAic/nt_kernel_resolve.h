@@ -38,7 +38,8 @@ enum ntasi_nt_resolve_status {
 
 struct ntasi_nt_section {
     uint32_t rva;
-    uint32_t size;
+    uint32_t size;            /* bytes backed by the file                */
+    uint32_t virtual_size;    /* bytes mapped, zero-initialised tail too */
     char name[9];
     unsigned executable : 1;
     unsigned writable : 1;
@@ -173,10 +174,16 @@ ntasi_nt_resolve_bl_site(const struct ntasi_nt_image *image,
  * Find the unique naturally-aligned QWORD in a writable data section whose
  * live value is `value`. Used to locate HalpInterruptController and
  * HalpInterruptIpiLines from the carrier records they currently point at.
+ *
+ * `list_head_rva` names the LIST_ENTRY the records are linked on; its two
+ * links are not candidates.  With one controller registered both of them hold
+ * the record's address, so without this HalpInterruptController is always
+ * ambiguous (MEASURED on 26100.10248).
  */
 enum ntasi_nt_resolve_status
 ntasi_nt_resolve_data_pointer_slot(const struct ntasi_nt_image *image,
-                                   uint64_t value, uint32_t *rva_out);
+                                   uint64_t value, uint32_t list_head_rva,
+                                   uint32_t *rva_out);
 
 /* AArch64 decode helpers, shared with the tests. */
 int ntasi_nt_is_adrp(uint32_t insn);

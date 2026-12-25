@@ -56,8 +56,10 @@ AppleDockChannelIsKnownChannel(
     uint8_t Channel
     )
 {
-    return Channel == APPLE_DOCKCHANNEL_CHANNEL_COMMAND ||
-           Channel == APPLE_DOCKCHANNEL_CHANNEL_REPORT;
+    return Channel == APPLE_DOCKCHANNEL_CHANNEL_NOTIFY ||
+           Channel == APPLE_DOCKCHANNEL_CHANNEL_COMMAND ||
+           Channel == APPLE_DOCKCHANNEL_CHANNEL_REPORT ||
+           Channel == APPLE_DOCKCHANNEL_CHANNEL_SCM_REPORT;
 }
 
 APPLE_DOCKCHANNEL_STATUS

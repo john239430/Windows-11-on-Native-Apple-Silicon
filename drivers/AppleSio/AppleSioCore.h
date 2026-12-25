@@ -247,4 +247,50 @@ int ntasi_sio_place_fwdata(struct ntasi_sio_mapping *mappings, int *num_mappings
  */
 void ntasi_sio_mapping_fixup(struct ntasi_sio_mapping *mappings, int num_mappings);
 
+/* -- Protocol 10 (T6030 / high-window T6041+) table staging -------------- */
+
+enum ntasi_sio_fw_layout {
+    NTASI_SIO_LAYOUT_V9 = 0,        /* M1/M2 protocol 9: 5x32B dmashim, 8x8B device-type */
+    NTASI_SIO_LAYOUT_T6030_V10 = 1, /* T6030 protocol 10: 6x36B dmashim (all ~0u IRQ), 9x8B device-type */
+    NTASI_SIO_LAYOUT_T6041_V10 = 2, /* High-window protocol 10: no 0x000b, irq_present only */
+};
+
+struct ntasi_sio_adt_blobs {
+    const uint8_t *tunables;
+    uint32_t tunables_len;
+    const uint8_t *map_range;
+    uint32_t map_range_len;
+    const uint8_t *dmashim;
+    uint32_t dmashim_len;
+    const uint8_t *device_type;
+    uint32_t device_type_len;
+};
+
+struct ntasi_sio_staged_region {
+    uint64_t iova;
+    uint64_t size;       /* 16-KiB-aligned mapped size */
+    size_t   buf_offset; /* byte offset inside caller's staging buffer (16-KiB aligned) */
+};
+
+struct ntasi_sio_staged_fwdata {
+    uint32_t num_regions;
+    struct ntasi_sio_staged_region regions[NTASI_SIO_MAX_FWDATA];
+    uint32_t num_params;
+    struct ntasi_sio_fwparam params[NTASI_SIO_MAX_FWPARAMS];
+    size_t   total_buf_bytes;
+};
+
+/*
+ * Stage SIO firmware boot tables from raw ADT properties into `stage_buf`
+ * (must be zeroed or caller-owned; this function zeroes every allocated region).
+ * Pass `stage_buf == NULL` to compute exact `out->total_buf_bytes` and region
+ * layout without writing table bytes.
+ */
+int ntasi_sio_build_fwdata(enum ntasi_sio_fw_layout layout,
+                           uint64_t iova_base,
+                           const struct ntasi_sio_adt_blobs *blobs,
+                           uint8_t *stage_buf,
+                           size_t stage_cap,
+                           struct ntasi_sio_staged_fwdata *out);
+
 #endif

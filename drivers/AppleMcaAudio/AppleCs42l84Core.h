@@ -31,14 +31,11 @@
  * not inference.
  *
  * ==========================================================================
- *                        THE OUTPUT SIDE IS OFF LIMITS
+ *                         SEPARATE OUTPUT AUDIT
  * ==========================================================================
- * This file deliberately provides NO way to unmute the headphone DAC, enable
- * an ASP receive channel, or power the DAC block.  ntasi_cs42l84_audit_script()
- * refuses such a write and every builder here is passed through it by its own
- * host test.  The reason is project policy rather than a hazard specific to
- * this part: the whole audio driver is capture-only, so an output path that
- * exists "but is never called" is a path that can be called by mistake.
+ * The capture and jack-detection auditor rejects DAC and ASP output
+ * programming. The separate headphone auditor accepts only the fixed stereo
+ * RX route and attenuated output used by J316s.
  *
  * ==========================================================================
  *                       ADDRESSING (easy to get wrong)
@@ -61,6 +58,7 @@
 #define NTASI_CS42L84_REG_DEVID   0x0000u /* 3 bytes: 0x0000..0x0002 */
 #define NTASI_CS42L84_REG_REVID   0x73FEu
 #define NTASI_CS42L84_REG_FRZ_CTL 0x0006u
+#define NTASI_CS42L84_FRZ_CTL_ENGAGE 0x01u
 
 /* -- interrupt / status ------------------------------------------------- */
 
@@ -219,6 +217,10 @@
 #define NTASI_CS42L84_REG_DAC_CTL1         0x3000u
 #define NTASI_CS42L84_DAC_CTL1_UNMUTE      0x01u
 #define NTASI_CS42L84_REG_DAC_CTL2         0x3001u
+#define NTASI_CS42L84_REG_DAC_A_VOL_LOW    0x3004u
+#define NTASI_CS42L84_REG_DAC_A_VOL_HIGH   0x3005u
+#define NTASI_CS42L84_REG_DAC_B_VOL_LOW    0x3006u
+#define NTASI_CS42L84_REG_DAC_B_VOL_HIGH   0x3007u
 #define NTASI_CS42L84_REG_HP_VOL_CTL       0x3020u
 #define NTASI_CS42L84_HP_VOL_CTL_ZERO_CROSS 0x02u
 #define NTASI_CS42L84_HP_VOL_CTL_SOFT       0x01u
@@ -246,7 +248,8 @@
 #define NTASI_CS42L84_ASP_FSYNC_CTL3_PERIOD_HI_MASK  0x1Fu
 #define NTASI_CS42L84_REG_ASP_DATA_CTL     0x5018u
 
-#define NTASI_CS42L84_REG_ASP_RX_EN        0x5020u /* NEVER written non-zero */
+#define NTASI_CS42L84_REG_ASP_RX_EN        0x5020u
+#define NTASI_CS42L84_ASP_RX_STEREO        0x03u
 #define NTASI_CS42L84_REG_ASP_TX_EN        0x5024u
 #define NTASI_CS42L84_ASP_TX_EN_CH1        0x01u
 
@@ -360,6 +363,24 @@ int ntasi_cs42l84_fsync_regs(uint32_t bclk, uint32_t sample_rate,
 int ntasi_cs42l84_audit_script(const struct ntasi_cs42l84_write *writes,
                                size_t count);
 
+/* Separate output auditor: accepts only the fixed stereo headphone RX route,
+ * atomic FRZ_CTL-latched 0 dB unity-gain DAC volume, and DAC unmute. */
+int ntasi_cs42l84_audit_headphone_script(const struct ntasi_cs42l84_write *writes,
+                                         size_t count);
+
+/* Full headphone playback start (framing + 0 dB DAC + ASP RX + PLL). */
+int ntasi_cs42l84_build_headphone_start(struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count,
+                                        size_t *out_split);
+
+/* Incremental headphone enable when the 48 kHz / 3.072 MHz PLL is already active. */
+int ntasi_cs42l84_build_headphone_enable(struct ntasi_cs42l84_write *out,
+                                         size_t capacity, size_t *out_count);
+
+/* Silence and tear down the headphone DAC/ASP RX path (leaves ADC/PLL untouched). */
+int ntasi_cs42l84_build_headphone_stop(struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count);
+
 /* -- script builders ---------------------------------------------------- */
 
 /*
@@ -440,5 +461,13 @@ int ntasi_cs42l84_build_capture_start(const struct ntasi_cs42l84_capture_params 
  * stop the PLL.  Safe to run at any time. */
 int ntasi_cs42l84_build_capture_stop(struct ntasi_cs42l84_write *out,
                                      size_t capacity, size_t *out_count);
+
+/* Incremental capture enable/disable when the 48 kHz / 3.072 MHz PLL is shared
+ * with active headphone playback. */
+int ntasi_cs42l84_build_capture_enable(const struct ntasi_cs42l84_capture_params *p,
+                                       struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count);
+int ntasi_cs42l84_build_capture_disable(struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count);
 
 #endif /* NTASI_APPLE_CS42L84_CORE_H */

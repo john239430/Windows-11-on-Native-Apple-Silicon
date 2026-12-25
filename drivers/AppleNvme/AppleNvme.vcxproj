@@ -69,6 +69,7 @@
     <ClCompile Include="AppleNvmeCore.c" />
     <ClCompile Include="AppleNvmePrpCore.c" />
     <ClCompile Include="AppleNvmeScsiPolicyCore.c" />
+    <ClCompile Include="AppleNvmeHibernateCore.c" />
     <ClCompile Include="..\AppleDart\AppleSartCore.c" />
     <ClCompile Include="..\AppleDart\AppleSartRuntimeCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAscCore.c" />
@@ -79,6 +80,7 @@
     <ClInclude Include="AppleNvmeControllerCore.h" />
     <ClInclude Include="AppleNvmeCore.h" />
     <ClInclude Include="AppleNvmePrpCore.h" />
+    <ClInclude Include="AppleNvmeHibernateCore.h" />
     <ClInclude Include="AppleNvmeScsiPolicyCore.h" />
     <ClInclude Include="..\AppleDart\AppleSartCore.h" />
     <ClInclude Include="..\AppleDart\AppleSartRuntimeCore.h" />

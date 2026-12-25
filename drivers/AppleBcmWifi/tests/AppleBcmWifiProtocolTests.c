@@ -1440,7 +1440,7 @@ TestEventMaskOp(void)
           "the payload is the name plus the 27-byte bit array");
     mask = op.payload + 11;
 
-#define BITSET(code) ((mask[(code) / 8u] >> ((code) % 8u)) & 1u)
+#define BITSET(code) (((unsigned)mask[(code) / 8u] >> ((code) % 8u)) & 1u)
     CHECK(BITSET(APPLE_BCM_WIFI_EVENT_SET_SSID) == 1u, "SET_SSID(0) enabled");
     CHECK(BITSET(APPLE_BCM_WIFI_EVENT_DEAUTH) == 1u,
           "DEAUTH(5) enabled (0.73.0.0, audit W4-4): the AP telling us to "
@@ -1518,6 +1518,63 @@ TestEventMaskExtOp(void)
           "the ext mask bits equal the plain mask bits exactly");
 }
 
+static void
+TestCountryIovarCodec(void)
+{
+    struct apple_bcm_wifi_iovar_op op;
+    struct apple_bcm_wifi_country parsed;
+    static const uint8_t expectedDe[20] = {
+        'c', 'o', 'u', 'n', 't', 'r', 'y', 0,
+        'D', 'E', 0,   0,
+        0,   0,   0,   0,
+        'D', 'E', 0,   0,
+    };
+    static const uint8_t expectedJpNeg1[20] = {
+        'c', 'o', 'u', 'n', 't', 'r', 'y', 0,
+        'J', 'P', 0,   0,
+        0xff, 0xff, 0xff, 0xff,
+        'J', 'P', 0,   0,
+    };
+
+    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "DE", 0) == 1,
+          "DE rev=0 builds cleanly");
+    CHECK(op.command == APPLE_BCM_WIFI_C_SET_VAR,
+          "country op uses C_SET_VAR");
+    CHECK(op.payload_length == sizeof(expectedDe),
+          "country SET payload is 8B name + 12B brcmf_fil_country_le");
+    CHECK(memcmp(op.payload, expectedDe, sizeof(expectedDe)) == 0,
+          "DE rev=0 wire layout matches brcmf_fil_country_le");
+
+    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "JP", -1) == 1,
+          "JP rev=-1 builds cleanly");
+    CHECK(memcmp(op.payload, expectedJpNeg1, sizeof(expectedJpNeg1)) == 0,
+          "JP rev=-1 encodes little-endian 0xffffffff");
+
+    /* Invalid / placeholder / lowercase / NULL must all be refused. */
+    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "00", 0) == 0, "00 refused");
+    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "XX", 0) == 0, "XX refused");
+    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "XZ", 0) == 0, "XZ refused");
+    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "ZZ", 0) == 0, "ZZ refused");
+    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "de", 0) == 0, "lowercase refused");
+    CHECK(AppleBcmWifiBuildCountrySetOp(NULL, "US", 0) == 0, "NULL op refused");
+    CHECK(AppleBcmWifiBuildCountrySetOp(&op, NULL, 0) == 0, "NULL alpha2 refused");
+
+    /* Reply parsing: valid 12B reply and truncated < 12B refusal. */
+    CHECK(AppleBcmWifiParseCountryReply(expectedJpNeg1 + 8, 12u, &parsed) == 1,
+          "12B country reply parses");
+    CHECK(parsed.country_abbrev[0] == 'J' && parsed.country_abbrev[1] == 'P' &&
+              parsed.country_abbrev[2] == '\0' && parsed.country_abbrev[3] == '\0',
+          "parsed country_abbrev matches JP");
+    CHECK(parsed.ccode[0] == 'J' && parsed.ccode[1] == 'P' &&
+              parsed.ccode[2] == '\0' && parsed.ccode[3] == '\0',
+          "parsed ccode matches JP");
+    CHECK(parsed.rev == -1, "parsed negative rev=-1");
+    CHECK(AppleBcmWifiParseCountryReply(expectedJpNeg1 + 8, 11u, &parsed) == 0,
+          "truncated 11B country reply refused");
+    CHECK(AppleBcmWifiParseCountryReply(NULL, 12u, &parsed) == 0,
+          "NULL reply buffer refused");
+}
+
 
 int
 main(void)
@@ -1545,6 +1602,7 @@ main(void)
     TestChanspecListParse();
     TestEventMaskOp();
     TestEventMaskExtOp();
+    TestCountryIovarCodec();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

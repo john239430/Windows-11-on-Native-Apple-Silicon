@@ -1573,8 +1573,293 @@ static void test_handoff_rejects_placeholders_and_tampering(void)
     handoff_fixture_free(&f);
 }
 
+static void test_g13_v13_5_builder(void)
+{
+    struct ntasi_agx_initdata_g14x_v13_5_plan plan;
+    struct ntasi_agx_initdata_g13_v13_5_addresses addresses;
+    struct ntasi_agx_initdata_root_verstamped root;
+    struct ntasi_agx_initdata_region_b *runtime = calloc(1, sizeof(*runtime));
+    uint8_t *frag = malloc(NTASI_AGX_INITDATA_G13_V13_5_STATS_FRAG_SIZE + 16u);
+    uint64_t work_stats[3];
+    int32_t value;
+
+    check(sizeof(struct ntasi_agx_initdata_region_b) == 0x6bc0,
+          "G13 uses the non-G14X RegionB (0x6bc0)");
+    check(NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_SIZE == 0x421c &&
+              NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_SIZE == 0x1884 &&
+              NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE == 0x12394,
+          "G13/V13.5 HwDataA/HwDataB/Globals sizes match the G13-selected m1n1 structs");
+    check(NTASI_AGX_INITDATA_G13_V13_5_STATS_VTX_SIZE == 0x3004 &&
+              NTASI_AGX_INITDATA_G13_V13_5_STATS_FRAG_SIZE == 0x1124 &&
+              NTASI_AGX_INITDATA_G13_V13_5_STATS_COMP_SIZE == 0x3000,
+          "G13/V13.5 statistics sizes omit the G14X-only fragment prefix");
+    check(NTASI_AGX_INITDATA_G13_V13_5_PENDING_SUBMISSIONS_OFFSET == 0x8974,
+          "G13 pending_submissions offset is 0x8974, not G14X 0xd1c0");
+
+    check(runtime != NULL && frag != NULL, "allocate G13/V13.5 test objects");
+    if (runtime == NULL || frag == NULL) {
+        free(runtime);
+        free(frag);
+        return;
+    }
+    check(ntasi_agx_initdata_g13_v13_5_plan_make(&plan) ==
+              NTASI_AGX_INITDATA_G13_V13_5_OK,
+          "make deterministic G13/V13.5 allocation plan");
+    check(plan.allocations[NTASI_AGX_INITDATA_ALLOC_RUNTIME_POINTERS].data_size ==
+              sizeof(struct ntasi_agx_initdata_region_b) &&
+              plan.allocations[NTASI_AGX_INITDATA_ALLOC_RUNTIME_POINTERS].map_size == 0x8000,
+          "G13 RuntimePointers allocation is the non-G14X 0x6bc0/0x8000 object");
+    check(plan.allocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS].data_size ==
+              NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE &&
+              plan.allocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS].map_size ==
+                  NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_MAP_SIZE,
+          "G13 Globals allocation uses the 0x12394/0x14000 extent");
+    check(plan.allocations[NTASI_AGX_INITDATA_ALLOC_HWDATA_A].data_size ==
+              NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_SIZE &&
+              plan.allocations[NTASI_AGX_INITDATA_ALLOC_HWDATA_B].data_size ==
+                  NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_SIZE &&
+              plan.allocations[NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].data_size ==
+                  NTASI_AGX_INITDATA_G13_V13_5_STATS_FRAG_SIZE,
+          "G13 calibration and fragment-stat allocations use G13 extents");
+
+    check(ntasi_agx_initdata_g13_v13_5_plan_addresses(&plan, &addresses) ==
+              NTASI_AGX_INITDATA_G13_V13_5_OK,
+          "convert canonical G13 plan to builder addresses");
+    check(ntasi_agx_initdata_g13_v13_5_build(&root, runtime, &addresses) ==
+              NTASI_AGX_INITDATA_G13_V13_5_OK,
+          "build the G13/V13.5 root and RuntimePointers");
+    check(root.ver_info[0] == 0x6ba0u && root.ver_info[1] == 0x1f28u &&
+              root.ver_info[2] == 0x601u && root.ver_info[3] == 0xb0u,
+          "G13/G14 non-G14X ver_info tuple is emitted");
+    check(root.uat_page_size == 0x4000u && root.uat_page_bits == 14u &&
+              root.uat_num_levels == 3u &&
+              root.uat_level_info[0].index_shift == 36u &&
+              root.uat_level_info[0].num_entries == 8u,
+          "G13 shares the G13/G14 39-bit UAT root geometry");
+    check(runtime->stats_ta_addr == addresses.stats_vtx &&
+              runtime->stats_3d_addr == addresses.stats_frag &&
+              runtime->stats_cp_addr == addresses.stats_comp &&
+              runtime->hwdata_a_addr == addresses.hwdata_a &&
+              runtime->hwdata_b_addr == addresses.hwdata_b,
+          "G13 runtime statistics and calibration pointers");
+    check(runtime->unkptr_1c0 ==
+              addresses.hwdata_a + NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C0_OFFSET &&
+              runtime->unkptr_1c8 ==
+                  addresses.hwdata_a + NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C8_OFFSET,
+          "G13 publishes its two non-G14X scratch pointers from HwDataA slack");
+
+    check(ntasi_agx_initdata_g13_v13_5_work_stats_addresses(&addresses, work_stats) ==
+              NTASI_AGX_INITDATA_G13_V13_5_OK &&
+              work_stats[0] == addresses.stats_vtx + 4u &&
+              work_stats[1] == addresses.stats_frag + 8u &&
+              work_stats[2] == addresses.stats_comp,
+          "G13 work microsequences use the same embedded stats payload offsets");
+
+    memset(frag, 0xa5, NTASI_AGX_INITDATA_G13_V13_5_STATS_FRAG_SIZE + 16u);
+    check(ntasi_agx_initdata_g13_v13_5_stats_frag_init(
+              frag, NTASI_AGX_INITDATA_G13_V13_5_STATS_FRAG_SIZE + 16u) ==
+              NTASI_AGX_INITDATA_G13_V13_5_OK,
+          "initialize G13 opaque fragment stats");
+    memcpy(&value, frag + NTASI_AGX_INITDATA_G13_V13_5_FRAG_CUR_STAMP_OFFSET,
+           sizeof(value));
+    check(value == -1, "G13 fragment cur_stamp_id starts at 0x108 = -1");
+    memcpy(&value, frag + NTASI_AGX_INITDATA_G13_V13_5_FRAG_UNK_ID_OFFSET,
+           sizeof(value));
+    check(value == -1, "G13 fragment unk_id starts at 0x120 = -1");
+    check(frag[NTASI_AGX_INITDATA_G13_V13_5_STATS_FRAG_SIZE] == 0xa5,
+          "G13 fragment initializer stops at its 0x1124 extent");
+
+    check(ntasi_agx_initdata_g13_v13_5_calibration_sizes_validate(
+              NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_SIZE,
+              NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_SIZE,
+              NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE) ==
+              NTASI_AGX_INITDATA_G13_V13_5_OK,
+          "exact G13/V13.5 calibration sizes accepted");
+    check(ntasi_agx_initdata_g13_v13_5_calibration_sizes_validate(
+              NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
+              NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_SIZE,
+              NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE) ==
+              NTASI_AGX_INITDATA_G13_V13_5_ERR_SIZE,
+          "a G14X HwDataA blob is rejected by the G13 validator");
+
+    {
+        uint8_t *globals = calloc(1, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE);
+        uint32_t *pending = NULL;
+
+        check(globals != NULL, "allocate G13 Globals probe");
+        if (globals != NULL) {
+            check(ntasi_agx_initdata_g13_v13_5_pending_submissions(
+                      globals, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE,
+                      &pending) == NTASI_AGX_INITDATA_G13_V13_5_OK &&
+                      pending == (uint32_t *)(globals +
+                          NTASI_AGX_INITDATA_G13_V13_5_PENDING_SUBMISSIONS_OFFSET),
+                  "G13 pending_submissions resolves at 0x8974");
+            free(globals);
+        }
+    }
+
+    free(frag);
+    free(runtime);
+}
+
+static void handoff_stamp_fill(struct ntasi_agx_handoff_stamp_v1 *stamp,
+                               uint32_t role, uint32_t builder_arm,
+                               uint32_t chip_id, uint32_t gen,
+                               uint32_t variant, uint32_t core,
+                               size_t a_size, size_t b_size, size_t g_size,
+                               size_t a_map, size_t b_map, size_t g_map)
+{
+    memset(stamp, 0, sizeof(*stamp));
+    stamp->signature = NTASI_AGX_HANDOFF_SIGNATURE;
+    stamp->version = NTASI_AGX_HANDOFF_VERSION;
+    stamp->structure_size = NTASI_AGX_HANDOFF_STAMP_SIZE;
+    stamp->generator_abi = NTASI_AGX_HANDOFF_GENERATOR_ABI;
+    stamp->role = role;
+    stamp->chip_id = chip_id;
+    stamp->gpu_gen = gen;
+    stamp->gpu_variant = variant;
+    stamp->gpu_core = core;
+    stamp->firmware_compat_maj = 13u;
+    stamp->firmware_compat_min = 5u;
+    stamp->builder_arm = builder_arm;
+    stamp->hwdata_a_size = (uint32_t)a_size;
+    stamp->hwdata_b_size = (uint32_t)b_size;
+    stamp->globals_size = (uint32_t)g_size;
+    stamp->hwdata_a_map_size = (uint32_t)a_map;
+    stamp->hwdata_b_map_size = (uint32_t)b_map;
+    stamp->globals_map_size = (uint32_t)g_map;
+    stamp->hwdata_a_crc32 = 0u;
+    stamp->hwdata_b_crc32 = 0u;
+    stamp->globals_crc32 = 0u;
+}
+
+static void test_g13_v13_5_handoff_variant(void)
+{
+    static const size_t map[3] = {
+        NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_MAP_SIZE,
+        NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_MAP_SIZE,
+        NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_MAP_SIZE,
+    };
+    static const size_t payload[3] = {
+        NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_SIZE,
+        NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_SIZE,
+        NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE,
+    };
+    uint8_t *aperture[3];
+    struct ntasi_agx_handoff_stamp_v1 stamp;
+
+    for (size_t i = 0; i < 3u; i++) {
+        aperture[i] = calloc(1, map[i]);
+        check(aperture[i] != NULL, "allocate G13 handoff aperture");
+        if (aperture[i] == NULL) {
+            for (size_t j = 0; j < i; j++) free(aperture[j]);
+            return;
+        }
+        memset(aperture[i], 0x5a, payload[i]);
+    }
+
+    for (uint32_t role = 0; role < 3u; role++) {
+        handoff_stamp_fill(&stamp, role, NTASI_AGX_HANDOFF_BUILDER_G13_V13_5,
+                           0x6000u, 13u, 0x53u, 12u,
+                           payload[0], payload[1], payload[2],
+                           map[0], map[1], map[2]);
+        stamp.hwdata_a_crc32 = ntasi_agx_initdata_handoff_crc32(aperture[0], payload[0]);
+        stamp.hwdata_b_crc32 = ntasi_agx_initdata_handoff_crc32(aperture[1], payload[1]);
+        stamp.globals_crc32 = ntasi_agx_initdata_handoff_crc32(aperture[2], payload[2]);
+        handoff_seal(&stamp);
+        memcpy(aperture[role] + ntasi_agx_initdata_handoff_stamp_offset(map[role], payload[role]),
+               &stamp, sizeof(stamp));
+    }
+
+    check(ntasi_agx_initdata_handoff_stamp_offset(
+              map[0], payload[0]) == 0x7f60u &&
+              ntasi_agx_initdata_handoff_stamp_offset(
+                  map[1], payload[1]) == 0x3f60u &&
+              ntasi_agx_initdata_handoff_stamp_offset(
+                  map[2], payload[2]) == 0x13f60u,
+          "G13 stamp offsets are 0x7f60/0x3f60/0x13f60");
+    check(ntasi_agx_initdata_g13_v13_5_handoff_validate(
+              aperture[0], map[0], aperture[1], map[1], aperture[2], map[2], NULL) ==
+              NTASI_AGX_INITDATA_HANDOFF_OK,
+          "G13/V13.5 handoff accepts T6000/G13S builder arm 3");
+    check(ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+              aperture[0], map[0], aperture[1], map[1], aperture[2], map[2], NULL) !=
+              NTASI_AGX_INITDATA_HANDOFF_OK,
+          "G14X handoff rejects G13/V13.5 apertures and stamps");
+
+    for (uint32_t role = 0; role < 3u; role++) {
+        handoff_stamp_fill(&stamp, role, NTASI_AGX_HANDOFF_BUILDER_G14X_V13_5,
+                           0x6020u, 14u, 0x53u, 16u,
+                           payload[0], payload[1], payload[2],
+                           map[0], map[1], map[2]);
+        stamp.hwdata_a_crc32 = ntasi_agx_initdata_handoff_crc32(aperture[0], payload[0]);
+        stamp.hwdata_b_crc32 = ntasi_agx_initdata_handoff_crc32(aperture[1], payload[1]);
+        stamp.globals_crc32 = ntasi_agx_initdata_handoff_crc32(aperture[2], payload[2]);
+        handoff_seal(&stamp);
+        memcpy(aperture[role] + ntasi_agx_initdata_handoff_stamp_offset(map[role], payload[role]),
+               &stamp, sizeof(stamp));
+    }
+    check(ntasi_agx_initdata_g13_v13_5_handoff_validate(
+              aperture[0], map[0], aperture[1], map[1], aperture[2], map[2], NULL) ==
+              NTASI_AGX_INITDATA_HANDOFF_ERR_VARIANT,
+          "G13 handoff rejects a G14X/T6020 stamp");
+
+    for (size_t i = 0; i < 3u; i++) free(aperture[i]);
+}
+
+static void test_clear_pending_stamps(void)
+{
+    uint8_t *g13 = malloc(NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE);
+    uint8_t *g14x = malloc(NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+    size_t i;
+
+    check(g13 != NULL && g14x != NULL, "allocate globals buffers");
+    memset(g13, 0xa5, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE);
+    memset(g14x, 0x5a, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+
+    check(ntasi_agx_initdata_clear_pending_stamps(true, NULL, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_ERR_ARGUMENT &&
+          ntasi_agx_initdata_clear_pending_stamps(true, g13, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE - 1u) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_ERR_ARGUMENT &&
+          ntasi_agx_initdata_clear_pending_stamps(false, g14x, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE - 1u) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_ERR_ARGUMENT,
+          "clear_pending_stamps rejects NULL or undersized buffers");
+
+    check(ntasi_agx_initdata_clear_pending_stamps(true, g13, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_OK,
+          "clear_pending_stamps succeeds on G13");
+    check(g13[NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET - 1u] == 0xa5u &&
+          g13[NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET +
+              NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES] == 0xa5u,
+          "G13 surrounding globals bytes stay untouched");
+    for (i = 0; i < NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES; i++) {
+        if (g13[NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET + i] != 0u)
+            break;
+    }
+    check(i == NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES,
+          "all 0x800 G13 pending_stamps bytes cleared");
+
+    check(ntasi_agx_initdata_clear_pending_stamps(false, g14x, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_OK,
+          "clear_pending_stamps succeeds on G14X");
+    check(g14x[NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET - 1u] == 0x5au &&
+          g14x[NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET +
+               NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES] == 0x5au,
+          "G14X surrounding globals bytes stay untouched");
+    for (i = 0; i < NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES; i++) {
+        if (g14x[NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET + i] != 0u)
+            break;
+    }
+    check(i == NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES,
+          "all 0x800 G14X pending_stamps bytes cleared");
+
+    free(g13);
+    free(g14x);
+}
+
 int main(void)
 {
+    test_clear_pending_stamps();
     test_runtime_offsets();
     test_non_g14x_unchanged();
     test_uat_level_info_worked_values();
@@ -1585,6 +1870,8 @@ int main(void)
     test_g14x_v13_5_builder();
     test_g14x_v13_5_allocation_plan();
     test_g14x_v13_5_channel_layout();
+    test_g13_v13_5_builder();
+    test_g13_v13_5_handoff_variant();
     test_t600x_uses_g13_selector();
     test_handoff_stamp_geometry();
     test_handoff_accepts_only_its_own_variant();

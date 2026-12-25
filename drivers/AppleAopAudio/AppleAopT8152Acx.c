@@ -7,7 +7,8 @@
  *   1. "Apple Internal Microphones"      (Capture, hpai,  48 kHz 2ch/3ch PCM & Float)
  *   2. "Apple 3.5mm Headphones"          (Render,  cout,  48 kHz 2ch 16/24/32 PCM + ACXJACK)
  *   3. "Apple 3.5mm Headset Microphone"  (Capture, cin,   48 kHz 1ch 16/24/32 PCM + ACXJACK)
- *   4. "Apple Internal Speakers"         (Render,  spkr,  48 kHz 2ch 16/24/32 PCM -> 6ch TDM)
+ *   4. "Apple Internal Speakers"         (Render,  spkr,  48 kHz 2ch PCM -> 6ch TDM on J804;
+ *                                          J813: 4ch PCM -> 4ch TDM gated by speakerguardd v2)
  *
  * Pure integer conversion throughout (zero FPU/NEON instructions).
  */
@@ -185,42 +186,60 @@ ULONG AppleAopT8152AcxFetchRenderLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
     ULONG framesLeft = Frames;
     ULONG produced = 0u;
     ULONG totalBytes;
+    ULONG slots;
 
-    if (Hook == NULL || !Hook->Running || Hook->PacketBuffer == NULL ||
-        Hook->PacketSize == 0u || Hook->FrameBytes == 0u || Hook->PacketCount == 0u ||
-        !Hook->ClientPacketValid)
+    if (Hook == NULL)
+        return 0u;
+    Hook->FetchCalls++;
+    Hook->LastFetchFrames = 0u;
+    if (!Hook->Running || Hook->PacketBuffer == NULL ||
+        Hook->PacketSize == 0u || Hook->FrameBytes == 0u || Hook->PacketCount == 0u)
         return 0u;
 
+    slots = (Kind == NtasiT8152StreamSpkr) ? Hook->SpkrSlots
+          : (Kind == NtasiT8152StreamCout) ? 2u : 0u;
+    if (slots == 0u)
+        return 0u;
     totalBytes = Hook->PacketCount * Hook->PacketSize;
 
+    /* Free-running cursor (AppleAopT8152Core ntasi_t8152_render_next_chunk). */
     while (framesLeft > 0u) {
-        ULONG inPacket = Hook->ByteOffset % Hook->PacketSize;
-        ULONG availBytes = Hook->PacketSize - inPacket;
+        struct ntasi_t8152_render_cursor cur;
+        bool silence = false;
         ULONG chunkFrames;
+        int32_t *dst = ((int32_t *)DmaOut) + (SIZE_T)produced * slots;
         const UCHAR *src;
 
-        /* Do not consume past the newest packet released by the OS. */
-        if ((LONG)(Hook->CurrentPacket - Hook->LastClientPacket) > 0)
-            break;
-
-        if (Hook->EosSeen && Hook->CurrentPacket == Hook->EosPacket &&
-            inPacket + availBytes > Hook->EosLength) {
-            availBytes = (inPacket < Hook->EosLength) ? (Hook->EosLength - inPacket) : 0u;
-        }
-
-        chunkFrames = availBytes / Hook->FrameBytes;
+        cur.packet_count = Hook->PacketCount;
+        cur.packet_size = Hook->PacketSize;
+        cur.frame_bytes = Hook->FrameBytes;
+        cur.byte_offset = Hook->ByteOffset;
+        cur.current_packet = Hook->CurrentPacket;
+        cur.last_client_packet = Hook->LastClientPacket;
+        cur.client_packet_valid = (Hook->ClientPacketValid != FALSE);
+        cur.eos_seen = (Hook->EosSeen != FALSE);
+        cur.eos_packet = Hook->EosPacket;
+        cur.eos_length = Hook->EosLength;
+        chunkFrames = ntasi_t8152_render_next_chunk(&cur, framesLeft, &silence);
         if (chunkFrames == 0u)
             break;
-        if (chunkFrames > framesLeft)
-            chunkFrames = framesLeft;
 
         src = Hook->PacketBuffer + Hook->ByteOffset;
-        if (Kind == NtasiT8152StreamSpkr) {
-            ntasi_t8152_convert_to_spkr_frames(src, ((int32_t *)DmaOut) + (SIZE_T)produced * 6u,
-                                               chunkFrames, Hook->BitsPerSample);
-        } else if (Kind == NtasiT8152StreamCout) {
-            ntasi_t8152_convert_to_cout_frames(src, ((int32_t *)DmaOut) + (SIZE_T)produced * 2u,
-                                               chunkFrames, Hook->BitsPerSample);
+        if (silence) {
+            RtlZeroMemory(dst, (SIZE_T)chunkFrames * slots * sizeof(int32_t));
+            Hook->UnderrunFrames += chunkFrames;
+        } else if (Kind == NtasiT8152StreamSpkr && Hook->SpkrSlots == NTASI_T8142_J815_SPKR_SLOTS &&
+                   Hook->Channels == NTASI_T8142_J815_SPKR_SLOTS) {
+            ntasi_t8142_convert_6ch_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
+        } else if (Kind == NtasiT8152StreamSpkr && Hook->SpkrSlots == NTASI_T8142_SPKR_SLOTS) {
+            if (Hook->Channels == NTASI_T8142_SPKR_SLOTS)
+                ntasi_t8142_convert_4ch_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
+            else
+                ntasi_t8142_convert_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
+        } else if (Kind == NtasiT8152StreamSpkr) {
+            ntasi_t8152_convert_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
+        } else {
+            ntasi_t8152_convert_to_cout_frames(src, dst, chunkFrames, Hook->BitsPerSample);
         }
 
         Hook->ByteOffset += chunkFrames * Hook->FrameBytes;
@@ -242,6 +261,7 @@ ULONG AppleAopT8152AcxFetchRenderLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
                                                   Hook->LastPacketQpc);
         }
     }
+    Hook->LastFetchFrames = produced;
     return produced;
 }
 
@@ -302,11 +322,18 @@ static NTSTATUS T8152AddFormat(WDFDEVICE Device, ACXDATAFORMATLIST List,
     return status;
 }
 
-static NTSTATUS T8152PopulateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIND Kind,
+static NTSTATUS T8152PopulateFormatList(PNTASI_AOP_T8152_STATE State,
+                                        NTASI_T8152_STREAM_KIND Kind,
                                         ACXDATAFORMATLIST List)
 {
+    WDFDEVICE Device = State->Device;
     NTSTATUS status;
     const DWORD maskStereo = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    const DWORD maskQuad = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT |
+                           SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+    const DWORD mask51 = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT |
+                         SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY |
+                         SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
     const DWORD maskTri = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER;
 
     switch (Kind) {
@@ -323,7 +350,6 @@ static NTSTATUS T8152PopulateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIN
         break;
 
     case NtasiT8152StreamCout:
-    case NtasiT8152StreamSpkr:
         /* Stereo 48 kHz: 32-bit (24 valid) default, 32-bit (32 valid), 24-bit, 16-bit. */
         status = T8152AddFormat(Device, List, 2u, 32u, 24u, maskStereo, FALSE, TRUE);
         if (NT_SUCCESS(status))
@@ -332,6 +358,30 @@ static NTSTATUS T8152PopulateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIN
             status = T8152AddFormat(Device, List, 2u, 24u, 24u, maskStereo, FALSE, FALSE);
         if (NT_SUCCESS(status))
             status = T8152AddFormat(Device, List, 2u, 16u, 16u, maskStereo, FALSE, FALSE);
+        break;
+
+    case NtasiT8152StreamSpkr:
+        if (State->Prof.Board == NtasiAopBoardJ813) {
+            /* T8142: 4 (J813) or 6 (J815) distinct speaker lanes fed by sgv2_apo.dll. */
+            ULONG spkrCh = State->Prof.SpkrSlots;
+            DWORD spkrMask = (spkrCh == NTASI_T8142_J815_SPKR_SLOTS) ? mask51 : maskQuad;
+            status = T8152AddFormat(Device, List, spkrCh, 32u, 24u, spkrMask, FALSE, TRUE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, spkrCh, 32u, 32u, spkrMask, FALSE, FALSE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, spkrCh, 24u, 24u, spkrMask, FALSE, FALSE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, spkrCh, 16u, 16u, spkrMask, FALSE, FALSE);
+        } else {
+            /* J804: Stereo 48 kHz: 32-bit (24 valid) default, 32/32, 24/24, 16/16. */
+            status = T8152AddFormat(Device, List, 2u, 32u, 24u, maskStereo, FALSE, TRUE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 2u, 32u, 32u, maskStereo, FALSE, FALSE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 2u, 24u, 24u, maskStereo, FALSE, FALSE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 2u, 16u, 16u, maskStereo, FALSE, FALSE);
+        }
         break;
 
     case NtasiT8152StreamCin:
@@ -351,9 +401,11 @@ static NTSTATUS T8152PopulateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIN
     return status;
 }
 
-static NTSTATUS T8152CreateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIND Kind,
+static NTSTATUS T8152CreateFormatList(PNTASI_AOP_T8152_STATE State,
+                                      NTASI_T8152_STREAM_KIND Kind,
                                       ACXDATAFORMATLIST *OutList)
 {
+    WDFDEVICE Device = State->Device;
     ACX_DATAFORMAT_LIST_CONFIG listCfg;
     WDF_OBJECT_ATTRIBUTES attrs;
     ACXDATAFORMATLIST list = NULL;
@@ -366,7 +418,7 @@ static NTSTATUS T8152CreateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIND 
     if (!NT_SUCCESS(status))
         return status;
 
-    status = T8152PopulateFormatList(Device, Kind, list);
+    status = T8152PopulateFormatList(State, Kind, list);
     if (!NT_SUCCESS(status))
         return status;
     *OutList = list;
@@ -426,10 +478,20 @@ static NTSTATUS T8152EvtStreamRun(ACXSTREAM Stream)
     ctx->Hook.EosLength = 0u;
     ctx->Hook.PacketsCompleted = 0ULL;
     ctx->Hook.FramesTransferred = 0ULL;
+    ctx->Hook.FetchCalls = 0ULL;
+    ctx->Hook.UnderrunFrames = 0ULL;
+    ctx->Hook.LastFetchFrames = 0u;
+    ctx->Hook.SetPacketCalls = 0u;
+    ctx->Hook.SetPacketLast = 0u;
+    ctx->Hook.SetPacketLastStatus = 0;
     ctx->Hook.Running = TRUE;
     WdfSpinLockRelease(ctx->State->DmaLock);
 
     status = AppleAopT8152StreamStart(ctx->State, ctx->Kind);
+    WdfSpinLockAcquire(ctx->State->DmaLock);
+    ctx->Hook.RunCount++;
+    ctx->Hook.RunStatus = (LONG)status;
+    WdfSpinLockRelease(ctx->State->DmaLock);
     AppleAopT8152RecordStreamDiag(ctx->State, (ULONG)ctx->Kind, 3u, status, 0u);
     if (!NT_SUCCESS(status)) {
         WdfSpinLockAcquire(ctx->State->DmaLock);
@@ -645,6 +707,9 @@ static NTSTATUS T8152EvtStreamSetRenderPacket(ACXSTREAM Stream, ULONG Packet,
         status = STATUS_INVALID_PARAMETER;
         break;
     }
+    ctx->Hook.SetPacketCalls++;
+    ctx->Hook.SetPacketLast = Packet;
+    ctx->Hook.SetPacketLastStatus = (LONG)status;
     WdfSpinLockRelease(ctx->State->DmaLock);
     return status;
 }
@@ -751,8 +816,15 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
                                           (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
             return STATUS_NOT_SUPPORTED;
         }
-    } else if (kind == NtasiT8152StreamCout || kind == NtasiT8152StreamSpkr) {
+    } else if (kind == NtasiT8152StreamCout) {
         if (isFloat || channels != 2u || (bits != 16u && bits != 24u && bits != 32u)) {
+            AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
+                                          (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
+            return STATUS_NOT_SUPPORTED;
+        }
+    } else if (kind == NtasiT8152StreamSpkr) {
+        ULONG wantCh = (st->Prof.Board == NtasiAopBoardJ813) ? st->Prof.SpkrSlots : 2u;
+        if (isFloat || channels != wantCh || (bits != 16u && bits != 24u && bits != 32u)) {
             AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
                                           (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
             return STATUS_NOT_SUPPORTED;
@@ -813,6 +885,7 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
     sctx->Hook.FrameBytes = channels * (bits / 8u);
     sctx->Hook.IsFloat = isFloat;
     sctx->Hook.IsRender = isRender;
+    sctx->Hook.SpkrSlots = st->Prof.SpkrSlots;
 
     WdfSpinLockAcquire(st->DmaLock);
     if (st->StreamHooks[kind] != NULL) {
@@ -911,7 +984,7 @@ static NTSTATUS T8152CreateOneCircuit(PNTASI_AOP_T8152_STATE State,
     cctx->State = State;
     cctx->Kind = Kind;
 
-    status = T8152CreateFormatList(device, Kind, &fmtList);
+    status = T8152CreateFormatList(State, Kind, &fmtList);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -927,11 +1000,16 @@ static NTSTATUS T8152CreateOneCircuit(PNTASI_AOP_T8152_STATE State,
     if (!NT_SUCCESS(status))
         return status;
 
-    /* Populate BOTH the built-in RAW data format list and DEFAULT mode list. */
-    {
+    /*
+     * Populate the built-in RAW data format list on endpoints that do not
+     * require an EFX protection APO.  J813 speakers route through speakerguardd's
+     * DEFAULT-mode EFX APO (matching AppleMcaAcxRender.c), so leaving RAW empty
+     * prevents clients from bypassing the protection APO via RAW mode.
+     */
+    if (!(State->Prof.Board == NtasiAopBoardJ813 && Kind == NtasiT8152StreamSpkr)) {
         ACXDATAFORMATLIST rawList = AcxPinGetRawDataFormatList(pins[0]);
         if (rawList != NULL) {
-            status = T8152PopulateFormatList(device, Kind, rawList);
+            status = T8152PopulateFormatList(State, Kind, rawList);
             if (!NT_SUCCESS(status))
                 return status;
         }
@@ -1048,7 +1126,8 @@ NTSTATUS AppleAopT8152AcxCreateCircuits(PNTASI_AOP_T8152_STATE State)
     /* 4. Protected Internal Speakers (spkr) */
     if (State->AmpsReady && State->SvcSpkr.Attached) {
         status = T8152CreateOneCircuit(State, NtasiT8152StreamSpkr,
-                                       &GUID_APPLE_T8152_SPKR_COMPONENT, &nameSpkr,
+                                       &GUID_APPLE_T8152_SPKR_COMPONENT,
+                                       &nameSpkr,
                                        TRUE, &KSNODETYPE_SPEAKER, FALSE,
                                        &State->CircuitSpkr, NULL);
         if (!NT_SUCCESS(status))

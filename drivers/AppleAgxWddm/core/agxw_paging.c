@@ -1167,6 +1167,30 @@ void agxw_aperture_map_apply(const struct agxw_aperture_ledger_ops *ops, uint64_
     }
 }
 
+uint32_t agxw_aperture_replay_differs(const struct agxw_aperture_identity *entry,
+                                      const struct agxw_aperture_identity *request,
+                                      uint8_t same_pages)
+{
+    uint32_t differs = 0u;
+
+    if (entry == NULL || request == NULL)
+        return AGXW_APERTURE_DIFFERS_RANGE | AGXW_APERTURE_DIFFERS_ALLOCATION |
+               AGXW_APERTURE_DIFFERS_FLAGS | AGXW_APERTURE_DIFFERS_PAGES;
+    if (entry->offset != request->offset || entry->pages != request->pages)
+        differs |= AGXW_APERTURE_DIFFERS_RANGE;
+    /* The handle alone is not enough: a recycled address gives a new
+     * allocation an old handle. A named allocation without a stamp matches
+     * nothing; no allocation matches only no allocation. */
+    if (entry->allocation != request->allocation || entry->stamp != request->stamp ||
+        (request->allocation != 0u && request->stamp == 0u))
+        differs |= AGXW_APERTURE_DIFFERS_ALLOCATION;
+    if (entry->flags != request->flags)
+        differs |= AGXW_APERTURE_DIFFERS_FLAGS;
+    if (!same_pages)
+        differs |= AGXW_APERTURE_DIFFERS_PAGES;
+    return differs;
+}
+
 int agxw_aperture_history_blocks(const struct agxw_aperture_entry *e, uint64_t first_page,
                                  uint64_t pages)
 {

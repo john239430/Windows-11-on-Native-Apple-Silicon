@@ -15,7 +15,7 @@
 #include <stdint.h>
 
 #define NTASI_AGX_HEAP_MAX_BLOCKS 128u
-#define NTASI_AGX_HEAP_MAX_NODES 512u
+#define NTASI_AGX_HEAP_MAX_NODES 2048u
 #define NTASI_AGX_HEAP_FREE_WORDS (NTASI_AGX_HEAP_MAX_NODES / 64u)
 #define NTASI_AGX_HEAP_SLOT_NONE UINT16_MAX
 
@@ -118,6 +118,10 @@ struct ntasi_agx_heap {
     uint16_t dva_next[NTASI_AGX_HEAP_MAX_NODES];
     uint16_t dva_previous[NTASI_AGX_HEAP_MAX_NODES];
     uint16_t quarantine_next[NTASI_AGX_HEAP_MAX_NODES];
+    uint64_t gap_before_summary;
+    uint64_t gap_before_words[NTASI_AGX_HEAP_FREE_WORDS];
+    uint64_t block_tail_gap_words[2];
+    uint16_t block_last_node[NTASI_AGX_HEAP_MAX_BLOCKS];
 };
 
 /* Captures the heap-growth boundary before a platform transaction begins.

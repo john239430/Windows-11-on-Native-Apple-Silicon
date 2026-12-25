@@ -12,6 +12,13 @@
 #include "AppleAgxWddm.h"
 
 #define AGXW_DEVICE_POOL_TAG 'DWGA'
+/* DestroyDevice's unlocked pre-drain of the departing VM's G17 work. It
+ * outlasts the firmware's own progress watchdog (DM2 compute ~16 s, DM0/DM1
+ * ~17.6 s, agxw_g15_boot.c), which turns a genuinely hung command into a
+ * Phase 1 halt that the service path recovers in place, context only. The
+ * wait runs with DeviceLock released, so every other process keeps
+ * submitting; AgxwG17rVmDestroy's locked tail is short. */
+#define AGXW_DESTROY_PREDRAIN_MS 20000ULL
 
 static BOOLEAN AgxwDeviceAdapterReady(const PAGXW_ADAPTER Adapter)
 {
@@ -46,6 +53,25 @@ static VOID AgxwTraceCreateDevice(
         NT_SUCCESS(Status) ? AGXW_DIAG_PERSIST_SUCCESS
                            : AGXW_DIAG_PERSIST_FAILURE;
 
+    if (Adapter != NULL) {
+        /* G15H: every call and the newest refusal, whatever the persistence
+         * policy lets the admission trace keep. */
+        if (Status == STATUS_PENDING && Detail == 0u) {
+            (VOID)InterlockedIncrement(&Adapter->DeviceCreateCalls);
+        } else if (!NT_SUCCESS(Status)) {
+            (VOID)InterlockedIncrement(&Adapter->DeviceCreateFailures);
+            (VOID)InterlockedExchange(&Adapter->DeviceCreateLastFailDetail,
+                                      (LONG)Detail);
+            (VOID)InterlockedExchange(&Adapter->DeviceCreateLastFailStatus,
+                                      (LONG)Status);
+            (VOID)InterlockedExchange64(&Adapter->DeviceCreateLastFailTime,
+                                        (LONG64)KeQueryInterruptTime());
+            AgxwG17RenderNoteDeviceDdi(Adapter);
+        } else if (NT_SUCCESS(Status)) {
+            (VOID)InterlockedExchange64(&Adapter->DeviceCreateLastOkTime,
+                                        (LONG64)KeQueryInterruptTime());
+        }
+    }
     AgxwWriteAdmissionTrace(
         Adapter,
         AGXW_ADMISSION_CREATE_DEVICE, Detail, Status,
@@ -97,10 +123,13 @@ static VOID AgxwTraceDestroyDeviceResult(
         &Adapter->DeviceDestroyLastBackendStatus, (LONG)BackendStatus);
     (VOID)InterlockedExchange(
         &Adapter->DeviceDestroyLastStatus, (LONG)Status);
+    (VOID)InterlockedExchange64(&Adapter->DeviceDestroyLastExitTime,
+                                (LONG64)KeQueryInterruptTime());
     if (NT_SUCCESS(Status))
         (VOID)InterlockedIncrement(&Adapter->DeviceDestroySuccessCount);
     else
         (VOID)InterlockedIncrement(&Adapter->DeviceDestroyFailureCount);
+    AgxwG17RenderNoteDeviceDdi(Adapter);
 }
 
 _Use_decl_annotations_
@@ -221,6 +250,13 @@ NTSTATUS AgxwCreateDevice(HANDLE hAdapter,
         AgxwG17RenderFlushJournal(adapter);
     if (result != AGXW_VM_OK) {
         AGXW_UNUSED(backend_status);
+        (VOID)InterlockedIncrement(&adapter->DeviceCreateFailures);
+        (VOID)InterlockedExchange(&adapter->DeviceCreateLastFailDetail, 8);
+        (VOID)InterlockedExchange(&adapter->DeviceCreateLastFailStatus,
+                                  (LONG)result);
+        (VOID)InterlockedExchange64(&adapter->DeviceCreateLastFailTime,
+                                    (LONG64)KeQueryInterruptTime());
+        AgxwG17RenderNoteDeviceDdi(adapter);
         AgxwWriteAdmissionTrace(
             adapter, AGXW_ADMISSION_CREATE_DEVICE,
             8u, STATUS_NO_MEMORY, (UINT32)result,
@@ -233,6 +269,8 @@ NTSTATUS AgxwCreateDevice(HANDLE hAdapter,
     }
 
     pCreateDevice->hDevice = device;
+    (VOID)InterlockedExchange64(&adapter->DeviceCreateLastOkTime,
+                                (LONG64)KeQueryInterruptTime());
     AgxwWriteAdmissionTrace(
         adapter, AGXW_ADMISSION_CREATE_DEVICE,
         0x80000000u, STATUS_SUCCESS, device->VmId,
@@ -258,25 +296,46 @@ NTSTATUS AgxwDestroyDevice(HANDLE hDevice)
     }
     adapter = device->Adapter;
     (VOID)InterlockedIncrement(&adapter->DeviceDestroyEntryCount);
+    (VOID)InterlockedExchange64(&adapter->DeviceDestroyLastEntryTime,
+                                (LONG64)KeQueryInterruptTime());
 
     AgxwDeviceLock(adapter);
     /* 0.48.0.0: pre-drain any inflight or queued G17 work for this VM with
      * DeviceLock RELEASED so device teardown (e.g. closing/minimizing windows)
-     * never sleeps inside DeviceLock and stalls DWM submissions/completions. */
+     * never sleeps inside DeviceLock and stalls DWM submissions/completions.
+     * A departing VM's submits that never reached the firmware are cancelled
+     * at once (their fences retire in ring order); only work already on the
+     * firmware is drained, for up to AGXW_DESTROY_PREDRAIN_MS. */
     if (!device->SystemDevice && AgxwUsesAgx3Backend(adapter) &&
         KeGetCurrentIrql() == PASSIVE_LEVEL) {
         ULONGLONG waitStart = KeQueryInterruptTime();
+        BOOLEAN busyAtEntry =
+            AgxwG17RenderVmBusyLocked(adapter, device->VmId);
+        BOOLEAN expired = FALSE;
+
         for (;;) {
             if (!AgxwG17RenderVmBusyLocked(adapter, device->VmId))
                 break;
-            if (KeQueryInterruptTime() - waitStart >= 2000ULL * 10000ULL)
+            (VOID)AgxwG17RenderCancelDepartingVmLocked(adapter,
+                                                       device->VmId);
+            if (!AgxwG17RenderVmBusyLocked(adapter, device->VmId))
                 break;
+            if (KeQueryInterruptTime() - waitStart >=
+                AGXW_DESTROY_PREDRAIN_MS * 10000ULL) {
+                expired = TRUE;
+                break;
+            }
             AgxwG17RenderPrepareIdleWaitLocked(adapter);
             AgxwDeviceUnlock(adapter);
             (VOID)AgxwCompletionWakeFromG17Irq(adapter);
             AgxwG17RenderWaitIdleEvent(adapter, -10000ll);
             AgxwDeviceLock(adapter);
         }
+        if (busyAtEntry)
+            AgxwG17RenderNoteDestroyPredrain(
+                adapter, TRUE,
+                (ULONG)((KeQueryInterruptTime() - waitStart) / 10000ULL),
+                expired);
     }
     if (device->OpenAllocationCount != 0u ||
         device->SystemContextCount != 0u ||
@@ -393,6 +452,8 @@ NTSTATUS AgxwDestroyDevice(HANDLE hDevice)
             }
         } else {
             adapter->UserDevices[device->VmId] = NULL;
+            AgxwSubmitResolutionInvalidateLocked(adapter);
+            AgxwDetachSourceAliasesOnResetLocked(adapter, FALSE, device->VmId);
         }
     }
     AgxwDeviceUnlock(adapter);

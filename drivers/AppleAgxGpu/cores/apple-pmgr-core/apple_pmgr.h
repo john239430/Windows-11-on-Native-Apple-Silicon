@@ -159,6 +159,9 @@ enum apple_pmgr_gpu_domain {
     APPLE_PMGR_GPU_DOMAIN_COUNT,
 };
 
+#define APPLE_PMGR_GPU_IO_NO_GPX     (1u << 0)
+#define APPLE_PMGR_GPU_IO_AFR_SHARED (1u << 1)
+
 struct apple_pmgr_gpu_io {
     void *opaque;
     int (*read)(void *opaque, enum apple_pmgr_gpu_domain domain,
@@ -166,6 +169,7 @@ struct apple_pmgr_gpu_io {
     int (*write)(void *opaque, enum apple_pmgr_gpu_domain domain,
                  uint32_t value);
     void (*stall_us)(void *opaque, uint32_t usec);
+    uint32_t flags;
 };
 
 struct apple_pmgr_gpu_power {

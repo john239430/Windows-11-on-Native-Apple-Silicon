@@ -156,10 +156,14 @@ static int validate_render_shape(
                      NTASI_AGX_MEMORY_INIT_BUFFER))
         return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;
     if (!global_role(plan, command_index, global_index++,
-                     NTASI_AGX_MEMORY_SCENE) ||
-        !global_role(plan, command_index, global_index++,
-                     NTASI_AGX_MEMORY_CONTROL_WORD) ||
-        global_index != command->global_count)
+                     NTASI_AGX_MEMORY_SCENE))
+        return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;
+    if (plan->gpu_generation != NTASI_AGX_GPU_GENERATION_G13) {
+        if (!global_role(plan, command_index, global_index++,
+                         NTASI_AGX_MEMORY_CONTROL_WORD))
+            return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;
+    }
+    if (global_index != command->global_count)
         return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;
 
     if (!vm_role(plan, command_index, vm_index++,
@@ -226,8 +230,8 @@ static int validate_plan(
                 return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;
         }
         if (global_role(plan, i,
-                        ((command->explicit_barrier_mask & 1u) != 0) +
-                        ((command->explicit_barrier_mask & 2u) != 0),
+                        (command->explicit_barrier_mask & 1u) +
+                        ((command->explicit_barrier_mask >> 1) & 1u),
                         NTASI_AGX_MEMORY_COMPUTE_WORK)) {
             rc = validate_compute_shape(plan, i);
         } else {

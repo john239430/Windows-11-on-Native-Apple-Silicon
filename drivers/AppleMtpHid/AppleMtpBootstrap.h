@@ -115,6 +115,16 @@ AppleMtpBootstrapRestart(
     APPLE_MTP_BOOTSTRAP_CONTEXT *Context
     );
 
+/*
+ * Re-arm an interface whose coprocessor lost power and booted again, as it does
+ * across hibernation.  Nothing the old firmware acknowledged is true any more,
+ * so a completed interface starts over too.  Immutable INIT data is retained.
+ */
+APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpBootstrapPowerLost(
+    APPLE_MTP_BOOTSTRAP_CONTEXT *Context
+    );
+
 APPLE_MTP_BOOTSTRAP_STATUS
 AppleMtpRecordGpioRequirement(
     APPLE_MTP_GPIO_REQUIREMENT *Requirement,

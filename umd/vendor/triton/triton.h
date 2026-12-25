@@ -190,6 +190,7 @@ typedef struct TRITON_DEVICE {
     ID3D11SamplerState             *pBlitSampler;
     ID3D11Buffer                   *pBlitCB;
     BOOL                            blitInitFailed;
+    UINT                            GpuGeneration;
 } TRITON_DEVICE, *PTRITON_DEVICE;
 
 /* Present GPU-done gate timing.  DestroyDevice's drain must outlast the gate's

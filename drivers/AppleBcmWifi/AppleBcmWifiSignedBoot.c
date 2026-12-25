@@ -423,7 +423,6 @@ int
 AppleBcmWifiChipRequiresSignedFirmware(uint32_t ChipCommonId)
 {
     switch (ChipCommonId & 0xffffu) {
-    case APPLE_BCM_WIFI_CHIP_ID_4387:
     case APPLE_BCM_WIFI_CHIP_ID_4388:
         return 1;
     default:

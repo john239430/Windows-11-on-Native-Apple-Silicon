@@ -119,6 +119,52 @@ uint32_t ntasi_mca_dart_tlb_flush_value(uint32_t sid);
 int ntasi_mca_dart_encode_ttbr(uint64_t l1_physical, uint32_t *out);
 
 /* ======================================================================== */
+/*  T6000 (J316s) legacy-register 16-KiB DART2 helpers                      */
+/* ======================================================================== */
+
+#define NTASI_MCA_T6000_DART_ERROR         0x0040u
+#define NTASI_MCA_T6000_DART_LOCK          0x0060u
+#define NTASI_MCA_T6000_DART_LOCKED        (1u << 15)
+#define NTASI_MCA_T6000_DART_STRENON       0x00FCu
+#define NTASI_MCA_T6000_DART_TCR_BASE      0x0100u
+#define NTASI_MCA_T6000_DART_TTBR_BASE     0x0200u
+#define NTASI_MCA_T6000_DART_TTBR_COUNT    4u
+#define NTASI_MCA_T6000_DART_TRANSLATE     (1u << 7)
+#define NTASI_MCA_T6000_DART_BYPASS_DART   (1u << 8)
+#define NTASI_MCA_T6000_DART_BYPASS_DAPF   (1u << 12)
+#define NTASI_MCA_T6000_DART_TTBR_VALID    (1u << 31)
+#define NTASI_MCA_T6000_DART_TTBR_ADDR_MASK 0x7FFFFFFFu
+
+enum ntasi_mca_t6000_dart_verdict {
+    NTASI_MCA_T6000_DART_OK = 0,
+    NTASI_MCA_T6000_DART_ERR_PAGE_SIZE = -1,
+    NTASI_MCA_T6000_DART_ERR_LOCKED = -2,
+    NTASI_MCA_T6000_DART_ERR_BUSY = -3
+};
+
+/*
+ * On 16-KiB-granule dart,t6000 (m1n1 src/dart.c, AppleBcmDartClient.c):
+ *   L2 = 2048 * 16 KiB = 32 MiB  (bits [24:14])
+ *   L1 = 2048 * 32 MiB = 64 GiB  (bits [35:25])
+ *   TTBR index = (iova >> 36) & 3 (each TTBR spans 64 GiB, NOT 1 GiB).
+ * Thus NTASI_MCA_DMA_IOVA_BASE (0x40000000, 1 GiB) resolves through TTBR0 L1[32].
+ */
+uint32_t ntasi_mca_t6000_dart_ttbr_index(uint64_t iova);
+uint32_t ntasi_mca_t6000_dart_l1_index(uint64_t iova);
+int ntasi_mca_t6000_dart_encode_ttbr(uint64_t l1_physical, uint32_t *out);
+
+/*
+ * Validate one dart,t6000 bank before installing SID-2 translation.
+ * Boot firmware (iBoot and Project Mu AppleDartIoMmuDxe) leaves unused streams
+ * enabled in bypass mode (TCR = BYPASS_DART | BYPASS_DAPF, STRENON bit set,
+ * TTBR[0..3] = 0).  Refuse only incompatible granule, CONFIG_LOCK, or an
+ * active live translation (TRANSLATE set with any valid TTBR).
+ */
+int ntasi_mca_t6000_dart_validate_bank(uint32_t params1, uint32_t lock_reg,
+                                       uint32_t tcr, const uint32_t ttbr[4],
+                                       uint32_t *first_nonzero_ttbr);
+
+/* ======================================================================== */
 /*  The cyclic capture ring                                                 */
 /* ======================================================================== */
 

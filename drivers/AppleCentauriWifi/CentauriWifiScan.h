@@ -17,9 +17,15 @@ typedef enum _CEN_SCAN_PHASE {
     CenScanStopping,
     CenScanDone
 } CEN_SCAN_PHASE;
+/* Firmware and Linux limit: four SSIDs per scan request. */
+#define CEN_SCAN_SSID_MAX 4u
+typedef struct _CEN_SCAN_SSID {
+    UCHAR Length;
+    UCHAR Ssid[32];
+} CEN_SCAN_SSID;
 typedef struct _CEN_SCAN_STATE {
     CEN_SCAN_PHASE Phase;
-    ULONG Chunk, ChannelsBase, DoneBase, InvalidFrames, DroppedEntries, Revision;
+    ULONG Chunk, ChunkCount, ChunkChannels, ChannelsBase, DoneBase, InvalidFrames, DroppedEntries, Revision;
     ULONGLONG CommandDeadline, ChunkDeadline, OverallDeadline;
     USHORT Sequence, PortId, AckStatus, TerminalStatus;
     ULONG TransactionId;
@@ -35,6 +41,11 @@ BOOLEAN WifiScanActive(const struct _WIFI_DEVICE *W);
 /* Caller owns Bus.Lock for Begin/Step/Cancel and WifiPoll. An asynchronous
  * owner must release it between steps and notify packet queues outside it.
  * No pointer into Entries may outlive that owner's scan generation. */
+/* Optional, immediately before WifiScanBegin: probe for these SSIDs by name
+ * (hidden networks), or listen only. Refused while a scan runs, and directed
+ * SSIDs need the profile-27 scan; a refused call changes nothing. */
+NTSTATUS WifiScanConfigure(struct _WIFI_DEVICE *W, const CEN_SCAN_SSID *Ssids, ULONG Count,
+                           BOOLEAN Passive);
 NTSTATUS WifiScanBegin(struct _WIFI_DEVICE *W, ULONG BudgetMs);
 NTSTATUS WifiScanStep(struct _WIFI_DEVICE *W);
 VOID WifiScanCancel(struct _WIFI_DEVICE *W);

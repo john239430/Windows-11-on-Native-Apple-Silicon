@@ -14,6 +14,7 @@ typedef struct _CEN_WDI_CONNECT {
     struct { UCHAR Bssid[6]; UCHAR Channel, Band; } Bss[CEN_WDI_CONNECT_BSS_LIMIT];
     BOOLEAN RsnaPsk, Ccmp, HiddenNetwork, Roam, MfpEnabled;
     BOOLEAN Rsna; /* WDI_AUTH_ALGO_RSNA (WPA2-Enterprise, 802.1X) offered */
+    BOOLEAN Open; /* 80211_OPEN authentication with cipher NONE (so not WEP) */
 } CEN_WDI_CONNECT;
 typedef struct _CEN_WDI_ASSOCIATION {
     UCHAR Bssid[6];
@@ -57,6 +58,7 @@ typedef struct _CEN_WDI_LINK_STATE {
 typedef struct _CEN_WDI_STATISTICS {
     UCHAR Peer[6];
     UINT64 TxFrames, RxFrames, TxFailed;
+    ULONG Phy; /* WDI_PHY_TYPE, 0 = VHT */
 } CEN_WDI_STATISTICS;
 typedef struct _CEN_WDI_SCAN_DIAG {
     ULONG ModeWords;       /* AllowedScanType | (ScanRepeatCount << 8) | (ScanTrigger << 16) | (LiveUpdatesNeeded << 24) */

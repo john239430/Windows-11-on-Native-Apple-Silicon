@@ -97,7 +97,10 @@ enum asi_dcp_dcpep_runtime_status {
 /* A pushed command must either receive its ACK or poison the live command
  * channel within a bounded time. The display worker arms its wake for this
  * exact deadline, so a lost interrupt cannot leave CTX=CMD owned forever. */
-#define ASI_DCP_DCPEP_ASYNC_TIMEOUT_US UINT64_C(500000)
+/* Steady-state pushed commands (A407/A408) share DCP with login bursts,
+ * brightness updates, and video composition. A 2 s deadline avoids false
+ * runtime teardowns during scheduling/DCP stalls while keeping faults bounded. */
+#define ASI_DCP_DCPEP_ASYNC_TIMEOUT_US UINT64_C(2000000)
 #define ASI_DCP_DCPEP_WAIT_INTERVAL_US 100u
 
 /*
@@ -201,6 +204,8 @@ struct asi_dcp_dcpep_runtime {
      * absolute, not relative; zero disables it (the default -- the IBOOT
      * path never arms it, so its timing is untouched).
      *
+     * A boot swap also shares this deadline across pushed A407 and A408
+     * and the D589 wait. A push snapshots it before the caller restores it.
      * The IOMFB bring-up chain arms this ONCE for the WHOLE A401..A411 chain
      * before its first call and clears it after.  Every call -- outer or
      * nested -- checks it on every wait iteration, message or silence, so no
@@ -322,6 +327,16 @@ int asi_dcp_dcpep_runtime_initialize(
  * output with a NONZERO output_len is still ERR_ARGUMENT.
  */
 int asi_dcp_dcpep_runtime_call(
+    struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
+    const void *input, uint32_t input_len, uint32_t output_len,
+    uint8_t *output, size_t output_capacity);
+
+/*
+ * Top-level synchronous call on the out-of-band command channel (OOBCMD).
+ * Used for firmware 27.2 / H17P display S2R wake set_power_state(1).
+ * Must be called at depth zero (no pending CMD call, not inside a callback).
+ */
+int asi_dcp_dcpep_runtime_call_oob(
     struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
     const void *input, uint32_t input_len, uint32_t output_len,
     uint8_t *output, size_t output_capacity);

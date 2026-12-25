@@ -23,14 +23,17 @@ extern "C" {
  * that mattered, because this pool is the whole GPU-visible budget and sizing
  * decisions were being reasoned about against the comment. */
 #define AGXW_BACKING_POOL_V1_DATA_SIZE UINT64_C(0x40000000)
+#define AGXW_BACKING_POOL_V1_MAX_DATA_SIZE UINT64_C(0x100000000)
 #define AGXW_BACKING_POOL_V1_RESERVATION_SIZE \
     (AGXW_BACKING_POOL_V1_HEADER_SIZE + AGXW_BACKING_POOL_V1_DATA_SIZE)
 #define AGXW_BACKING_POOL_V1_PAGE_COUNT 65536u
+#define AGXW_BACKING_POOL_V1_MAX_PAGE_COUNT 262144u
 
 /* VidMm places allocations from a Use64KBPages segment on 64-KiB boundaries.
  * AGX addresses that storage as four consecutive native 16-KiB leaves. */
 #define AGXW_BACKING_POOL_LOCAL_SEGMENT_ALIGNMENT UINT64_C(0x10000)
 #define AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE UINT64_C(0x10000000)
+#define AGXW_BACKING_POOL_T6000_LOCAL_SEGMENT_SIZE UINT64_C(0x20000000)
 
 #define AGXW_BACKING_POOL_V1_FLAG_RESERVED (UINT32_C(1) << 0)
 #define AGXW_BACKING_POOL_V1_FLAG_INSTALLED (UINT32_C(1) << 1)
@@ -126,7 +129,30 @@ struct agxw_backing_pool_v1_partition {
 uint32_t agxw_backing_pool_crc32(const void *data, size_t length);
 
 /* Validate the complete 16-KiB header page, not merely its first 128 bytes.
- * The output is written only on success. */
+ * The output is written only on success. `expected_*` is the live adapter
+ * identity, so a J414s handoff cannot be replayed on a T6000 (or the reverse). */
+int agxw_backing_pool_v1_validate_for_identity(
+    const void *header_page,
+    size_t header_page_size,
+    uint64_t resource_base,
+    uint64_t resource_size,
+    uint32_t expected_chip_id,
+    uint16_t expected_gpu_generation,
+    uint8_t expected_gpu_variant,
+    struct agxw_backing_pool_v1 *out_header);
+
+/* Accept either boot identity this driver supports: J414s/T6020
+ * (0x6020, G14, 'S') or J316s/T6000 (0x6000, G13, 'S'). The KMD calls this
+ * before PMGR power-up, when the live identity registers are still unread;
+ * StartDevice rechecks the header against the measured identity afterwards. */
+int agxw_backing_pool_v1_validate_supported(
+    const void *header_page,
+    size_t header_page_size,
+    uint64_t resource_base,
+    uint64_t resource_size,
+    struct agxw_backing_pool_v1 *out_header);
+
+/* Compatibility entry point: the J414s/T6020 identity 0x6020, G14, 'S'. */
 int agxw_backing_pool_v1_validate(
     const void *header_page,
     size_t header_page_size,

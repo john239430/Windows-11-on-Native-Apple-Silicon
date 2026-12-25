@@ -34,11 +34,20 @@
 struct TRITON_DEVICE;
 
 int tritonFirstDrawGate(void);
+/* Clears HONEYKRISP_RT_DEVICE in both environment views after an admission
+ * on an adapter older than G15, which has no runtime-device bridge. */
+void tritonFdBridgeOff(unsigned generation);
 void tritonFdLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void tritonFdLogStack(const char *who);
 /* Nonzero only when the driver key has AgxwFirstDrawPresent (REG_DWORD) =
  * TRITON_FD_MAGIC: the real present path. Otherwise LOOK ONLY. */
 int tritonFdPresentReal(void);
+/* Nonzero only when the driver key has AgxwSharedBgraOnly (REG_DWORD) = 1:
+ * the old rule that only 32-bit BGRA/RGBA textures get a shareable runtime
+ * allocation. Every other MISC_SHARED texture (DComp's A8_UNORM mask
+ * surfaces, FP16/10-bit surfaces) was then created process-local, so DWM
+ * could never open it. Absent or any other value: those formats are shared. */
+int tritonFdSharedBgraOnly(void);
 /* Device call map, first-draw (latch winner) process only. */
 int tritonFdMapOn(void);
 void tritonFdRuntimeError(const char *where, HRESULT hr);

@@ -3815,19 +3815,36 @@ NTSTATUS AppleIspT8152StreamStart(_Inout_ PNTASI_ISP_DEVICE Device)
 VOID AppleIspT8152StreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     APPLE_ISP_T8152_STATE *s = &Device->T8152;
+    BOOLEAN wasStreaming;
+    ULONG submitted = 0u;
+    KIRQL irql;
 
     AppleIspPollStop(Device);
 
-    if (Device->Streaming) {
-        Device->Streaming = FALSE;
+    wasStreaming = Device->Streaming;
+    Device->Streaming = FALSE;
+    InterlockedExchange(&Device->ResubmitPending, 0);
 
+    KeAcquireSpinLock(&Device->StateLock, &irql);
+    for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i)
+        submitted += Device->FrameSlot[i].submitted ? 1u : 0u;
+    for (ULONG i = 0; i < NTASI_ISP_META_BUFFERS; ++i)
+        submitted += Device->MetaSlot[i].submitted ? 1u : 0u;
+    for (ULONG i = 0; i < NTASI_ISP_T8152_CAPMETA_BUFFERS; ++i)
+        submitted += Device->CapMetaSlot[i].submitted ? 1u : 0u;
+    KeReleaseSpinLock(&Device->StateLock, irql);
+
+    if (wasStreaming || submitted > 0u) {
         PUCHAR blk = Device->CommandBlock;
         size_t spc = (size_t)Device->Layout.cmd_space;
         if (blk && s->CmdReady && !s->Crashed) {
-            size_t len = ntasi_isp_cmd_ch_stop(blk, spc, 0u);
-            if (len && NT_SUCCESS(AppleIspT8152CommandSend(Device, (ULONG)len, 0u))) {
-                s->CilStopAnswered = TRUE;
-                s->PioStopOk = TRUE;
+            size_t len;
+            if (wasStreaming) {
+                len = ntasi_isp_cmd_ch_stop(blk, spc, 0u);
+                if (len && NT_SUCCESS(AppleIspT8152CommandSend(Device, (ULONG)len, 0u))) {
+                    s->CilStopAnswered = TRUE;
+                    s->PioStopOk = TRUE;
+                }
             }
 
             len = ntasi_isp_cmd_ch_buffer_return(blk, spc, 0u);
@@ -3836,9 +3853,8 @@ VOID AppleIspT8152StreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
                 s->PioReturnOk = TRUE;
             }
 
-            for (ULONG w = 0; w < 100u; ++w) {
+            for (ULONG w = 0; w < NTASI_ISP_STREAM_DRAIN_MS; ++w) {
                 ULONG out = 0u;
-                KIRQL irql;
                 AppleIspT8152ServiceChannels(Device);
                 KeAcquireSpinLock(&Device->StateLock, &irql);
                 for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i)

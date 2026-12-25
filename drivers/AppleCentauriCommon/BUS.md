@@ -52,6 +52,48 @@ Linux reference: `centauri_port.c`, `centauri_pci.c` and `centauri_ipc.c` at
 `78828af3d92757f15a2fae3eeac3ed1e31d17970`. The port register sequence is a
 behavioral reference; Windows resource and PnP ownership are implemented here.
 
+## Sleep and hibernation (failure model written before the change)
+
+Windows sends the radios D3, then this bus D3, then (on resume or an aborted
+hibernation) this bus D0, then the radios D0. After S4 iBoot has cold-booted
+the N1: Aura's handoff brought the link up again, the ROM is at stage 0, the
+DART is reset. Memory, including every DMA page the core handed out, comes
+back exactly as it was written to the image.
+
+- S1. The bus D3 frees the core (provider stop: leases abandoned, DART
+  disabled, every slot page released) while the radios still hold their
+  context and window pages. Their D0 then writes rings into freed pool.
+  The bus D3 must not release any page a radio still holds.
+- S2. The N1 firmware accepts one IPC start per function per load
+  (`Acquire` comment, `CEN_RECOVERY_REUSE`). A radio that starts its rings
+  again on the same load never completes, warm or cold. The only way back
+  is the owner reloading the firmware: a bus restart that re-enumerates both
+  radios.
+- S3. A radio D0 that touches the endpoint while PERST is asserted or the
+  link is down (BAR or configuration access) can fault the CPU. Radio D0
+  after D3 must not touch the endpoint at all.
+- S4. The function-0 (Control) firmware keeps DMA running into its buffers
+  while the image is written, so the image holds pages that changed under
+  it. The bus D3 must clamp the whole N1 (PERST plus root port) the way
+  release does, after the radios have quieted their functions.
+- S5. The restart is spent against the crash-recovery budget (three per
+  hour); a user who hibernates three times in an hour keeps Wi-Fi off. The
+  resume restart must not count against that budget, and it is still at
+  most one per start.
+- S6. `WdfDeviceSetFailed` from inside this device's own `D0Entry` runs
+  against a PnP state machine that is still completing the power-up. The
+  restart is queued from a work item after `D0Entry` returns.
+- S7. A raw `N1_RELINK_CALL` HVC (no capability probe, not on the boot CPU)
+  sent from D0. Aura serves N1 calls on the boot CPU only, and old images
+  answer INVALID. The relink belongs to prepare (`Relink`, probed and
+  pinned), which the restart runs.
+- S8. Resume after the first start failed (phase never reached READY): there
+  is nothing to reload; D0 keeps reporting not-ready as before, without a
+  restart loop.
+- S9. The clamp in D3 fails (PERST readback): the bus records it and still
+  requests the restart on D0; release then retries the drain and keeps the
+  pages pinned if it fails again (the existing rule above).
+
 ## Implementation and evidence
 
 `AppleCentauriBus.sys` supplies the concrete KMDF bus and host operations.
@@ -105,8 +147,14 @@ MSI programming. The Control/DART model separately covers 26 scenarios.
 and deterministic-artifact checks for all three `.sys` images, the library,
 the Wi-Fi control utility, and their mandatory PE validation receipts.
 
-The WDF bus and PnP lifecycle remain unexecuted. Mu must publish the exclusive
-ownership handoff before this driver can bind. General suspend/resume, reusable
-radio epochs and recovery of quarantined allocations are not implemented.
-Do not install this source build on a generic PCI N1 root or describe the model
-as evidence of Windows wireless operation.
+The bus runs on J815 (T8142, Windows 11 ARM64 26100) and brings up both radios.
+Mu must publish the exclusive ownership handoff before this driver can bind.
+When a radio asks for it, the bus restarts itself and reloads the chip, once
+per start and at most three times per hour. A radio asks when it is started a
+second time in one firmware load (a driver restart or update, or disabling and
+enabling the device). On J815 restarting the Wi-Fi device reloaded the chip and
+Wi-Fi was back online 11.5 s later, with Bluetooth reloaded alongside it.
+Reloading after a firmware fault is not proven: on J815 a fault injected into
+Wi-Fi (`AppleCentauriWifiTestFaultV1`) hung the machine during the reload, with
+no bugcheck. Suspend/resume and recovery of quarantined allocations are not
+implemented. Do not install this build on a generic PCI N1 root.

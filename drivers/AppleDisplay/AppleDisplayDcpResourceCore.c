@@ -12,6 +12,15 @@ static const struct asi_disp_dcp_memory_resource expected_memory[] = {
     {ASI_DISP_DCP_REG3_BASE, ASI_DISP_DCP_REG3_LENGTH},
 };
 
+static const struct asi_disp_dcp_memory_resource expected_memory_t6000[] = {
+    {ASI_DISP_T6000_DCP_REG0_BASE, ASI_DISP_T6000_DCP_REG0_LENGTH},
+    {ASI_DISP_T6000_DCP_DART_BASE, ASI_DISP_DCP_DART_LENGTH},
+    {ASI_DISP_T6000_DISP0_DART_BASE, ASI_DISP_DISP0_DART_LENGTH},
+    {ASI_DISP_T6000_DCP_REG1_BASE, ASI_DISP_DCP_REG1_LENGTH},
+    {ASI_DISP_T6000_DCP_REG2_BASE, ASI_DISP_DCP_REG2_LENGTH},
+    {ASI_DISP_T6000_DCP_REG3_BASE, ASI_DISP_DCP_REG3_LENGTH},
+};
+
 /* The raw ACPI GSIVs DISP.asl may publish, kept as documentation of what the
  * firmware side is allowed to grant. They are NOT used to validate the vectors
  * the miniport receives: those come from the translated resource list, where
@@ -25,7 +34,8 @@ static const struct asi_disp_dcp_memory_resource expected_memory[] = {
  * idle and would storm at DIRQL.
  */
 
-static int match_memory(const struct asi_disp_dcp_memory_resource *resource)
+static int match_memory(const struct asi_disp_dcp_memory_resource *expected_memory,
+                        const struct asi_disp_dcp_memory_resource *resource)
 {
     size_t role;
 
@@ -59,7 +69,8 @@ static int ranges_overlap(
     return left->start < right_end && right->start < left_end;
 }
 
-int asi_disp_dcp_resources_validate(
+static int validate_layout(
+    const struct asi_disp_dcp_memory_resource *expected_memory,
     const struct asi_disp_dcp_memory_resource *memory, size_t memory_count,
     const uint32_t *interrupts, size_t interrupt_count,
     struct asi_disp_dcp_resource_inventory *inventory)
@@ -82,7 +93,7 @@ int asi_disp_dcp_resources_validate(
     }
     memset(inventory, 0, sizeof(*inventory));
     for (index = 0; index < memory_count; index++) {
-        int role = match_memory(&memory[index]);
+        int role = match_memory(expected_memory, &memory[index]);
         if (role < 0) {
             size_t expected;
 
@@ -189,4 +200,19 @@ int asi_disp_boot_framebuffer_matches(
     required = (uint64_t)pitch * (uint64_t)height;
     return inventory->boot_framebuffer.start == physical_address &&
            inventory->boot_framebuffer.length >= required;
+}
+
+int asi_disp_dcp_resources_validate(
+    const struct asi_disp_dcp_memory_resource *memory, size_t memory_count,
+    const uint32_t *interrupts, size_t interrupt_count,
+    struct asi_disp_dcp_resource_inventory *inventory)
+{
+    int result = validate_layout(expected_memory, memory, memory_count,
+                                 interrupts, interrupt_count, inventory);
+
+    if (result != ASI_DISP_DCP_RESOURCE_ERR_MEMORY) {
+        return result;
+    }
+    return validate_layout(expected_memory_t6000, memory, memory_count,
+                           interrupts, interrupt_count, inventory);
 }

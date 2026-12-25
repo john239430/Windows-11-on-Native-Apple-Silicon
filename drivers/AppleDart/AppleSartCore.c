@@ -39,6 +39,14 @@ const struct ntasi_sart_params ntasi_sart_params_v3 = {
     .flags_allow = 0xff,
 };
 
+const struct ntasi_sart_params ntasi_sart_params_v4 = {
+    .gen = NTASI_SART_GEN_V4,
+    .config_flags_mask = 0, /* CONFIG holds the raw flags byte, not a bitfield */
+    .config_size_mask = 0,  /* SIZE is a separate register at +0xc0 */
+    .size_max = (uint32_t)NTASI_SART_GENMASK(29, 0), /* 0x3fffffff */
+    .flags_allow = 0xff,
+};
+
 uint32_t ntasi_sart_field_shift(uint32_t mask)
 {
     uint32_t shift = 0;
@@ -79,7 +87,9 @@ int ntasi_sart_reg_paddr(const struct ntasi_sart_params *params, unsigned index,
     if (index >= NTASI_SART_MAX_ENTRIES)
         return NTASI_SART_ERR_INDEX;
 
-    *offset = NTASI_SART_PADDR_OFFSET(index);
+    *offset = params->gen == NTASI_SART_GEN_V4 ?
+              NTASI_SART_V4_PADDR_OFFSET(index) :
+              NTASI_SART_PADDR_OFFSET(index);
     return NTASI_SART_OK;
 }
 
@@ -90,11 +100,15 @@ int ntasi_sart_reg_size(const struct ntasi_sart_params *params, unsigned index,
         return NTASI_SART_ERR_ARGUMENT;
     if (index >= NTASI_SART_MAX_ENTRIES)
         return NTASI_SART_ERR_INDEX;
-    if (params->gen != NTASI_SART_GEN_V3)
-        return NTASI_SART_ERR_ARGUMENT; /* no SIZE register on v0/v2 */
-
-    *offset = NTASI_SART_SIZE_OFFSET(index);
-    return NTASI_SART_OK;
+    if (params->gen == NTASI_SART_GEN_V3) {
+        *offset = NTASI_SART_SIZE_OFFSET(index);
+        return NTASI_SART_OK;
+    }
+    if (params->gen == NTASI_SART_GEN_V4) {
+        *offset = NTASI_SART_V4_SIZE_OFFSET(index);
+        return NTASI_SART_OK;
+    }
+    return NTASI_SART_ERR_ARGUMENT; /* no SIZE register on v0/v2 */
 }
 
 int ntasi_sart_entry_encode(const struct ntasi_sart_params *params, unsigned index, uint8_t flags,
@@ -123,12 +137,16 @@ int ntasi_sart_entry_encode(const struct ntasi_sart_params *params, unsigned ind
 
     struct ntasi_sart_entry_regs out;
     out.config.offset = NTASI_SART_CONFIG_OFFSET(index);
-    out.paddr.offset = NTASI_SART_PADDR_OFFSET(index);
+    out.paddr.offset = params->gen == NTASI_SART_GEN_V4 ?
+                       NTASI_SART_V4_PADDR_OFFSET(index) :
+                       NTASI_SART_PADDR_OFFSET(index);
     out.paddr.value = (uint32_t)paddr_pages;
 
-    if (params->gen == NTASI_SART_GEN_V3) {
+    if (params->gen == NTASI_SART_GEN_V3 || params->gen == NTASI_SART_GEN_V4) {
         out.config.value = (uint32_t)flags;
-        out.size.offset = NTASI_SART_SIZE_OFFSET(index);
+        out.size.offset = params->gen == NTASI_SART_GEN_V4 ?
+                          NTASI_SART_V4_SIZE_OFFSET(index) :
+                          NTASI_SART_SIZE_OFFSET(index);
         out.size.value = (uint32_t)size_pages;
         out.num_writes = 3;
     } else {
@@ -154,7 +172,7 @@ int ntasi_sart_entry_decode(const struct ntasi_sart_params *params,
     if (params == NULL || regs == NULL || flags == NULL || paddr == NULL || size == NULL)
         return NTASI_SART_ERR_ARGUMENT;
 
-    if (params->gen == NTASI_SART_GEN_V3) {
+    if (params->gen == NTASI_SART_GEN_V3 || params->gen == NTASI_SART_GEN_V4) {
         *flags = (uint8_t)(regs->config & 0xffu);
         *size = (uint64_t)regs->size << NTASI_SART_PAGE_SHIFT;
     } else {

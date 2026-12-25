@@ -1,0 +1,60 @@
+; SPDX-License-Identifier: MIT
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = AppleDisplayExt.cat
+DriverVer   = 12/24/2026,0.1.28.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleDisplayExt.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%AppleDisplayExt.DeviceDesc% = AppleDisplayExt_Device, ROOT\AURA8181
+%AppleDisplayExt.DeviceDesc% = AppleDisplayExt_Device, ACPI\AURA8181
+
+[AppleDisplayExt_Device.NTARM64]
+CopyFiles = Drivers_Dir
+
+[AppleDisplayExt_Device.NTARM64.HW]
+AddReg = AppleDisplayExt_HW_AddReg
+
+[AppleDisplayExt_HW_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;LS)"
+
+[Drivers_Dir]
+AppleDisplayExt.sys
+
+[AppleDisplayExt_Device.NTARM64.Services]
+AddService = AppleDisplayExt,%SPSVCINST_ASSOCSERVICE%,AppleDisplayExt_Service_Inst
+
+[AppleDisplayExt_Service_Inst]
+DisplayName    = %AppleDisplayExt.SVCDESC%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\AppleDisplayExt.sys
+
+[AppleDisplayExt_Device.NTARM64.Wdf]
+KmdfService = AppleDisplayExt, AppleDisplayExt_wdfsect
+
+[AppleDisplayExt_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE     = 0x00000002
+ManufacturerName           = "Aurora Silicon"
+DiskName                   = "Apple External Display Driver Disk"
+AppleDisplayExt.DeviceDesc = "Apple External DisplayPort Controller (dcpext)"
+AppleDisplayExt.SVCDESC    = "Apple External DisplayPort Service"

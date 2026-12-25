@@ -92,6 +92,8 @@ struct ntasi_agx_submission_vm_spec {
 };
 
 struct ntasi_agx_submission_memory_options {
+    /* NTASI_AGX_GPU_GENERATION_DEFAULT keeps the G14X layouts. */
+    uint32_t gpu_generation;
     uint32_t measured_clusters;
     bool debug_disable_clustering;
     uint64_t init_buffer_mask; /* one bit per hardware command */
@@ -129,6 +131,7 @@ struct ntasi_agx_submission_command_memory {
 
 struct ntasi_agx_submission_memory_plan {
     uint32_t command_count;
+    uint32_t gpu_generation;
     uint32_t global_count;
     uint32_t vm_count;
     uint64_t final_tpc_size;

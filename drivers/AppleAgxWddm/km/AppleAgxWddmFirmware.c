@@ -14,6 +14,37 @@
 #define AGXW_FW_IOMAP_TAG 'IFWA'
 #define AGXW_FW_HEAP_TAG 'HFWA'
 
+_Static_assert(sizeof(struct ntasi_agx_initdata_g13_v13_5_addresses) ==
+                   sizeof(struct ntasi_agx_initdata_g14x_v13_5_addresses),
+               "G13 and G14X initdata address records must stay layout-identical");
+
+static BOOLEAN AgxwFirmwareIsG13(PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL &&
+           Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION;
+}
+
+static size_t AgxwFirmwareHwDataASize(PAGXW_ADAPTER Adapter)
+{
+    return AgxwFirmwareIsG13(Adapter)
+               ? NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_SIZE
+               : NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE;
+}
+
+static size_t AgxwFirmwareHwDataBSize(PAGXW_ADAPTER Adapter)
+{
+    return AgxwFirmwareIsG13(Adapter)
+               ? NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_SIZE
+               : NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE;
+}
+
+static size_t AgxwFirmwareGlobalsSize(PAGXW_ADAPTER Adapter)
+{
+    return AgxwFirmwareIsG13(Adapter)
+               ? NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE
+               : NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE;
+}
+
 static VOID AgxwFirmwarePagesRelease(
     PAGXW_ADAPTER Adapter, PAGXW_KERNEL_ALLOCATION Allocation)
 {
@@ -333,15 +364,21 @@ static NTSTATUS AgxwFirmwarePopulateIoMappings(PAGXW_ADAPTER Adapter)
     if (blob == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
-    core_status = ntasi_agx_iomap_blob_precheck(
-        blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
-        AGXW_CHIP_ID_T6020, NULL, NULL);
+    {
+        const uint32_t chip_id = AgxwFirmwareIsG13(Adapter)
+                                     ? AGXW_T6000_CHIP_ID
+                                     : AGXW_CHIP_ID_T6020;
+
+        core_status = ntasi_agx_iomap_blob_precheck(
+            blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+            chip_id, NULL, NULL);
+    }
     if (core_status != NTASI_AGX_IOMAP_OK) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     core_status = ntasi_agx_iomap_build(
-        AGXW_CHIP_ID_T6020, 13u, 5u, entries,
-        RTL_NUMBER_OF(entries), &count);
+        AgxwFirmwareIsG13(Adapter) ? AGXW_T6000_CHIP_ID : AGXW_CHIP_ID_T6020,
+        13u, 5u, entries, RTL_NUMBER_OF(entries), &count);
     if (core_status != NTASI_AGX_IOMAP_OK ||
         count != NTASI_AGX_IOMAP_MAX_ENTRIES) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -442,14 +479,15 @@ static NTSTATUS AgxwFirmwarePopulateIoMappings(PAGXW_ADAPTER Adapter)
         next_dva += span;
     }
 
+    const size_t hwdata_b_size = AgxwFirmwareHwDataBSize(Adapter);
+
     core_status = ntasi_agx_iomap_blob_write(
-        blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
-        entries, count);
+        blob, hwdata_b_size, entries, count);
     if (core_status != NTASI_AGX_IOMAP_OK) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto done;
     }
-    {
+    if (!AgxwFirmwareIsG13(Adapter)) {
         SIZE_T sram_pages = (SIZE_T)(
             NTASI_AGX_IOMAP_T602X_SRAM_SIZE /
             NTASI_AGX_UAT_PAGE_SIZE);
@@ -492,10 +530,13 @@ static NTSTATUS AgxwFirmwarePopulateIoMappings(PAGXW_ADAPTER Adapter)
         if (!retained_mappings)
             Adapter->MmioMappingCount = record_index;
         if (ntasi_agx_iomap_blob_write_sram_ptr(
-                blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+                blob, hwdata_b_size,
                 next_dva) != NTASI_AGX_IOMAP_OK) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
         }
+    } else if (ntasi_agx_iomap_blob_write_sram_ptr(
+                   blob, hwdata_b_size, 0u) != NTASI_AGX_IOMAP_OK) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     if (retained_mappings &&
@@ -513,6 +554,11 @@ NTSTATUS AgxwFirmwareRebuildRetainedGraph(PAGXW_ADAPTER Adapter)
     struct ntasi_agx_initdata_root_verstamped *root;
     struct ntasi_agx_initdata_region_b_g14x *runtime;
     struct ntasi_agx_initdata_fw_status *fw_status;
+    struct ntasi_agx_initdata_g13_v13_5_addresses g13_addresses;
+    BOOLEAN g13;
+    size_t hwdata_a_size;
+    size_t hwdata_b_size;
+    size_t globals_size;
     NTSTATUS status;
     uint32_t index;
     int result;
@@ -524,15 +570,21 @@ NTSTATUS AgxwFirmwareRebuildRetainedGraph(PAGXW_ADAPTER Adapter)
         Adapter->InitdataAllocationCount != NTASI_AGX_INITDATA_ALLOC_COUNT ||
         Adapter->MmioMappingCount == 0u || Adapter->HeapSetState == NULL)
         return STATUS_INVALID_DEVICE_STATE;
+    g13 = AgxwFirmwareIsG13(Adapter);
+    hwdata_a_size = AgxwFirmwareHwDataASize(Adapter);
+    hwdata_b_size = AgxwFirmwareHwDataBSize(Adapter);
+    globals_size = AgxwFirmwareGlobalsSize(Adapter);
+    RtlCopyMemory(&g13_addresses, &Adapter->InitdataAddresses,
+                  sizeof(g13_addresses));
     if (Adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A] == NULL ||
         Adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_A] <
-            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE ||
+            hwdata_a_size ||
         Adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B] == NULL ||
         Adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_B] <
-            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE ||
+            hwdata_b_size ||
         Adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS] == NULL ||
         Adapter->ApertureLengths[NTASI_AGX_RESOURCE_GLOBALS] <
-            NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE)
+            globals_size)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     for (index = 0u; index < Adapter->InitdataAllocationCount; index++) {
@@ -545,9 +597,6 @@ NTSTATUS AgxwFirmwareRebuildRetainedGraph(PAGXW_ADAPTER Adapter)
             record->Backing.CpuAddress == NULL ||
             record->Backing.Size < planned->map_size)
             return STATUS_INVALID_DEVICE_STATE;
-        /* Every byte is firmware-private or firmware-shared backing. ASC is
-         * physically stopped and all transient submission owners are gone,
-         * so a fresh epoch must not inherit even an unused stale channel word. */
         RtlZeroMemory(record->Backing.CpuAddress, record->Backing.Size);
     }
 
@@ -555,17 +604,17 @@ NTSTATUS AgxwFirmwareRebuildRetainedGraph(PAGXW_ADAPTER Adapter)
         Adapter->InitdataAllocations[
             NTASI_AGX_INITDATA_ALLOC_HWDATA_A].Backing.CpuAddress,
         Adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A],
-        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE);
+        hwdata_a_size);
     RtlCopyMemory(
         Adapter->InitdataAllocations[
             NTASI_AGX_INITDATA_ALLOC_HWDATA_B].Backing.CpuAddress,
         Adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B],
-        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE);
+        hwdata_b_size);
     RtlCopyMemory(
         Adapter->InitdataAllocations[
             NTASI_AGX_INITDATA_ALLOC_GLOBALS].Backing.CpuAddress,
         Adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS],
-        NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+        globals_size);
 
     status = AgxwFirmwarePopulateIoMappings(Adapter);
     if (!NT_SUCCESS(status))
@@ -579,29 +628,56 @@ NTSTATUS AgxwFirmwareRebuildRetainedGraph(PAGXW_ADAPTER Adapter)
     fw_status = (struct ntasi_agx_initdata_fw_status *)
         Adapter->InitdataAllocations[
             NTASI_AGX_INITDATA_ALLOC_FW_STATUS].Backing.CpuAddress;
-    result = ntasi_agx_initdata_g14x_v13_5_build(
-        root, runtime, &Adapter->InitdataAddresses);
-    if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
-        result = ntasi_agx_initdata_g14x_v13_5_channels_publish(
-            runtime, fw_status,
-            Adapter->InitdataPlan.allocations[
-                NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].dva,
-            Adapter->InitdataPlan.allocations[
-                NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].data_size,
-            Adapter->InitdataPlan.allocations[
-                NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].dva,
-            Adapter->InitdataPlan.allocations[
-                NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].data_size);
+    if (g13) {
+        result = ntasi_agx_initdata_g13_v13_5_build(
+            root, (struct ntasi_agx_initdata_region_b *)runtime,
+            &g13_addresses);
+        if (result == NTASI_AGX_INITDATA_G13_V13_5_OK) {
+            result = ntasi_agx_initdata_g13_v13_5_channels_publish(
+                (struct ntasi_agx_initdata_region_b *)runtime, fw_status,
+                Adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].dva,
+                Adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].data_size,
+                Adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].dva,
+                Adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].data_size);
+        }
+        if (result == NTASI_AGX_INITDATA_G13_V13_5_OK) {
+            result = ntasi_agx_initdata_g13_v13_5_stats_frag_init(
+                Adapter->InitdataAllocations[
+                    NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.CpuAddress,
+                Adapter->InitdataAllocations[
+                    NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.Size);
+        }
+        if (result != NTASI_AGX_INITDATA_G13_V13_5_OK)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    } else {
+        result = ntasi_agx_initdata_g14x_v13_5_build(
+            root, runtime, &Adapter->InitdataAddresses);
+        if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+            result = ntasi_agx_initdata_g14x_v13_5_channels_publish(
+                runtime, fw_status,
+                Adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].dva,
+                Adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].data_size,
+                Adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].dva,
+                Adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].data_size);
+        }
+        if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+            result = ntasi_agx_initdata_g14x_v13_5_stats_frag_init(
+                Adapter->InitdataAllocations[
+                    NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.CpuAddress,
+                Adapter->InitdataAllocations[
+                    NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.Size);
+        }
+        if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
-        result = ntasi_agx_initdata_g14x_v13_5_stats_frag_init(
-            Adapter->InitdataAllocations[
-                NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.CpuAddress,
-            Adapter->InitdataAllocations[
-                NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.Size);
-    }
-    if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
     Adapter->DeviceControlChannelReady = FALSE;
     RtlZeroMemory(&Adapter->DeviceControlChannel,
                   sizeof(Adapter->DeviceControlChannel));
@@ -633,6 +709,11 @@ static int32_t AgxwFirmwareBuildInitdata(
     struct ntasi_agx_initdata_root_verstamped *root;
     struct ntasi_agx_initdata_region_b_g14x *runtime;
     struct ntasi_agx_initdata_fw_status *fw_status;
+    struct ntasi_agx_initdata_g13_v13_5_addresses g13_addresses;
+    BOOLEAN g13;
+    size_t hwdata_a_size;
+    size_t hwdata_b_size;
+    size_t globals_size;
     NTSTATUS status = STATUS_SUCCESS;
     int result;
     uint32_t index;
@@ -644,23 +725,51 @@ static int32_t AgxwFirmwareBuildInitdata(
         return (int32_t)STATUS_INVALID_DEVICE_STATE;
     }
     *RootDeviceAddress = 0;
-    result = ntasi_agx_initdata_g14x_v13_5_handoff_validate(
-        adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A],
-        adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_A],
-        adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B],
-        adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_B],
-        adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS],
-        adapter->ApertureLengths[NTASI_AGX_RESOURCE_GLOBALS], NULL);
+    g13 = AgxwFirmwareIsG13(adapter);
+    hwdata_a_size = AgxwFirmwareHwDataASize(adapter);
+    hwdata_b_size = AgxwFirmwareHwDataBSize(adapter);
+    globals_size = AgxwFirmwareGlobalsSize(adapter);
+    RtlZeroMemory(&g13_addresses, sizeof(g13_addresses));
+
+    result = g13
+        ? ntasi_agx_initdata_g13_v13_5_handoff_validate(
+              adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A],
+              adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_A],
+              adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B],
+              adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_B],
+              adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS],
+              adapter->ApertureLengths[NTASI_AGX_RESOURCE_GLOBALS], NULL)
+        : ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+              adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A],
+              adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_A],
+              adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B],
+              adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_B],
+              adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS],
+              adapter->ApertureLengths[NTASI_AGX_RESOURCE_GLOBALS], NULL);
     if (result != NTASI_AGX_INITDATA_HANDOFF_OK) {
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    result = ntasi_agx_initdata_g14x_v13_5_plan_make(
-        &adapter->InitdataPlan);
-    if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
-        result = ntasi_agx_initdata_g14x_v13_5_plan_addresses(
-            &adapter->InitdataPlan, &adapter->InitdataAddresses);
+    if (g13) {
+        result = ntasi_agx_initdata_g13_v13_5_plan_make(
+            &adapter->InitdataPlan);
+        if (result == NTASI_AGX_INITDATA_G13_V13_5_OK) {
+            result = ntasi_agx_initdata_g13_v13_5_plan_addresses(
+                &adapter->InitdataPlan, &g13_addresses);
+        }
+        if (result == NTASI_AGX_INITDATA_G13_V13_5_OK) {
+            RtlCopyMemory(&adapter->InitdataAddresses, &g13_addresses,
+                          sizeof(g13_addresses));
+        }
+    } else {
+        result = ntasi_agx_initdata_g14x_v13_5_plan_make(
+            &adapter->InitdataPlan);
+        if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+            result = ntasi_agx_initdata_g14x_v13_5_plan_addresses(
+                &adapter->InitdataPlan, &adapter->InitdataAddresses);
+        }
     }
-    if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+    if (result != (g13 ? NTASI_AGX_INITDATA_G13_V13_5_OK
+                       : NTASI_AGX_INITDATA_G14X_V13_5_OK)) {
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -708,9 +817,6 @@ static int32_t AgxwFirmwareBuildInitdata(
         return (int32_t)status;
     }
 
-    /* No firmware pointer is consumed until every fixed-plan allocation has
-     * its complete NT backing and exact UAT aliases. This keeps a future plan
-     * change from turning a merely partial graph into DMA-visible state. */
     for (index = 0; index < NTASI_AGX_INITDATA_ALLOC_COUNT; index++) {
         if (!AgxwInitdataRecordReady(
                 &adapter->InitdataPlan.allocations[index],
@@ -720,40 +826,54 @@ static int32_t AgxwFirmwareBuildInitdata(
     }
     if (adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A] == NULL ||
         adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_A] <
-            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE ||
+            hwdata_a_size ||
         adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B] == NULL ||
         adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_B] <
-            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE ||
+            hwdata_b_size ||
         adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS] == NULL ||
         adapter->ApertureLengths[NTASI_AGX_RESOURCE_GLOBALS] <
-            NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE) {
+            globals_size) {
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
+    /* G13's two extra scratch blocks live in HwDataA's post-payload slack;
+     * zero the whole mapping before publishing those pointers. */
+    if (g13) {
+        RtlZeroMemory(
+            adapter->InitdataAllocations[
+                NTASI_AGX_INITDATA_ALLOC_HWDATA_A].Backing.CpuAddress,
+            adapter->InitdataAllocations[
+                NTASI_AGX_INITDATA_ALLOC_HWDATA_A].Backing.Size);
+    }
     RtlCopyMemory(
         adapter->InitdataAllocations[
             NTASI_AGX_INITDATA_ALLOC_HWDATA_A].Backing.CpuAddress,
         adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A],
-        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE);
+        hwdata_a_size);
     RtlCopyMemory(
         adapter->InitdataAllocations[
             NTASI_AGX_INITDATA_ALLOC_HWDATA_B].Backing.CpuAddress,
         adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B],
-        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE);
+        hwdata_b_size);
     RtlCopyMemory(
         adapter->InitdataAllocations[
             NTASI_AGX_INITDATA_ALLOC_GLOBALS].Backing.CpuAddress,
         adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS],
-        NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+        globals_size);
     {
         uint32_t *pending_submissions = NULL;
 
-        result = ntasi_agx_initdata_g14x_v13_5_pending_submissions(
-            adapter->InitdataAllocations[
-                NTASI_AGX_INITDATA_ALLOC_GLOBALS].Backing.CpuAddress,
-            NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE,
-            &pending_submissions);
-        if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK ||
+        result = g13
+            ? ntasi_agx_initdata_g13_v13_5_pending_submissions(
+                  adapter->InitdataAllocations[
+                      NTASI_AGX_INITDATA_ALLOC_GLOBALS].Backing.CpuAddress,
+                  globals_size, &pending_submissions)
+            : ntasi_agx_initdata_g14x_v13_5_pending_submissions(
+                  adapter->InitdataAllocations[
+                      NTASI_AGX_INITDATA_ALLOC_GLOBALS].Backing.CpuAddress,
+                  globals_size, &pending_submissions);
+        if (result != (g13 ? NTASI_AGX_INITDATA_G13_V13_5_OK
+                           : NTASI_AGX_INITDATA_G14X_V13_5_OK) ||
             pending_submissions == NULL || *pending_submissions != 0u) {
             return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
         }
@@ -772,29 +892,57 @@ static int32_t AgxwFirmwareBuildInitdata(
     fw_status = (struct ntasi_agx_initdata_fw_status *)
         adapter->InitdataAllocations[
             NTASI_AGX_INITDATA_ALLOC_FW_STATUS].Backing.CpuAddress;
-    result = ntasi_agx_initdata_g14x_v13_5_build(
-        root, runtime, &adapter->InitdataAddresses);
-    if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
-        result = ntasi_agx_initdata_g14x_v13_5_channels_publish(
-            runtime, fw_status,
-            adapter->InitdataPlan.allocations[
-                NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].dva,
-            adapter->InitdataPlan.allocations[
-                NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].data_size,
-            adapter->InitdataPlan.allocations[
-                NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].dva,
-            adapter->InitdataPlan.allocations[
-                NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].data_size);
-    }
-    if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
-        result = ntasi_agx_initdata_g14x_v13_5_stats_frag_init(
-            adapter->InitdataAllocations[
-                NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.CpuAddress,
-            adapter->InitdataAllocations[
-                NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.Size);
-    }
-    if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
-        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (g13) {
+        result = ntasi_agx_initdata_g13_v13_5_build(
+            root, (struct ntasi_agx_initdata_region_b *)runtime,
+            &g13_addresses);
+        if (result == NTASI_AGX_INITDATA_G13_V13_5_OK) {
+            result = ntasi_agx_initdata_g13_v13_5_channels_publish(
+                (struct ntasi_agx_initdata_region_b *)runtime, fw_status,
+                adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].dva,
+                adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].data_size,
+                adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].dva,
+                adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].data_size);
+        }
+        if (result == NTASI_AGX_INITDATA_G13_V13_5_OK) {
+            result = ntasi_agx_initdata_g13_v13_5_stats_frag_init(
+                adapter->InitdataAllocations[
+                    NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.CpuAddress,
+                adapter->InitdataAllocations[
+                    NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.Size);
+        }
+        if (result != NTASI_AGX_INITDATA_G13_V13_5_OK) {
+            return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    } else {
+        result = ntasi_agx_initdata_g14x_v13_5_build(
+            root, runtime, &adapter->InitdataAddresses);
+        if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+            result = ntasi_agx_initdata_g14x_v13_5_channels_publish(
+                runtime, fw_status,
+                adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].dva,
+                adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].data_size,
+                adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].dva,
+                adapter->InitdataPlan.allocations[
+                    NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].data_size);
+        }
+        if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+            result = ntasi_agx_initdata_g14x_v13_5_stats_frag_init(
+                adapter->InitdataAllocations[
+                    NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.CpuAddress,
+                adapter->InitdataAllocations[
+                    NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.Size);
+        }
+        if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+            return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
     }
     status = AgxwFirmwareQueueDeviceControl(adapter);
     if (!NT_SUCCESS(status)) {

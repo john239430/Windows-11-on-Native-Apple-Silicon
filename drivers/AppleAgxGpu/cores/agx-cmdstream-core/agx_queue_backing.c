@@ -99,6 +99,7 @@ static int validate(const struct ntasi_agx_g14x_queue_backing_config *config,
     struct ntasi_agx_range ranges[16];
     struct ntasi_agx_range cpu_ranges[16];
     size_t range_count = 0;
+    size_t queue_info_size;
     uint32_t pipe;
     size_t i;
     size_t j;
@@ -107,15 +108,21 @@ static int validate(const struct ntasi_agx_g14x_queue_backing_config *config,
         config->priority > 3 ||
         config->ring_entry_count != NTASI_AGX_G14X_WQ_ENTRY_COUNT)
         return NTASI_AGX_QUEUE_BACKING_ERR_ARGUMENT;
+    if (config->generation != NTASI_AGX_QUEUE_BACKING_G14X &&
+        config->generation != NTASI_AGX_QUEUE_BACKING_G13)
+        return NTASI_AGX_QUEUE_BACKING_ERR_ARGUMENT;
+    queue_info_size = config->generation == NTASI_AGX_QUEUE_BACKING_G13
+                          ? NTASI_AGX_G13_QUEUE_INFO_SIZE
+                          : NTASI_AGX_G14X_QUEUE_INFO_SIZE;
 
     for (pipe = 0; pipe < NTASI_AGX_G14X_PIPE_COUNT; pipe++) {
-        if (!blob_valid(&buffers->queue_info[pipe], NTASI_AGX_G14X_QUEUE_INFO_SIZE) ||
+        if (!blob_valid(&buffers->queue_info[pipe], queue_info_size) ||
             !blob_valid(&buffers->ring_state[pipe], NTASI_AGX_G14X_RING_STATE_ALLOC_SIZE) ||
             !blob_valid(&buffers->ring[pipe], NTASI_AGX_G14X_RING_BYTES) ||
             !blob_valid(&buffers->gpu_buf[pipe], NTASI_AGX_G14X_GPU_BUF_SIZE))
             return NTASI_AGX_QUEUE_BACKING_ERR_ARGUMENT;
         if (!cpu_range_init(&cpu_ranges[range_count], buffers->queue_info[pipe].data,
-                            NTASI_AGX_G14X_QUEUE_INFO_SIZE) ||
+                            queue_info_size) ||
             !cpu_range_init(&cpu_ranges[range_count + 1], buffers->ring_state[pipe].data,
                             NTASI_AGX_G14X_RING_STATE_ALLOC_SIZE) ||
             !cpu_range_init(&cpu_ranges[range_count + 2], buffers->ring[pipe].data,
@@ -124,7 +131,7 @@ static int validate(const struct ntasi_agx_g14x_queue_backing_config *config,
                             NTASI_AGX_G14X_GPU_BUF_SIZE))
             return NTASI_AGX_QUEUE_BACKING_ERR_RANGE;
         if (!range_init(&ranges[range_count++], config->pipes[pipe].queue_info,
-                        NTASI_AGX_G14X_QUEUE_INFO_SIZE) ||
+                        queue_info_size) ||
             !range_init(&ranges[range_count++], config->pipes[pipe].ring_state,
                         NTASI_AGX_G14X_RING_STATE_ALLOC_SIZE) ||
             !range_init(&ranges[range_count++], config->pipes[pipe].ring,
@@ -172,17 +179,21 @@ int ntasi_agx_g14x_queue_backing_init(
     const struct ntasi_agx_g14x_queue_backing_config *config,
     const struct ntasi_agx_g14x_queue_backing_buffers *buffers)
 {
+    size_t queue_info_size;
     uint32_t pipe;
     int rc = validate(config, buffers);
 
     if (rc != NTASI_AGX_QUEUE_BACKING_OK)
         return rc;
 
+    queue_info_size = config->generation == NTASI_AGX_QUEUE_BACKING_G13
+                          ? NTASI_AGX_G13_QUEUE_INFO_SIZE
+                          : NTASI_AGX_G14X_QUEUE_INFO_SIZE;
     for (pipe = 0; pipe < NTASI_AGX_G14X_PIPE_COUNT; pipe++) {
         uint8_t *info = buffers->queue_info[pipe].data;
         uint8_t *state = buffers->ring_state[pipe].data;
 
-        memset(info, 0, NTASI_AGX_G14X_QUEUE_INFO_SIZE);
+        memset(info, 0, queue_info_size);
         memset(state, 0, NTASI_AGX_G14X_RING_STATE_ALLOC_SIZE);
         memset(buffers->ring[pipe].data, 0, NTASI_AGX_G14X_RING_BYTES);
         memset(buffers->gpu_buf[pipe].data, 0, NTASI_AGX_G14X_GPU_BUF_SIZE);
@@ -198,7 +209,10 @@ int ntasi_agx_g14x_queue_backing_init(
         put_u32le(info + 0x4c, UINT32_MAX);
         put_u32le(info + NTASI_AGX_G14X_QI_UUID, config->queue_id);
         put_u32le(info + 0x54, UINT32_MAX);
-        put_u64le(info + NTASI_AGX_G14X_QI_GPU_CONTEXT, config->gpu_context);
+        put_u64le(info + (config->generation == NTASI_AGX_QUEUE_BACKING_G13
+                              ? NTASI_AGX_G13_QI_GPU_CONTEXT
+                              : NTASI_AGX_G14X_QI_GPU_CONTEXT),
+                  config->gpu_context);
 
         put_u32le(state + NTASI_AGX_G14X_RING_RB_SIZE,
                   config->ring_entry_count);

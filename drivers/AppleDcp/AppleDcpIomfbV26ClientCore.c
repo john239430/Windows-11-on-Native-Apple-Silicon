@@ -73,6 +73,41 @@ static const struct asi_dcp_h17g_call_info calls_v27_2[ASI_DCP_H17G_CALL_COUNT] 
     [ASI_DCP_H17G_A478_PIPE_QUERY_478] = {"pipe_query_478", "A539", "A539", 0, 4},
 };
 
+/* Firmware 27.3 (26C60/26C62): identical to calls_v27_2 through A520, with one
+ * inserted method at A521 shifting A521..A542 by +1. */
+static const struct asi_dcp_h17g_call_info calls_v27_3[ASI_DCP_H17G_CALL_COUNT] = {
+    [ASI_DCP_H17G_A000_LATE_INIT_SIGNAL] = {"late_init_signal", "A000", "A000", 4, 4},
+    [ASI_DCP_H17G_A029_SETUP_VIDEO_LIMITS] = {"setup_video_limits", "A027", "A027", 0, 0},
+    [ASI_DCP_H17G_A035_UPDATE_NOTIFY_CLIENTS] = {"pipe_cfg_031", "A033", "A033", 0x6c, 0},
+    [ASI_DCP_H17G_A037_DFB_QUERY] = {"dfb_query", "A035", "A035", 0, 4},
+    [ASI_DCP_H17G_A038_GET_DFB_INFO] = {"get_dfb_info", "A036", "A036", 0x2c, 0x2c},
+    [ASI_DCP_H17G_A039_GET_DFB_COMPRESSION] = {"get_dfb_compression_info", "A037", "A037", 8, 8},
+    [ASI_DCP_H17G_A103_GET_DFB_LAYOUT] = {"get_dfb_layout", "A103", "A103", 0xc, 8},
+    [ASI_DCP_H17G_A104_SET_DFB_DIMENSIONS] = {"set_dfb_dimensions", "A104", "A104", 8, 0},
+    [ASI_DCP_H17G_A105_COMMIT_DFB_INFO] = {"commit_dfb_info", "A105", "A105", 0, 0},
+    [ASI_DCP_H17G_A131_PMU_SERVICE_MATCHED] = {"pmu_service_matched", "A136", "A136", 0, 4},
+    [ASI_DCP_H17G_A132_BACKLIGHT_SERVICE_MATCHED] = {"backlight_service_matched", "A137", "A137", 0, 4},
+    [ASI_DCP_H17G_A380_DFB_READY_QUERY] = {"dfb_ready_query", "A385", "A385", 0, 4},
+    [ASI_DCP_H17G_A385_SET_CREATE_DFB] = {"set_create_dfb", "A390", "A390", 0, 0},
+    [ASI_DCP_H17G_A386_VI_SET_TEMPERATURE_HINT] = {"vi_set_temperature_hint", "A391", "A391", 0, 4},
+    [ASI_DCP_H17G_A401_START_SIGNAL] = {"start_signal", "A451", "A451", 0, 4},
+    [ASI_DCP_H17G_A411_SET_DISPLAY_DEVICE] = {"set_display_device", "A461", "A461", 4, 4},
+    [ASI_DCP_H17G_A412_IS_MAIN_DISPLAY] = {"is_main_display", "A462", "A462", 0, 4},
+    [ASI_DCP_H17G_A414_PIPE_CFG_414] = {"pipe_cfg_414", "A464", "A464", 8, 8},
+    [ASI_DCP_H17G_A415_PIPE_CFG_415] = {"pipe_cfg_415", "A465", "A465", 0xc, 0xc},
+    [ASI_DCP_H17G_A427_GET_COLOR_REMAP_MODE] = {"get_color_remap_mode", "A477", "A477", 8, 8},
+    [ASI_DCP_H17G_A445_GET_DFB_STATE] = {"get_dfb_state", "A503", "A503", 4, 8},
+    [ASI_DCP_H17G_A446_CREATE_DEFAULT_FB] = {"create_default_fb", "A504", "A504", 0, 4},
+    [ASI_DCP_H17G_A450_VIDEO_POWER_SAVINGS] = {"enable_disable_video_power_savings", "A508", "A508", 4, 4},
+    [ASI_DCP_H17G_A457_FIRST_CLIENT_OPEN] = {"first_client_open", "A516", "A516", 0, 0},
+    [ASI_DCP_H17G_A465_SET_DISPLAY_REFRESH_PROPERTIES] = {"set_display_refresh_properties", "A526", "A526", 0, 4},
+    [ASI_DCP_H17G_A468_FLUSH_SUPPORTS_POWER] = {"flush_supports_power", "A529", "A529", 4, 0},
+    [ASI_DCP_H17G_A472_REGISTER_DFB_SURFACE] = {"register_dfb_surface", "A534", "A534", 0x230, 4},
+    [ASI_DCP_H17G_A474_PIPE_QUERY_474] = {"pipe_query_474", "A536", "A536", 0, 4},
+    [ASI_DCP_H17G_A476_PIPE_SET_476] = {"pipe_set_476", "A538", "A538", 4, 0},
+    [ASI_DCP_H17G_A478_PIPE_QUERY_478] = {"pipe_query_478", "A540", "A540", 0, 4},
+};
+
 /* iomfb_v27.c cb_handlers: firmware 27.x handled callback numbers. */
 static const uint16_t handled_v27[] = {
     0, 1, 2, 3, 6, 100, 101, 102, 104, 106, 107, 108, 109, 110, 111, 112,
@@ -186,7 +221,8 @@ static int call(struct asi_dcp_h17g_client *c, enum asi_dcp_h17g_call which,
                 const void *input, uint8_t *output)
 {
     const struct asi_dcp_h17g_call_info *info =
-        c->proto_v27_2 ? &calls_v27_2[which] : &calls[which];
+        c->proto_v27_3 ? &calls_v27_3[which]
+                       : (c->proto_v27_2 ? &calls_v27_2[which] : &calls[which]);
     return c->ops.call(c->opaque, info->wire_tag, input, info->in_len,
                        info->out_len, output) == 0
                ? ASI_DCP_H17G_CLIENT_OK
@@ -753,9 +789,26 @@ int asi_dcp_h17g_client_init_v27_2(
     client->clock_hz = clock_count ? clocks_hz[0] : 0u;
     client->dfb_region_size = dfb_region_size;
     client->proto_v27_2 = 1u;
+    client->proto_v27_3 = 0u;
     client->brightness_scale = ASI_DCP_H17G_BRIGHTNESS_SCALE_DEFAULT;
     client->initialized = 1;
     return ASI_DCP_H17G_CLIENT_OK;
+}
+
+int asi_dcp_h17g_client_init_v27_3(
+    struct asi_dcp_h17g_client *client, const struct asi_dcp_h17g_client_ops *ops,
+    void *opaque,
+    const struct asi_dcp_h17g_window *regs, uint32_t reg_count,
+    uint64_t bw_scratch, uint64_t bw_doorbell,
+    const uint64_t *clocks_hz, uint32_t clock_count,
+    uint64_t dfb_region_size)
+{
+    int rc = asi_dcp_h17g_client_init_v27_2(client, ops, opaque, regs, reg_count,
+                                            bw_scratch, bw_doorbell, clocks_hz,
+                                            clock_count, dfb_region_size);
+    if (rc == ASI_DCP_H17G_CLIENT_OK)
+        client->proto_v27_3 = 1u;
+    return rc;
 }
 
 static int client_callback_v27(struct asi_dcp_h17g_client *c,
@@ -777,7 +830,17 @@ static int client_callback_v27(struct asi_dcp_h17g_client *c,
     /* trampoline_zero */
     case 101: case 117: case 118: case 119: case 123:
     case 133: /* display_identity_v27: internal panel is not external X1 */
-    case 572:
+        memset(r->buf, 0, 4);
+        reply_commit(r, r->buf, 4);
+        break;
+    case 572: /* powerUpDART: track S2R DART power-off/on requests */
+        if (in_len >= 4u) {
+            uint32_t on = get32(in);
+            c->dart_power_events++;
+            c->last_dart_power_on = on;
+            if (c->ops.dart_power != NULL)
+                c->ops.dart_power(c->opaque, on);
+        }
         memset(r->buf, 0, 4);
         reply_commit(r, r->buf, 4);
         break;
@@ -808,10 +871,33 @@ static int client_callback_v27(struct asi_dcp_h17g_client *c,
     case 3: /* rt_bandwidth */
         if (!need(c, number, in_len, 4) || (get32(in) & 1u))
             break;
-        memset(r->buf, 0, 0x14);
-        put64(r->buf, c->bw_scratch);
-        put64(r->buf + 8, c->bw_doorbell);
-        reply_commit(r, r->buf, 0x14);
+        if (out_len >= 0x2cu) {
+            /* UPPipeDCP_H13P (T6030/T6031 v27.2) expects a 0x2c-byte D003 reply
+             * where +0x14 is the u32 scratch offset inside D411[4] mapped by
+             * DCP ARM64 and +0x1c is the u32 slot size (8 bytes). Leaving
+             * either zero on PTD-dashboard chips causes A534(0) to write 0 to
+             * D411[4]+0 (PTD entry 0x000 NULL), triggering a PMP PTD abort.
+             * On separate-doorbell dashboards (4-byte PMGR scratch), keep both
+             * zero so firmware never issues an 8-byte store to a 4-byte reg. */
+            memset(r->buf, 0, 0x2cu);
+            put64(r->buf + 0x00u, c->bw_scratch);
+            put64(r->buf + 0x08u, c->bw_doorbell);
+            if (c->bw_doorbell == 0u && c->reg_count > 4u &&
+                c->regs[4].length >= 8u && c->bw_scratch >= c->regs[4].base) {
+                uint64_t delta = c->bw_scratch - c->regs[4].base;
+                if (delta <= c->regs[4].length - 8u && delta <= UINT32_MAX &&
+                    (delta & 7u) == 0u) {
+                    put32(r->buf + 0x14u, (uint32_t)delta);
+                    put32(r->buf + 0x1cu, 8u); /* scratch_size = sizeof(uint64_t) */
+                }
+            }
+            reply_commit(r, r->buf, 0x2cu);
+        } else {
+            memset(r->buf, 0, 0x14u);
+            put64(r->buf, c->bw_scratch);
+            put64(r->buf + 8, c->bw_doorbell);
+            reply_commit(r, r->buf, 0x14u);
+        }
         break;
     case 6: /* set_frame_sync_props */
         memset(r->buf, 0, 0x50);
@@ -1039,7 +1125,18 @@ int asi_dcp_h17g_client_callback(struct asi_dcp_h17g_client *c,
         reply_u8(&r, 0);
         break;
     /* trampoline_zero */
-    case 101: case 118: case 119: case 120: case 124: case 572:
+    case 101: case 118: case 119: case 120: case 124:
+        memset(r.buf, 0, 4);
+        reply_commit(&r, r.buf, 4);
+        break;
+    case 572: /* powerUpDART */
+        if (in_len >= 4u) {
+            uint32_t on = get32(in);
+            c->dart_power_events++;
+            c->last_dart_power_on = on;
+            if (c->ops.dart_power != NULL)
+                c->ops.dart_power(c->opaque, on);
+        }
         memset(r.buf, 0, 4);
         reply_commit(&r, r.buf, 4);
         break;
@@ -1358,4 +1455,134 @@ int asi_dcp_v27_set_refresh_mode(struct asi_dcp_h17g_client *client,
     client->active_timing_mode_id = mode->timing_mode_id;
     client->active_color_mode_id = mode->color_mode_id;
     return ASI_DCP_H17G_CLIENT_OK;
+}
+
+
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8142 = {
+    .disp_cpu = 0x10000u,
+    .disp_fe = 0x318u,
+    .disp_sys = 0x290u,
+    .ret_ff = 0x11ccu,
+    .ret_mem = 0x11f0u,
+    .dcp_streams = (UINT32_C(1) << 23) | (UINT32_C(1) << 24),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 16),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 1u,
+    .panel_off_only = 0u,
+};
+
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6030 = {
+    .disp_cpu = 0x10000u,
+    .disp_fe = 0x258u,
+    .disp_sys = 0x1c0u,
+    .ret_ff = 0xe6cu,
+    .ret_mem = 0xe90u,
+    .dcp_streams = (UINT32_C(1) << 5),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 4),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
+};
+
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031 = {
+    .disp_cpu = 0x2a0u,
+    .disp_fe = 0x298u,
+    .disp_sys = 0x200u,
+    .ret_ff = 0xa1cu,
+    .ret_mem = 0xa40u,
+    .dcp_streams = (UINT32_C(1) << 5),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 4),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 1u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
+};
+
+int asi_dcp_h17g_client_s2r_power(struct asi_dcp_h17g_client *client,
+                                  bool on, bool named_calls, bool oob)
+{
+    uint8_t in8[8];
+    uint8_t out8[8];
+    uint8_t in4[4];
+    uint8_t out4[4];
+    uint8_t req[16];
+    const char *power_tag;
+    int rc;
+
+    if (client == NULL || !client->initialized || client->ops.call == NULL)
+        return ASI_DCP_H17G_CLIENT_ERR_ARGUMENT;
+    if (oob && client->ops.call_oob == NULL)
+        return ASI_DCP_H17G_CLIENT_ERR_ARGUMENT;
+
+    if (named_calls) {
+        /* Exact measured sequence (Linux PR 1941 dcp_s2r_seq):
+         * A414/A464(0) -> A478/A539 x2 -> A476/A537(1) -> A478/A539 -> A412/A462 */
+        memset(in8, 0, sizeof(in8));
+        memset(out8, 0, sizeof(out8));
+        rc = call(client, ASI_DCP_H17G_A414_PIPE_CFG_414, in8, out8);
+        if (rc != ASI_DCP_H17G_CLIENT_OK)
+            return rc;
+
+        memset(out4, 0, sizeof(out4));
+        rc = call(client, ASI_DCP_H17G_A478_PIPE_QUERY_478, NULL, out4);
+        if (rc != ASI_DCP_H17G_CLIENT_OK)
+            return rc;
+
+        memset(out4, 0, sizeof(out4));
+        rc = call(client, ASI_DCP_H17G_A478_PIPE_QUERY_478, NULL, out4);
+        if (rc != ASI_DCP_H17G_CLIENT_OK)
+            return rc;
+
+        put32(in4, 1u);
+        rc = call(client, ASI_DCP_H17G_A476_PIPE_SET_476, in4, NULL);
+        if (rc != ASI_DCP_H17G_CLIENT_OK)
+            return rc;
+
+        memset(out4, 0, sizeof(out4));
+        rc = call(client, ASI_DCP_H17G_A478_PIPE_QUERY_478, NULL, out4);
+        if (rc != ASI_DCP_H17G_CLIENT_OK)
+            return rc;
+
+        memset(out4, 0, sizeof(out4));
+        rc = call(client, ASI_DCP_H17G_A412_IS_MAIN_DISPLAY, NULL, out4);
+        if (rc != ASI_DCP_H17G_CLIENT_OK)
+            return rc;
+    }
+
+    /* Measured 16-byte set_power_state payload: u64 state, 5x 0x00, 3x 0xaa. */
+    memset(req, 0, sizeof(req));
+    put64(req, on ? UINT64_C(1) : UINT64_C(0));
+    req[13] = 0xaau;
+    req[14] = 0xaau;
+    req[15] = 0xaau;
+    memset(out8, 0, sizeof(out8));
+    power_tag = client->proto_v27_3 ? "A535" : (client->proto_v27_2 ? "A534" : "A473");
+    rc = oob ? client->ops.call_oob(client->opaque, power_tag, req,
+                                    (uint32_t)sizeof(req),
+                                    (uint32_t)sizeof(out8), out8)
+             : client->ops.call(client->opaque, power_tag, req,
+                                (uint32_t)sizeof(req),
+                                (uint32_t)sizeof(out8), out8);
+    return rc == 0 ? ASI_DCP_H17G_CLIENT_OK : ASI_DCP_H17G_CLIENT_ERR_CALL;
+}
+
+int asi_dcp_h17g_client_s2r_release(struct asi_dcp_h17g_client *client)
+{
+    uint8_t in4[4];
+    const char *release_tag;
+    int rc;
+
+    if (client == NULL || !client->initialized || client->ops.call == NULL)
+        return ASI_DCP_H17G_CLIENT_ERR_ARGUMENT;
+
+    put32(in4, 0xaaaa0000u);
+    release_tag = client->proto_v27_2 ? "A550" : "A500";
+    rc = client->ops.call(client->opaque, release_tag, in4,
+                          (uint32_t)sizeof(in4), 0u, NULL);
+    return rc == 0 ? ASI_DCP_H17G_CLIENT_OK : ASI_DCP_H17G_CLIENT_ERR_CALL;
 }

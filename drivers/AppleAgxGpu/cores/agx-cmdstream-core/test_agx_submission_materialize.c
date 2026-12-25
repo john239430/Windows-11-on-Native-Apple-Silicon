@@ -46,6 +46,17 @@ static uint64_t get_u64le(const uint8_t *p)
     return (uint64_t)get_u32le(p) | ((uint64_t)get_u32le(p + 4) << 32);
 }
 
+static int all_zero(const uint8_t *p, size_t size)
+{
+    size_t i;
+
+    for (i = 0; i < size; i++) {
+        if (p[i] != 0)
+            return 0;
+    }
+    return 1;
+}
+
 static uint64_t align_up(uint64_t value, uint64_t alignment)
 {
     return (value + alignment - 1u) & ~(alignment - 1u);
@@ -138,7 +149,8 @@ static void allocation_init(struct ntasi_agx_submission_binding *binding,
     memset((void *)binding->cpu_address, 0, (size_t)reserved);
 }
 
-static struct fixture *fixture_new_internal(bool parsed_attachments)
+static struct fixture *fixture_new_internal(bool parsed_attachments,
+                                            uint32_t gpu_generation)
 {
     struct fixture *f = calloc(1, sizeof(*f));
     struct ntasi_agx_submission_memory_options options;
@@ -205,6 +217,7 @@ static struct fixture *fixture_new_internal(bool parsed_attachments)
     }
 
     memset(&options, 0, sizeof(options));
+    options.gpu_generation = gpu_generation;
     options.measured_clusters = 2;
     options.init_buffer_mask = 1;
     check(ntasi_agx_submission_memory_plan_build(
@@ -240,11 +253,20 @@ static struct fixture *fixture_new_internal(bool parsed_attachments)
                     NTASI_AGX_MEMORY_TPC, 0,
                     NTASI_AGX_VM_MEMORY_GPU_FW_PRIVATE_RW,
                     NTASI_AGX_MEMORY_LIFETIME_QUEUE_BUFFER);
-    check(ntasi_agx_submission_binding_set_build(
-              &f->memory, f->global, f->memory.global_count, f->vm,
-              f->vm_count, &f->tpc, f->bindings) ==
-              NTASI_AGX_SUBMISSION_BINDINGS_OK,
-          "build mixed binding set");
+    {
+        int brc = ntasi_agx_submission_binding_set_build(
+            &f->memory, f->global, f->memory.global_count, f->vm,
+            f->vm_count, &f->tpc, f->bindings);
+
+        if (brc != NTASI_AGX_SUBMISSION_BINDINGS_OK)
+            printf("binding rc=%d global=%u/%u vm=%u gen=%u tpc=%llu final=%llu\n",
+                   brc, f->memory.global_count, f->bindings->global_count,
+                   f->vm_count, f->memory.gpu_generation,
+                   (unsigned long long)f->tpc.size,
+                   (unsigned long long)f->memory.final_tpc_size);
+        check(brc == NTASI_AGX_SUBMISSION_BINDINGS_OK,
+              "build mixed binding set");
+    }
 
     f->reservation.token = 9;
     f->reservation.queue_id = 7;
@@ -265,6 +287,9 @@ static struct fixture *fixture_new_internal(bool parsed_attachments)
     }
 
     f->resources.queue_id = 7;
+    f->resources.gpu_generation = gpu_generation;
+    f->resources.core_mask[0] = 0x1ffu;
+    f->resources.core_mask[1] = 0x1ffu;
     f->resources.firmware_queue_id = 0x1234u;
     f->resources.vm_slot = 6;
     f->resources.counter_base = 100;
@@ -288,7 +313,12 @@ static struct fixture *fixture_new_internal(bool parsed_attachments)
 
 static struct fixture *fixture_new(void)
 {
-    return fixture_new_internal(false);
+    return fixture_new_internal(false, NTASI_AGX_GPU_GENERATION_DEFAULT);
+}
+
+static struct fixture *fixture_new_generation(uint32_t gpu_generation)
+{
+    return fixture_new_internal(false, gpu_generation);
 }
 
 static void fixture_free(struct fixture *f)
@@ -419,6 +449,101 @@ static void test_mixed_materialization(void)
     fixture_free(f);
 }
 
+
+static void test_g13_materialization(void)
+{
+    struct fixture *f = fixture_new_generation(NTASI_AGX_GPU_GENERATION_G13);
+    struct ntasi_agx_submission_binding scene =
+        binding(f, 0, NTASI_AGX_MEMORY_SCENE);
+    struct ntasi_agx_submission_binding user =
+        binding(f, 0, NTASI_AGX_MEMORY_USER_BUFFER);
+    struct ntasi_agx_submission_binding internal =
+        binding(f, 0, NTASI_AGX_MEMORY_RENDER_INTERNAL_BARRIER);
+    struct ntasi_agx_submission_binding vertex =
+        binding(f, 0, NTASI_AGX_MEMORY_VERTEX_WORK);
+    struct ntasi_agx_submission_binding vertex_micro =
+        binding(f, 0, NTASI_AGX_MEMORY_VERTEX_MICROSEQ);
+    struct ntasi_agx_submission_binding fragment =
+        binding(f, 0, NTASI_AGX_MEMORY_FRAGMENT_WORK);
+    struct ntasi_agx_submission_binding fragment_micro =
+        binding(f, 0, NTASI_AGX_MEMORY_FRAGMENT_MICROSEQ);
+    struct ntasi_agx_submission_binding compute =
+        binding(f, 1, NTASI_AGX_MEMORY_COMPUTE_WORK);
+    struct ntasi_agx_submission_binding compute_micro =
+        binding(f, 1, NTASI_AGX_MEMORY_COMPUTE_MICROSEQ);
+    const uint8_t *scene_raw;
+    const uint8_t *barrier_raw;
+    struct ntasi_agx_submission_binding absent;
+
+    check(ntasi_agx_submission_binding_find(
+              f->bindings, 0, NTASI_AGX_MEMORY_CONTROL_WORD, &absent) !=
+              NTASI_AGX_SUBMISSION_BINDINGS_OK,
+          "G13 binding set has no Scene control word");
+    {
+        struct ntasi_agx_submission_materialize_diag mdiag = {0};
+        int mrc = ntasi_agx_submission_materialize_ex(
+            &f->submit, &f->memory, f->bindings, &f->reservation,
+            &f->resources, f->timestamps, f->scene_slot, f->result, &mdiag);
+
+        if (mrc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
+            printf("materialize rc=%d site=%u pipe=%u expected=%u actual=%u\n",
+                   mrc, mdiag.site, mdiag.pipe, mdiag.expected, mdiag.actual);
+        check(mrc == NTASI_AGX_SUBMISSION_MATERIALIZE_OK,
+              "materialize the G13 render/barrier/compute submission");
+    }
+    check(f->result->ring_count[0] == 2 &&
+              f->result->ring_count[1] == 2 &&
+              f->result->ring_count[2] == 2 &&
+              f->result->ring_dva[0][1] == vertex.dva &&
+              f->result->ring_dva[1][1] == fragment.dva &&
+              f->result->ring_dva[2][1] == compute.dva,
+          "G13 ring order matches G14X");
+
+    scene_raw = (const uint8_t *)scene.cpu_address;
+    check(get_u64le(scene_raw + 0x18) == user.dva &&
+              get_u64le(scene_raw + 0x2c) ==
+                  f->resources.buffer_stats_dva &&
+              all_zero(scene_raw, 0x18) &&
+              all_zero(scene_raw + 0x34, 0x48u - 0x34u),
+          "G13 Scene writes user_buffer at 0x18 and stats at 0x2c");
+
+    barrier_raw = (const uint8_t *)internal.cpu_address;
+    check(get_u32le(barrier_raw) == 4 &&
+              get_u32le(barrier_raw + 0x20) == 0,
+          "G13 internal barrier is the 0x40-byte record");
+
+    check(get_u32le((const uint8_t *)vertex.cpu_address) == 0 &&
+              get_u64le((const uint8_t *)vertex.cpu_address +
+                        NTASI_AGX_G13_VTX_JOB_PARAMS1 + 0x20) != 0 &&
+              get_u32le((const uint8_t *)vertex.cpu_address +
+                        NTASI_AGX_G13_VTX_JOB_PARAMS1 + 0xa8) == 0xa540,
+          "G13 vertex work carries JobParameters1, not RegisterArray");
+    check(get_u64le((const uint8_t *)vertex_micro.cpu_address + 0x04) ==
+                  vertex.dva + NTASI_AGX_G13_VTX_TILING_PARAMS &&
+              get_u32le((const uint8_t *)vertex_micro.cpu_address + 0x18c) ==
+                  0x101 &&
+              get_u32le((const uint8_t *)fragment_micro.cpu_address + 0x1ac) ==
+                  0x10001 &&
+              get_u32le((const uint8_t *)compute_micro.cpu_address + 0x16c) ==
+                  0x800001,
+          "G13 microsequences use WaitForIdle, not WaitForIdle2");
+    check(get_u32le((const uint8_t *)compute.cpu_address) == 3 &&
+              get_u64le((const uint8_t *)compute.cpu_address +
+                        NTASI_AGX_G13_CP_JOB_PARAMS1) != 0 &&
+              get_u64le((const uint8_t *)compute.cpu_address +
+                        NTASI_AGX_G13_CP_JOB_PARAMS1 + 8) ==
+                  f->submit.commands[1].payload.compute.cdm_ctrl_stream_base &&
+              get_u32le((const uint8_t *)compute.cpu_address +
+                        NTASI_AGX_G13_CP_MICROSEQUENCE + 8) ==
+                  NTASI_AGX_G13_COMPUTE_MICROSEQ_SIZE &&
+              get_u32le((const uint8_t *)fragment.cpu_address) == 1 &&
+              get_u32le((const uint8_t *)fragment.cpu_address +
+                        NTASI_AGX_G13_FRG_MICROSEQUENCE + 8) ==
+                  NTASI_AGX_G13_FRAGMENT_MICROSEQ_SIZE,
+          "G13 materializer selects the G13 compute/vertex/fragment sizes");
+    fixture_free(f);
+}
+
 static void test_materialization_profile(void)
 {
     struct fixture *f = fixture_new();
@@ -513,8 +638,10 @@ static void test_reused_backing_matches_fresh_backing(void)
 
 static void test_fragment_attachment_suppression(void)
 {
-    struct fixture *normal = fixture_new_internal(true);
-    struct fixture *suppressed = fixture_new_internal(true);
+    struct fixture *normal = fixture_new_internal(
+        true, NTASI_AGX_GPU_GENERATION_DEFAULT);
+    struct fixture *suppressed = fixture_new_internal(
+        true, NTASI_AGX_GPU_GENERATION_DEFAULT);
     struct ntasi_agx_submit_plan normal_plan = normal->submit;
     struct ntasi_agx_submit_plan suppressed_plan = suppressed->submit;
     struct ntasi_agx_submission_binding normal_vertex_micro =
@@ -707,6 +834,7 @@ static void test_stats_payload_alignment(void)
 int main(void)
 {
     test_mixed_materialization();
+    test_g13_materialization();
     test_materialization_profile();
     test_reused_backing_matches_fresh_backing();
     test_fragment_attachment_suppression();

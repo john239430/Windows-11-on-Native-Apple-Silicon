@@ -307,3 +307,73 @@ int agxw_g17_compute_complete_at(const struct agxw_g17_compute_completion *c,
            c->list[1] == list_address && c->stamp == stamp &&
            ((c->signalled[queue_id / 64] >> (queue_id % 64)) & 1) != 0;
 }
+
+/* ---- T8152 / G18G HAL400 extensions ---- */
+
+int agxw_g18_encode_channel_config(const struct agxw_g18_channel_config *p,
+                                   uint8_t out[AGXW_G18_CHANNEL_CONFIG_BYTES])
+{
+    if (p == NULL || out == NULL)
+        return AGXW_G17_CHANNEL_ADDRESS;
+    if (p->queue_id >= 128u)
+        return AGXW_G17_CHANNEL_QUEUE_ID;
+    if (p->priority >= 4u)
+        return AGXW_G17_CHANNEL_PRIORITY;
+    if (p->data_master > 2u)
+        return AGXW_G17_CHANNEL_DATA_MASTER;
+    if (p->context_id >= 64u)
+        return AGXW_G17_CHANNEL_CONTEXT;
+    memset(out, 0, AGXW_G18_CHANNEL_CONFIG_BYTES);
+    put64(out, 0x00, UINT64_C(15));
+    put64(out, 0x08, p->ring_low);
+    put64(out, 0x10, p->ring_high);
+    out[0x18] = (uint8_t)(p->queue_id & 0xffu);
+    out[0x19] = (uint8_t)((p->queue_id >> 8) & 0xffu);
+    put32(out, 0x1a, p->install ? 1u : 0u);
+    put32(out, 0x1e, p->priority);
+    put32(out, 0x22, p->data_master);
+    put32(out, 0x26, p->state_update_flag ? 1u : 0u);
+    put64(out, 0x2a, p->state_update);
+    put32(out, 0x32, p->context_id);
+    put64(out, 0x36, p->uma_state);
+    put64(out, 0x3e, p->has_uma_generation ? p->uma_generation : UINT64_MAX);
+    put32(out, 0x46, p->uma_slot);
+    put64(out, 0x4a, p->channel_control);
+    put32(out, 0x52, p->update_scheduler ? 1u : 0u);
+    put32(out, 0x56, p->scheduler_index);
+    put32(out, 0x5a, p->pid);
+    put32(out, 0x5e, p->sub_priority);
+    put32(out, 0x62, p->update_context ? 1u : 0u);
+    put32(out, 0x66, p->gart_flag ? 1u : 0u);
+    put32(out, 0x6a, 0u);
+    put32(out, 0x6e, p->extension_flag ? 1u : 0u);
+    put64(out, 0x72, p->extension);
+    if (p->has_parameter_buffer)
+    {
+        put64(out, 0x7a, p->parameter_buffer.address);
+        put64(out, 0x82, p->parameter_buffer.timestamp);
+        put32(out, 0x8a, p->parameter_buffer.hardware_buffer_id);
+        put32(out, 0x8e, p->parameter_buffer.manager_id);
+    }
+    else
+    {
+        put64(out, 0x7a, 0u);
+        put64(out, 0x82, UINT64_MAX);
+        put64(out, 0x8a, UINT64_MAX);
+    }
+    return AGXW_G17_CHANNEL_OK;
+}
+
+void agxw_g18_encode_channel_state_reset(const struct agxw_g18_channel_state_reset_values *values,
+                                         uint8_t out[AGXW_G18_CHANNEL_STATE_RESET_SIZE])
+{
+    memset(out, 0, AGXW_G18_CHANNEL_STATE_RESET_SIZE);
+    put64(out, 0x00, values->uncached_state);
+    put64(out, 0x08, values->command_pointer_ring);
+    put64(out, 0x10, values->gpu_va_10);
+    put32(out, 0x24, UINT32_MAX);
+    put32(out, 0x28, 4u);
+    put32(out, 0x40, UINT32_MAX);
+    put32(out, 0x44, values->word_44);
+    put64(out, 0x70, values->channel_control);
+}

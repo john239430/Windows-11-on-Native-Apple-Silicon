@@ -175,13 +175,19 @@ int ntasi_agx_buffer_growth_write_counters(
     put_u32le(buffers->block_control.data + 0x04, plan->target_blocks);
     if (idle) {
         put_u32le(buffers->info.data +
-                      NTASI_AGX_G14X_BUFFER_INFO_PAGE_COUNT,
+                      ntasi_agx_buffer_info_offset(
+                          NTASI_AGX_G14X_BUFFER_INFO_PAGE_COUNT,
+                          buffers->info_shift),
                   page_count);
         put_u32le(buffers->info.data +
-                      NTASI_AGX_G14X_BUFFER_INFO_BLOCK_COUNT,
+                      ntasi_agx_buffer_info_offset(
+                          NTASI_AGX_G14X_BUFFER_INFO_BLOCK_COUNT,
+                          buffers->info_shift),
                   plan->target_blocks);
         put_u32le(buffers->info.data +
-                      NTASI_AGX_G14X_BUFFER_INFO_LAST_PAGE,
+                      ntasi_agx_buffer_info_offset(
+                          NTASI_AGX_G14X_BUFFER_INFO_LAST_PAGE,
+                          buffers->info_shift),
                   page_count - 1u);
     }
     state->stage = 3;

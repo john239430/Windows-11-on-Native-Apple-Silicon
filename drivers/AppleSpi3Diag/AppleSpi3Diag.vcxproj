@@ -63,6 +63,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="AppleSpi3Diag.c" />
+    <ClCompile Include="..\AppleMtpHid\AppleKeyboardFn.c" />
     <ClCompile Include="..\AppleSpiHid\AppleGpio.c" />
     <ClCompile Include="..\AppleSpiHid\AppleHidReport.c" />
     <ClCompile Include="..\AppleSpiHid\AppleTrackpadMouse.c" />
@@ -71,6 +72,8 @@
     <ClCompile Include="..\AppleSpiHid\AppleSpiProtocol.c" />
     <ClCompile Include="..\AppleSpiHid\AppleSpiTransport.c" />
     <ClInclude Include="AppleSpi3Diag.h" />
+    <ClInclude Include="AppleSpi3KbdIoctl.h" />
+    <ClInclude Include="..\AppleMtpHid\AppleKeyboardFn.h" />
     <ClInclude Include="..\AppleSpiHid\AppleGpio.h" />
     <ClInclude Include="..\AppleSpiHid\AppleHidReport.h" />
     <ClInclude Include="..\AppleSpiHid\AppleTrackpadMouse.h" />

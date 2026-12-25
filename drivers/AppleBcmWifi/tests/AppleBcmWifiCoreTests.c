@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleBcmWifiCore.h"
+#include "AppleBcmWifiTelemetry.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -143,6 +144,9 @@ TestFirmwareRamWindowFitsBar2(void)
      * which is why the measurement mattered. */
     CHECK(0x200000u < ramBase + ramSize,
           "a 2 MiB BAR2 would not have held the RAM window");
+    CHECK(0x740000u + 0x1f9000u == 0x939000u &&
+              APPLE_BCM_WIFI_PHYSICAL_BAR2_MEASURED_SIZE >= 0x939000u,
+          "the 4387 RAM window ends at 0x939000 inside the 16 MiB BAR2");
 }
 
 /*
@@ -180,6 +184,24 @@ TestChipIdDecode(void)
     CHECK(AppleBcmWifiWifiRevisionLetter(0x10034388u, &letter) == 1 &&
               letter == 'B',
           "revision 3 decodes as BCM4388 B0");
+
+    letter = 0;
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x10044387u, &letter) == 1 &&
+              letter == 'C',
+          "BCM4387 revision 4 decodes as C0");
+    letter = 0;
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x10034387u, &letter) == 1 &&
+              letter == 'B',
+          "BCM4387 revision 3 decodes as B0");
+
+    CHECK(AppleBcmWifiRamBaseForChip(0x10044387u) == 0x740000u &&
+              AppleBcmWifiRamSizePriorForChip(0x10044387u) == 0x1f9000u,
+          "BCM4387 RAM geometry prior is 0x740000/0x1f9000");
+    CHECK(AppleBcmWifiRamBaseForChip(0x10044388u) == 0x200000u &&
+              AppleBcmWifiRamSizePriorForChip(0x10044388u) == 0x2e0000u,
+          "BCM4388 RAM geometry prior is 0x200000/0x2e0000");
+    CHECK(AppleBcmWifiRamBaseForChip(0x10044300u) == 0u,
+          "an unsupported chip has no RAM geometry");
 }
 
 static void
@@ -580,6 +602,204 @@ TestTxFramePlan(void)
           "NULL planner inputs are rejected");
 }
 
+/*
+ * Leaving D0. MEASURED on the J514s: a PASSIVE_LEVEL BAR0 read took a
+ * synchronous external abort (ESR 0x92000410) about 200 s into a boot. With
+ * no EvtDeviceD0Exit registered, nothing stopped the BAR readers before the
+ * framework moved the function to D3hot, and the release quiesce ran after
+ * that. The plan below is the fix's contract, pinned bit by bit.
+ */
+static void
+TestD0ExitPlan(void)
+{
+    const uint32_t always = APPLE_BCM_WIFI_D0_EXIT_STOP_POLL |
+                            APPLE_BCM_WIFI_D0_EXIT_DRAIN |
+                            APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE;
+    const uint32_t device = APPLE_BCM_WIFI_D0_EXIT_HW_STOP |
+                            APPLE_BCM_WIFI_D0_EXIT_QUIESCE;
+    uint32_t plan;
+    uint32_t target;
+
+    plan = AppleBcmWifiPlanD0Exit(APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3_FINAL, 0,
+                                  0);
+    CHECK(plan == (always | device | APPLE_BCM_WIFI_D0_EXIT_FINAL),
+          "D3Final on real hardware stops, drains, quiesces in D0, closes");
+
+    /* The order the driver runs them in is the bit order: the drain must
+     * finish before the device steps, and the gate closes last, so the
+     * quiesce still has a decoding function under it. */
+    CHECK(APPLE_BCM_WIFI_D0_EXIT_STOP_POLL < APPLE_BCM_WIFI_D0_EXIT_DRAIN &&
+              APPLE_BCM_WIFI_D0_EXIT_DRAIN < APPLE_BCM_WIFI_D0_EXIT_HW_STOP &&
+              APPLE_BCM_WIFI_D0_EXIT_HW_STOP <
+                  APPLE_BCM_WIFI_D0_EXIT_QUIESCE &&
+              APPLE_BCM_WIFI_D0_EXIT_QUIESCE <
+                  APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE,
+          "the step bits are in execution order");
+
+    /* MEASURED: the third copy of the abort came during Start -> Shut down
+     * with Fast Startup on, i.e. a hibernate. A sleep/hibernate exit gets
+     * no ReleaseHardware afterwards, so D0Exit is the only place anything
+     * stops the readers -- and the firmware does not survive the trip. */
+    for (target = APPLE_BCM_WIFI_WDF_POWER_DEVICE_D1;
+         target <= APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3; target++) {
+        plan = AppleBcmWifiPlanD0Exit(target, 0, 0);
+        CHECK(plan == (always | device |
+                       APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY),
+              "a sleep/hibernate/Fast Startup exit quiesces in D0, closes "
+              "the gate, and restarts the device if D0 comes back");
+    }
+    CHECK((AppleBcmWifiPlanD0Exit(APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3_FINAL, 0,
+                                  0) &
+           APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY) == 0u,
+          "D3Final never plans a re-entry restart: ReleaseHardware follows");
+    CHECK(AppleBcmWifiPlanD0Exit(
+              APPLE_BCM_WIFI_WDF_POWER_DEVICE_PREPARE_FOR_HIBERNATION, 0, 0) ==
+              always,
+          "the hibernation-path target leaves the firmware alone but still "
+          "closes the gate");
+
+    CHECK(AppleBcmWifiPlanD0Exit(APPLE_BCM_WIFI_WDF_POWER_DEVICE_INVALID, 0,
+                                 0) ==
+              (always | device | APPLE_BCM_WIFI_D0_EXIT_FINAL),
+          "an invalid target fails closed: the firmware is quiesced");
+    CHECK(AppleBcmWifiPlanD0Exit(7u, 0, 0) ==
+              (always | device | APPLE_BCM_WIFI_D0_EXIT_FINAL),
+          "a target past the WDF enum fails closed");
+
+    plan = AppleBcmWifiPlanD0Exit(APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3_FINAL, 1,
+                                  0);
+    CHECK((plan & device) == 0u && (plan & always) == always &&
+              (plan & APPLE_BCM_WIFI_D0_EXIT_SYNTHETIC) != 0u,
+          "a synthetic device plans no device access");
+
+    plan = AppleBcmWifiPlanD0Exit(APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3_FINAL, 0,
+                                  1);
+    CHECK((plan & device) == 0u && (plan & always) == always &&
+              (plan & APPLE_BCM_WIFI_D0_EXIT_ALREADY_CLOSED) != 0u &&
+              (plan & APPLE_BCM_WIFI_D0_EXIT_FINAL) != 0u,
+          "a gate a failed D0 entry already closed is never reopened by "
+          "D0Exit: no second quiesce, no device access");
+    plan = AppleBcmWifiPlanD0Exit(APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3, 0, 1);
+    CHECK((plan & (device | APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY)) ==
+              0u,
+          "a closed gate plans no device step and no restart on any target");
+    plan = AppleBcmWifiPlanD0Exit(APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3, 1, 0);
+    CHECK((plan & (device | APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY)) ==
+              0u,
+          "a synthetic device plans no device step and no restart");
+
+    CHECK(AppleBcmWifiD0ExitTargetIsFinal(
+              APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3_FINAL) == 1 &&
+              AppleBcmWifiD0ExitTargetIsFinal(
+                  APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3) == 0,
+          "only D3Final is final among the WDF targets");
+}
+
+/* The release quiesce's own refusal set. Any SKIPPED_* bit means no bus
+ * access at all for that attempt. */
+static void
+TestReleaseQuiescePreconditions(void)
+{
+    const uint32_t skips = APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_CHIP |
+                           APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BAR0 |
+                           APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BUS |
+                           APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NOT_D0;
+
+    CHECK(AppleBcmWifiReleaseQuiescePreconditions(1, 1, 1, 0) ==
+              APPLE_BCM_WIFI_RELEASE_QUIESCE_ATTEMPTED,
+          "an identified, mapped, bus-held device with an open gate proceeds");
+
+    CHECK(AppleBcmWifiReleaseQuiescePreconditions(1, 1, 1, 1) ==
+              (APPLE_BCM_WIFI_RELEASE_QUIESCE_ATTEMPTED |
+               APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NOT_D0),
+          "ReleaseHardware after D0Exit refuses: the function is in D3hot");
+
+    CHECK((AppleBcmWifiReleaseQuiescePreconditions(0, 1, 1, 0) & skips) ==
+              APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_CHIP &&
+              (AppleBcmWifiReleaseQuiescePreconditions(1, 0, 1, 0) & skips) ==
+                  APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BAR0 &&
+              (AppleBcmWifiReleaseQuiescePreconditions(1, 1, 0, 0) & skips) ==
+                  APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BUS,
+          "each v46 refusal keeps its own bit");
+
+    CHECK(AppleBcmWifiReleaseQuiescePreconditions(0, 0, 0, 1) ==
+              (APPLE_BCM_WIFI_RELEASE_QUIESCE_ATTEMPTED | skips),
+          "every failed precondition is recorded, not just the first");
+
+    CHECK((AppleBcmWifiReleaseQuiescePreconditions(0, 0, 0, 1) &
+           (APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_RAN |
+            APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_FAILED)) == 0u,
+          "a refusal never claims the reset ran or failed");
+}
+
+/* The config-space D0 proof taken before the release reset touches BAR0. */
+static void
+TestFunctionDecodeClassify(void)
+{
+    /* BCM4388 function 0 as configured in D0: vendor 0x14e4, Command with
+     * MSE and bus master set; PMCSR power state 0. */
+    const uint32_t vendorDevice = 0x443314e4u;
+    const uint32_t goodCmd = 0x00100406u;
+    const uint32_t pmcsrD0 = 0x00000008u; /* No_Soft_Reset, D0 */
+    const uint32_t pmcsrD3 = 0x0000000bu; /* No_Soft_Reset, D3hot */
+    uint32_t verdict;
+
+    verdict = AppleBcmWifiClassifyFunctionDecode(vendorDevice, goodCmd, 1,
+                                                 pmcsrD0);
+    CHECK(verdict == APPLE_BCM_WIFI_FUNCTION_DECODE_D0 &&
+              AppleBcmWifiFunctionDecodePermitsBarAccess(verdict),
+          "D0 with Memory Space Enable permits the BAR access");
+
+    verdict = AppleBcmWifiClassifyFunctionDecode(vendorDevice, goodCmd, 1,
+                                                 pmcsrD3);
+    CHECK(verdict == APPLE_BCM_WIFI_FUNCTION_DECODE_NOT_D0 &&
+              !AppleBcmWifiFunctionDecodePermitsBarAccess(verdict),
+          "D3hot refuses even with Memory Space Enable still set -- the "
+          "shape ReleaseHardware sees after the Dx IRP");
+
+    CHECK(AppleBcmWifiClassifyFunctionDecode(vendorDevice, goodCmd, 1,
+                                             0x00000001u) ==
+              APPLE_BCM_WIFI_FUNCTION_DECODE_NOT_D0 &&
+              AppleBcmWifiClassifyFunctionDecode(vendorDevice, goodCmd, 1,
+                                                 0x00000002u) ==
+                  APPLE_BCM_WIFI_FUNCTION_DECODE_NOT_D0,
+          "D1 and D2 refuse");
+
+    verdict = AppleBcmWifiClassifyFunctionDecode(vendorDevice,
+                                                 goodCmd & ~0x2u, 1, pmcsrD0);
+    CHECK(verdict == APPLE_BCM_WIFI_FUNCTION_DECODE_MEMORY_DISABLED &&
+              !AppleBcmWifiFunctionDecodePermitsBarAccess(verdict),
+          "D0 with Memory Space Enable clear (an FLR) refuses");
+
+    CHECK(AppleBcmWifiClassifyFunctionDecode(0xffffffffu, 0xffffffffu, 1,
+                                             0xffffffffu) ==
+              APPLE_BCM_WIFI_FUNCTION_DECODE_FUNCTION_GONE,
+          "all-ones config space is a function that left the bus, not a "
+          "D3hot one with every bit set");
+    CHECK(AppleBcmWifiClassifyFunctionDecode(vendorDevice, 0xffffffffu, 1,
+                                             pmcsrD0) ==
+              APPLE_BCM_WIFI_FUNCTION_DECODE_FUNCTION_GONE &&
+              AppleBcmWifiClassifyFunctionDecode(vendorDevice, goodCmd, 1,
+                                                 0xffffffffu) ==
+                  APPLE_BCM_WIFI_FUNCTION_DECODE_FUNCTION_GONE &&
+              AppleBcmWifiClassifyFunctionDecode(0x44330000u, goodCmd, 1,
+                                                 pmcsrD0) ==
+                  APPLE_BCM_WIFI_FUNCTION_DECODE_FUNCTION_GONE,
+          "an all-ones Command/Status or PMCSR, or vendor 0, is gone");
+
+    verdict = AppleBcmWifiClassifyFunctionDecode(vendorDevice, goodCmd, 0,
+                                                 pmcsrD0);
+    CHECK(verdict == APPLE_BCM_WIFI_FUNCTION_DECODE_PM_UNREADABLE &&
+              !AppleBcmWifiFunctionDecodePermitsBarAccess(verdict),
+          "no PM capability fails closed");
+
+    CHECK(!AppleBcmWifiFunctionDecodePermitsBarAccess(
+              APPLE_BCM_WIFI_FUNCTION_DECODE_UNKNOWN) &&
+              !AppleBcmWifiFunctionDecodePermitsBarAccess(
+                  APPLE_BCM_WIFI_FUNCTION_DECODE_CONFIG_UNREADABLE),
+          "an unread or unreadable proof never permits access");
+}
+
 int
 main(void)
 {
@@ -596,6 +816,9 @@ main(void)
     TestPollDrainArbitration();
     TestSizingQuirkPrecondition();
     TestTxFramePlan();
+    TestD0ExitPlan();
+    TestReleaseQuiescePreconditions();
+    TestFunctionDecodeClassify();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

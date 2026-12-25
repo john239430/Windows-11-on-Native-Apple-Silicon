@@ -456,6 +456,7 @@ struct asi_dcpep_swap_submit_v13_5 {
      * slot 2; DCP maps zpos 1 to slot 1. Slot 0 stays unused because upstream
      * documents it as broken on some machines. */
     bool cursor_visible;
+    bool cursor_clear;
     uint32_t cursor_surface_id;
     uint64_t cursor_iova;
     uint32_t cursor_width;

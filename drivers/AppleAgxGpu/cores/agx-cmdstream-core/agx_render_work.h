@@ -26,6 +26,21 @@
 #define NTASI_AGX_G14X_FRAGMENT_REGISTER_COUNT 67u
 #define NTASI_AGX_G14X_INIT_BUFFER_SIZE 0x20u
 
+/* G13 fw 13.5, fw/{vertex,fragment}.rs G < G14X. Sizes from the repr(C)
+ * probe over the version-selected field lists. */
+#define NTASI_AGX_G13_VERTEX_WORK_SIZE 0x608u
+#define NTASI_AGX_G13_VERTEX_MICROSEQ_SIZE 0x218u
+#define NTASI_AGX_G13_VERTEX_MICROSEQ_TS_SIZE 0x290u
+#define NTASI_AGX_G13_FRAGMENT_WORK_SIZE 0x96cu
+#define NTASI_AGX_G13_FRAGMENT_MICROSEQ_SIZE 0x268u
+#define NTASI_AGX_G13_FRAGMENT_MICROSEQ_TS_SIZE 0x2e0u
+#define NTASI_AGX_G13_SCENE_SIZE 0x48u
+#define NTASI_AGX_T6000_RENDER_PREEMPT3_UNIT_SIZE 0x20u
+#define NTASI_AGX_T6000_RENDER_PREEMPT_UNIT_SIZE \
+    (NTASI_AGX_T6020_RENDER_PREEMPT1_UNIT_SIZE + \
+     NTASI_AGX_T6020_RENDER_PREEMPT2_UNIT_SIZE + \
+     NTASI_AGX_T6000_RENDER_PREEMPT3_UNIT_SIZE)
+
 #define NTASI_AGX_T6020_RENDER_PREEMPT1_UNIT_SIZE 0x540u
 #define NTASI_AGX_T6020_RENDER_PREEMPT2_UNIT_SIZE 0x280u
 #define NTASI_AGX_T6020_RENDER_PREEMPT3_UNIT_SIZE 0x040u
@@ -76,6 +91,48 @@
 #define NTASI_AGX_G14X_FRG_USER_TIMESTAMP_POINTERS 0xc08u
 #define NTASI_AGX_G14X_FRG_CLIENT_SEQUENCE 0xc18u
 #define NTASI_AGX_G14X_FRG_UNK_TS 0xc21u
+
+/* RunVertex V13_5/G13. */
+#define NTASI_AGX_G13_VTX_NOTIFIER 0x014u
+#define NTASI_AGX_G13_VTX_JOB_PARAMS1 0x040u
+#define NTASI_AGX_G13_VTX_TILING_PARAMS 0x3c4u
+#define NTASI_AGX_G13_VTX_TPC 0x464u
+#define NTASI_AGX_G13_VTX_MICROSEQUENCE 0x474u
+#define NTASI_AGX_G13_VTX_FRAGMENT_STAMP_SLOT 0x480u
+#define NTASI_AGX_G13_VTX_FRAGMENT_STAMP_VALUE 0x484u
+#define NTASI_AGX_G13_VTX_UNK_POINTEE 0x488u
+#define NTASI_AGX_G13_VTX_JOB_PARAMS2 0x490u
+#define NTASI_AGX_G13_VTX_ENCODER_PARAMS 0x530u
+#define NTASI_AGX_G13_VTX_USES_SCRATCH 0x568u
+#define NTASI_AGX_G13_VTX_JOB_META 0x56cu
+#define NTASI_AGX_G13_VTX_COMMAND_TIME 0x5b4u
+#define NTASI_AGX_G13_VTX_TIMESTAMP_POINTERS 0x5bcu
+#define NTASI_AGX_G13_VTX_USER_TIMESTAMP_POINTERS 0x5ccu
+#define NTASI_AGX_G13_VTX_CLIENT_SEQUENCE 0x5dcu
+#define NTASI_AGX_G13_VTX_UNK_BUF_0 0x59cu
+#define NTASI_AGX_G13_VTX_UNK_TS 0x5e5u
+
+/* RunFragment V13_5/G13. */
+#define NTASI_AGX_G13_FRG_MICROSEQUENCE 0x014u
+#define NTASI_AGX_G13_FRG_NOTIFIER 0x020u
+#define NTASI_AGX_G13_FRG_JOB_PARAMS1 0x080u
+#define NTASI_AGX_G13_FRG_JOB_PARAMS2 0x3c8u
+#define NTASI_AGX_G13_FRG_JOB_PARAMS3 0x4b8u
+#define NTASI_AGX_G13_FRG_UNK_758_FLAG 0x770u
+#define NTASI_AGX_G13_FRG_BUSY_FLAG 0x888u
+#define NTASI_AGX_G13_FRG_OVERFLOW_COUNT 0x88cu
+#define NTASI_AGX_G13_FRG_UNK_878 0x890u
+#define NTASI_AGX_G13_FRG_UNK_POINTEE 0x8c8u
+#define NTASI_AGX_G13_FRG_ENCODER_PARAMS 0x894u
+#define NTASI_AGX_G13_FRG_PROCESS_EMPTY_TILES 0x8bcu
+#define NTASI_AGX_G13_FRG_NO_CLEAR_PIPELINE_TEXTURES 0x8c0u
+#define NTASI_AGX_G13_FRG_JOB_META 0x8d0u
+#define NTASI_AGX_G13_FRG_COMMAND_TIME 0x918u
+#define NTASI_AGX_G13_FRG_TIMESTAMP_POINTERS 0x920u
+#define NTASI_AGX_G13_FRG_USER_TIMESTAMP_POINTERS 0x930u
+#define NTASI_AGX_G13_FRG_CLIENT_SEQUENCE 0x940u
+#define NTASI_AGX_G13_FRG_UNK_BUF_0 0x900u
+#define NTASI_AGX_G13_FRG_UNK_TS 0x949u
 
 enum ntasi_agx_render_work_status {
     NTASI_AGX_RENDER_WORK_OK = 0,
@@ -148,6 +205,9 @@ struct ntasi_agx_g14x_render_scene {
 };
 
 struct ntasi_agx_g14x_vertex_config {
+    /* NTASI_AGX_GPU_GENERATION_DEFAULT keeps the G14X layout. */
+    uint32_t gpu_generation;
+    uint32_t core_mask[2]; /* packed SGX CORE_MASKS words, G13 only */
     const struct ntasi_kmd_uapi_cmd_render *render;
     const struct ntasi_agx_g14x_render_tile_info *tile_info;
     const struct ntasi_agx_g14x_render_scene *scene;
@@ -188,6 +248,7 @@ struct ntasi_agx_g14x_vertex_buffers {
 };
 
 struct ntasi_agx_g14x_fragment_config {
+    uint32_t gpu_generation;
     const struct ntasi_kmd_uapi_cmd_render *render;
     const struct ntasi_agx_g14x_render_tile_info *tile_info;
     const struct ntasi_agx_g14x_render_scene *scene;
@@ -236,6 +297,22 @@ int ntasi_agx_g14x_render_tile_info_build(
     uint32_t measured_clusters,
     bool debug_disable_clustering,
     struct ntasi_agx_g14x_render_tile_info *out);
+
+int ntasi_agx_render_tile_info_build(
+    uint32_t gpu_generation,
+    const struct ntasi_kmd_uapi_cmd_render *render,
+    uint32_t measured_clusters,
+    bool debug_disable_clustering,
+    struct ntasi_agx_g14x_render_tile_info *out);
+
+size_t ntasi_agx_vertex_work_size(uint32_t gpu_generation);
+size_t ntasi_agx_fragment_work_size(uint32_t gpu_generation);
+size_t ntasi_agx_vertex_microsequence_size(uint32_t gpu_generation,
+                                           bool has_user_timestamps);
+size_t ntasi_agx_fragment_microsequence_size(uint32_t gpu_generation,
+                                             bool has_user_timestamps);
+size_t ntasi_agx_render_preempt_size(uint32_t gpu_generation,
+                                     uint32_t measured_clusters);
 
 size_t ntasi_agx_g14x_vertex_microsequence_size(bool has_user_timestamps);
 

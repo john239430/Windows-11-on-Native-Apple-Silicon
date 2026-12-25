@@ -486,6 +486,32 @@ int agxw_aperture_unmap_plan(const struct agxw_aperture_ledger_ops *ops, uint64_
                              uint64_t dummy_page, struct agxw_aperture_map_plan *plan);
 void agxw_aperture_map_apply(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
                              uint64_t pages, const struct agxw_aperture_map_plan *plan);
+/* AGXW_APERTURE_MAP_REPLAY's other half: whether a MAP over exactly one live
+ * entry asks for what that entry already is. Returns 0 for an exact replay,
+ * else the terms that differ.
+ *
+ * The device is not a term. For a shared allocation MapApertureSegment.hDevice
+ * is the device the memory manager determined to be the owner, and it is NULL
+ * for the primary, so the same mapping can be sent again under another
+ * device: when every mapping is made again after a power-down, for one. The
+ * caller then records the new owner in the entry. */
+#define AGXW_APERTURE_DIFFERS_RANGE 0x1u
+#define AGXW_APERTURE_DIFFERS_ALLOCATION 0x2u
+#define AGXW_APERTURE_DIFFERS_FLAGS 0x4u
+#define AGXW_APERTURE_DIFFERS_PAGES 0x8u
+struct agxw_aperture_identity {
+    uint64_t offset; /* first aperture page */
+    uint64_t pages;
+    uint64_t device;     /* opaque; never compared */
+    uint64_t allocation; /* opaque: the handle, 0 for none */
+    uint64_t stamp;      /* the allocation's never-reused number, 0 for none */
+    uint32_t flags;
+};
+/* `same_pages`: the request's physical pages are the ones the entry's range
+ * translates to now. */
+uint32_t agxw_aperture_replay_differs(const struct agxw_aperture_identity *entry,
+                                      const struct agxw_aperture_identity *request,
+                                      uint8_t same_pages);
 /* SetRoot's history resolver (km/AppleAgxWddmPaging.c): nonzero when ledger
  * entry `e` keeps a formerly bound table root at [first_page, first_page +
  * pages) from being accepted (FAILURE-MODES-user-present-path-2.md Q11). */

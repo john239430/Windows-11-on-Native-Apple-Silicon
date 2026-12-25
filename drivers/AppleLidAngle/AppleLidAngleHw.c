@@ -1661,6 +1661,9 @@ VOID AppleLidAngleEvtPollTimer(WDFTIMER Timer)
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PNTASI_LAS_ADAPTER adapter = AppleLidAngleGetContext(device);
 
+    if (InterlockedCompareExchange(&adapter->DisplayOff, 0, 0) != 0)
+        return;
+
     WdfWaitLockAcquire(adapter->TransportLock, NULL);
     AppleLidAnglePoll(adapter);
     WdfWaitLockRelease(adapter->TransportLock);

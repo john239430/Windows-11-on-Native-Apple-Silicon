@@ -3,7 +3,9 @@
 #include "AppleDisplayDirectSessionCore.h"
 #include "AppleDisplayDirectScanoutCore.h"
 #include "AppleDisplayCursorCore.h"
+#include "AppleDisplayModeCore.h"
 #include "../AppleDart/AppleDartT8110HandoffMmioCore.h"
+#include "AppleDisplayDirectPlatform.h"
 
 /*
  * Numbers in comments ("item N") refer to tests/DIRECT-GATE-FAILURE-MODEL.md.
@@ -33,11 +35,15 @@ typedef struct _DIRECT_SESSION_CONTEXT {
     const struct asi_dcp_board_config *Board;
     PUCHAR Asc;      /* read only (item 7) */
     PUCHAR Mailbox;
+    SIZE_T MailboxLength;
     J813S_DART_WINDOW DcpDart;
     J813S_DART_WINDOW Disp0Dart;
     struct ntasi_dart_t8110_handoff_mmio_io DcpDartIo;
     struct ntasi_dart_t8110_handoff_mmio_io Disp0DartIo;
     PUCHAR Roots[ASI_DIRECT_STREAM_COUNT];
+    /* S4 resume (F16): roots iBoot built this boot, kept mapped when a cold
+     * restart failed after it may have adopted them. */
+    PUCHAR ResumeRoots[ASI_DIRECT_STREAM_COUNT];
     PPHYSICAL_MEMORY_RANGE Ram;
     uint64_t HighestPhysical;
     struct asi_direct_gate *Gate;
@@ -47,6 +53,17 @@ typedef struct _DIRECT_SESSION_CONTEXT {
     uint64_t RxHigh;
     uint64_t RxTimeUs;
     uint32_t PumpSpins;
+    /* Multi-SoC DCP S2R power-off / warm-restart MMIO & state (DcpS2rEnable=1). */
+    BOOLEAN S2rEnabled;
+    LONG S2rSavedIrqArmed;
+    const struct asi_dcp_s2r_layout *S2rLayout;
+    PUCHAR S2rPs;        /* T8142: 0x380700000+0x14000; T6030: 0x350700000+0x14000; T6031: 0x292280000+0xc000 */
+    SIZE_T S2rPsLen;
+    PUCHAR S2rPwrgate;   /* T8142: 0x380724000+0x2000; T6030: 0x350724000+0x1000; T6031: 0x292290000+0x4000 */
+    SIZE_T S2rPwrgateLen;
+    PUCHAR S2rPsWrDis;   /* T8142 only: 0x380717000+0x1000 (+0xfdc bit 6) */
+    uint32_t S2rCpuPsOff;
+    uint32_t S2rCpuPsOn;
 } J813S_CONTEXT, *PDIRECT_SESSION_CONTEXT;
 
 /* ---- IRQ-driven DCP mailbox SPSC ring (AIC 779 -> GSIV 779) ---- */
@@ -55,7 +72,7 @@ typedef struct _DIRECT_SESSION_CONTEXT {
 #define J813S_IRQ_RING_MASK (J813S_IRQ_RING_SIZE - 1u)
 #define J813S_IRQ_DRAIN_LIMIT 64u
 #define J813S_IRQ_WATCHDOG_ACTIVE_US UINT64_C(50000)
-#define J813S_IRQ_WATCHDOG_IDLE_US   UINT64_C(100000)
+#define J813S_IRQ_WATCHDOG_IDLE_US   UINT64_C(1000000)
 #define J813S_RUNTIME_STATS_MAGIC    0x5233314au /* 'J13R' */
 #define J813S_RUNTIME_STATS_VERSION  1u
 
@@ -67,6 +84,8 @@ typedef struct _DIRECT_SESSION_IRQ_ENTRY {
 
 typedef struct _DIRECT_SESSION_IRQ_STATE {
     PUCHAR Mailbox;
+    SIZE_T MailboxLength;
+    BOOLEAN PostOffice;
     volatile LONG Armed;         /* 0=off (2-IRQ poll), 1=active, 2=silence */
     volatile LONG InBoot;        /* 1 during StartDevice, 0 in runtime */
     volatile LONG Observed;      /* 1 once real DIRQL AIC 779 RX observed */
@@ -128,6 +147,48 @@ typedef struct _DIRECT_SESSION_RUNTIME_STATS_RECORD {
     uint32_t cursor_last_h;
 } J813S_RUNTIME_STATS_RECORD;
 
+/* High-resolution monotonic microsecond clock legal at any IRQL (including
+ * DIRQL in AppleDisplayDirectInterruptRoutine and J813sIrqSyncDrainOneDirql).
+ * Shared by both the ISR and J813sServiceThread so RxTimeUs and service
+ * timestamps use the exact same timebase without 0-15.625 ms coarse-clock
+ * skew and without touching KiUpdateTime seqlocks at DIRQL. */
+static uint64_t J813sNowUsAnyIrql(VOID)
+{
+#if defined(_M_ARM64)
+    {
+        uint64_t Ticks;
+        uint64_t Freq;
+
+        __isb(_ARM64_BARRIER_SY);
+        Ticks = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 1));
+        Freq = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 0));
+        if (Freq != 0u) {
+            return (Ticks / Freq) * UINT64_C(1000000) +
+                   ((Ticks % Freq) * UINT64_C(1000000)) / Freq;
+        }
+    }
+#endif
+    {
+        LARGE_INTEGER Freq;
+        LARGE_INTEGER Ticks = KeQueryPerformanceCounter(&Freq);
+        if (Freq.QuadPart > 0 && Ticks.QuadPart >= 0) {
+            uint64_t t = (uint64_t)Ticks.QuadPart;
+            uint64_t f = (uint64_t)Freq.QuadPart;
+            return (t / f) * UINT64_C(1000000) +
+                   ((t % f) * UINT64_C(1000000)) / f;
+        }
+        return (uint64_t)KeQueryInterruptTime() / 10u;
+    }
+}
+
+static volatile LONG J813sProtoOverride = ASI_DCP_PROTO_OVERRIDE_NONE;
+
+VOID AppleDisplayDirectSetFirmwareProtoOverride(_In_ uint32_t ProtoOverride)
+{
+    if (ProtoOverride <= ASI_DCP_PROTO_OVERRIDE_V27_3)
+        (VOID)InterlockedExchange(&J813sProtoOverride, (LONG)ProtoOverride);
+}
+
 static ULONG J813sIrqRingDepth(VOID)
 {
     ULONG head = (ULONG)InterlockedCompareExchange(&J813sIrq.Head, 0, 0);
@@ -160,6 +221,37 @@ typedef struct _DIRECT_SESSION_SYNC_DRAIN_CTX {
     uint64_t RxTimeUs;
 } J813S_SYNC_DRAIN_CTX;
 
+static VOID J813sRawMailboxReadPair(PUCHAR Base, uint32_t Offset,
+                                    uint64_t *Lo, uint64_t *Hi)
+{
+    uint64_t lo = 0, hi = 0;
+#if defined(_M_ARM64)
+    __asm__ __volatile__("ldp %0, %1, [%2]"
+                         : "=&r"(lo), "=&r"(hi)
+                         : "r"(Base + Offset)
+                         : "memory");
+#else
+    lo = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + Offset));
+    hi = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + Offset + 8u));
+#endif
+    *Lo = lo;
+    *Hi = hi;
+}
+
+static VOID J813sRawMailboxWritePair(PUCHAR Base, uint32_t Offset,
+                                     uint64_t Lo, uint64_t Hi)
+{
+#if defined(_M_ARM64)
+    __asm__ __volatile__("stp %0, %1, [%2]"
+                         :
+                         : "r"(Lo), "r"(Hi), "r"(Base + Offset)
+                         : "memory");
+#else
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Base + Offset), Lo);
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Base + Offset + 8u), Hi);
+#endif
+}
+
 static BOOLEAN J813sIrqSyncDrainOneDirql(PVOID Context)
 {
     J813S_SYNC_DRAIN_CTX *Ctx = (J813S_SYNC_DRAIN_CTX *)Context;
@@ -174,12 +266,18 @@ static BOOLEAN J813sIrqSyncDrainOneDirql(PVOID Context)
     Base = J813sIrq.Mailbox;
     if (Base == NULL)
         return FALSE;
-    if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
-        return FALSE;
-    Ctx->Low = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV0));
-    Ctx->High = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV1));
-    Ctx->RxTimeUs = (uint64_t)KeQueryInterruptTime() / 10u;
+    if (J813sIrq.PostOffice) {
+        if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + 0x20u)) & 0xfu) == 0u)
+            return FALSE;
+        J813sRawMailboxReadPair(Base, 0u, &Ctx->Low, &Ctx->High);
+    } else {
+        if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
+             NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
+            return FALSE;
+        Ctx->Low = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV0));
+        Ctx->High = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV1));
+    }
+    Ctx->RxTimeUs = J813sNowUsAnyIrql();
     return TRUE;
 }
 
@@ -212,15 +310,25 @@ static BOOLEAN J813sIrqTryBootOrFallbackDrain(PDIRECT_SESSION_CONTEXT C)
     }
     /* During StartDevice only: if dxgkrnl has not connected interrupts yet,
      * SyncExec fails and a direct read is exclusive with no live ISR. */
-    if (InBoot && C->Mailbox != NULL &&
-        (READ_REGISTER_ULONG((volatile ULONG *)(C->Mailbox + NTASI_ASC_MBOX_I2A_CONTROL)) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u) {
-        C->RxLow = READ_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + NTASI_ASC_MBOX_I2A_RECV0));
-        C->RxHigh = READ_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + NTASI_ASC_MBOX_I2A_RECV1));
-        C->RxTimeUs = (uint64_t)KeQueryInterruptTime() / 10u;
-        C->HasRxMsg = TRUE;
-        C->PumpSpins = 0u;
-        return TRUE;
+    if (InBoot && C->Mailbox != NULL) {
+        if (C->Board != NULL && C->Board->asc_v8_postoffice != 0u) {
+            if ((READ_REGISTER_ULONG((volatile ULONG *)(C->Mailbox + 0x20u)) &
+                 0xfu) != 0u) {
+                J813sRawMailboxReadPair(C->Mailbox, 0u, &C->RxLow, &C->RxHigh);
+                C->RxTimeUs = J813sNowUsAnyIrql();
+                C->HasRxMsg = TRUE;
+                C->PumpSpins = 0u;
+                return TRUE;
+            }
+        } else if ((READ_REGISTER_ULONG((volatile ULONG *)(C->Mailbox + NTASI_ASC_MBOX_I2A_CONTROL)) &
+                    NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u) {
+            C->RxLow = READ_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + NTASI_ASC_MBOX_I2A_RECV0));
+            C->RxHigh = READ_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + NTASI_ASC_MBOX_I2A_RECV1));
+            C->RxTimeUs = J813sNowUsAnyIrql();
+            C->HasRxMsg = TRUE;
+            C->PumpSpins = 0u;
+            return TRUE;
+        }
     }
     return FALSE;
 }
@@ -237,15 +345,26 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
     _In_opt_ PVOID SyncContext)
 {
     uint64_t MailboxPhys;
+    SIZE_T MailboxLen;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Board == NULL)
         return STATUS_INVALID_DEVICE_STATE;
-    MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
+    if (Board->asc_v8_postoffice != 0u) {
+        MailboxPhys = Board->postoffice_mbox_pa;
+        MailboxLen = Board->postoffice_mbox_length != 0u
+                         ? (SIZE_T)Board->postoffice_mbox_length
+                         : 0x80u;
+    } else {
+        MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
+        MailboxLen = J813S_PAGE;
+    }
     if (J813sIrq.Mailbox == NULL) {
-        J813sIrq.Mailbox = J813sMap(MailboxPhys, J813S_PAGE, TRUE);
+        J813sIrq.Mailbox = J813sMap(MailboxPhys, MailboxLen, TRUE);
         if (J813sIrq.Mailbox == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
+        J813sIrq.MailboxLength = MailboxLen;
     }
+    J813sIrq.PostOffice = (Board->asc_v8_postoffice != 0u);
     if (!J813sIrq.WakeDpcInitialized) {
         KeInitializeDpc(&J813sIrq.WakeDpc, J813sIrqWakeDpcRoutine, NULL);
         KeSetImportanceDpc(&J813sIrq.WakeDpc, HighImportance);
@@ -299,22 +418,35 @@ BOOLEAN AppleDisplayDirectInterruptRoutine(_Out_opt_ BOOLEAN *WakeDpc)
     if (Armed == 0 || Base == NULL)
         return FALSE;
     /* Fast exit on GFX/GFX1 line interrupts without dirtying ProducerBusy. */
-    if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
+    if (J813sIrq.PostOffice) {
+        if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + 0x20u)) & 0xfu) == 0u)
+            return FALSE;
+    } else if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
+                NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u) {
         return FALSE;
+    }
     if (InterlockedCompareExchange(&J813sIrq.ProducerBusy, 1, 0) != 0) {
         (VOID)InterlockedExchange(&J813sIrq.Redrain, 1);
         return FALSE;
     }
-    RxTimeUs = (uint64_t)KeQueryInterruptTime() / 10u;
+    RxTimeUs = J813sNowUsAnyIrql();
     for (;;) {
         while (Count < J813S_IRQ_DRAIN_LIMIT &&
-               (READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
-                NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u) {
-            uint64_t Low = READ_REGISTER_ULONG64(
-                (volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV0));
-            uint64_t High = READ_REGISTER_ULONG64(
-                (volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV1));
+               (J813sIrq.PostOffice
+                    ? ((READ_REGISTER_ULONG((volatile ULONG *)(Base + 0x20u)) &
+                        0xfu) != 0u)
+                    : ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
+                        NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u))) {
+            uint64_t Low = 0;
+            uint64_t High = 0;
+            if (J813sIrq.PostOffice) {
+                J813sRawMailboxReadPair(Base, 0u, &Low, &High);
+            } else {
+                Low = READ_REGISTER_ULONG64(
+                    (volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV0));
+                High = READ_REGISTER_ULONG64(
+                    (volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV1));
+            }
             Claimed = TRUE;
             Count++;
             if (Armed == 2) {
@@ -378,9 +510,29 @@ static uint32_t J813sCpuRead32(void *Opaque, uint32_t Offset)
 static uint32_t J813sMailboxRead32(void *Opaque, uint32_t Offset)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
 
-    if ((Offset & 3u) != 0 || Offset > J813S_PAGE - sizeof(ULONG))
+    if ((Offset & 3u) != 0 || Offset + sizeof(ULONG) > Limit)
         return 0;
+    if (C->Board != NULL && C->Board->asc_v8_postoffice != 0u &&
+        Offset == 0x20u &&
+        InterlockedCompareExchange(&J813sIrq.Armed, 0, 0) == 1) {
+        uint32_t TxStatus =
+            READ_REGISTER_ULONG((volatile ULONG *)(C->Mailbox + 0x20u)) & ~0xfu;
+        if (C->HasRxMsg)
+            return TxStatus | 1u;
+        if (J813sIrqRingPop(&C->RxLow, &C->RxHigh, &C->RxTimeUs)) {
+            C->HasRxMsg = TRUE;
+            C->PumpSpins = 0u;
+            return TxStatus | 1u;
+        }
+        if (InterlockedCompareExchange(&J813sIrq.InBoot, 0, 0) != 0 ||
+            InterlockedCompareExchange(&J813sIrq.Observed, 0, 0) == 0) {
+            if (J813sIrqTryBootOrFallbackDrain(C))
+                return TxStatus | 1u;
+        }
+        return TxStatus;
+    }
     if (Offset == NTASI_ASC_MBOX_I2A_CONTROL &&
         InterlockedCompareExchange(&J813sIrq.Armed, 0, 0) == 1) {
         if (C->HasRxMsg)
@@ -403,8 +555,9 @@ static uint32_t J813sMailboxRead32(void *Opaque, uint32_t Offset)
 static uint64_t J813sMailboxRead64(void *Opaque, uint32_t Offset)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
 
-    if ((Offset & 7u) != 0 || Offset > J813S_PAGE - sizeof(ULONG64))
+    if ((Offset & 7u) != 0 || Offset + sizeof(ULONG64) > Limit)
         return 0;
     if (InterlockedCompareExchange(&J813sIrq.Armed, 0, 0) == 1) {
         if (Offset == NTASI_ASC_MBOX_I2A_RECV0)
@@ -420,16 +573,56 @@ static uint64_t J813sMailboxRead64(void *Opaque, uint32_t Offset)
 static void J813sMailboxWrite64(void *Opaque, uint32_t Offset, uint64_t Value)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
 
-    if ((Offset & 7u) != 0 || Offset > J813S_PAGE - sizeof(ULONG64))
+    if ((Offset & 7u) != 0 || Offset + sizeof(ULONG64) > Limit)
         return;
     WRITE_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + Offset), Value);
+}
+
+static void J813sMailboxReadPair(void *Opaque, uint32_t Offset, uint64_t *Lo,
+                                 uint64_t *Hi)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
+
+    if (Lo == NULL || Hi == NULL || (Offset & 0xfu) != 0 ||
+        Offset + 16u > Limit) {
+        if (Lo != NULL)
+            *Lo = 0;
+        if (Hi != NULL)
+            *Hi = 0;
+        return;
+    }
+    if (Offset == 0u &&
+        InterlockedCompareExchange(&J813sIrq.Armed, 0, 0) == 1) {
+        *Lo = C->RxLow;
+        *Hi = C->RxHigh;
+        C->HasRxMsg = FALSE;
+        return;
+    }
+    J813sRawMailboxReadPair(C->Mailbox, Offset, Lo, Hi);
+}
+
+static void J813sMailboxWritePair(void *Opaque, uint32_t Offset, uint64_t Lo,
+                                  uint64_t Hi)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
+
+    if ((Offset & 0xfu) != 0 || Offset + 16u > Limit)
+        return;
+    J813sRawMailboxWritePair(C->Mailbox, Offset, Lo, Hi);
 }
 
 static void J813sBarrier(void *Opaque)
 {
     UNREFERENCED_PARAMETER(Opaque);
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#else
     KeMemoryBarrier();
+#endif
 }
 
 static int J813sDartRead32(void *Context, uint32_t Offset, uint32_t *Value)
@@ -467,7 +660,11 @@ static int J813sDartReadStalled(void *Context, uint32_t Offset,
 static int J813sDartBarrier(void *Context)
 {
     UNREFERENCED_PARAMETER(Context);
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#else
     KeMemoryBarrier();
+#endif
     return 0;
 }
 
@@ -586,26 +783,50 @@ static void J813sReleaseTable(void *Opaque, uint64_t *CpuAddress,
      * one page in a one-shot gate is harmless. */
 }
 
-/* Item 6: DCP sid on the DCP DART, scanout and PIODMA sids on disp0's. */
-static int J813sInvalidate(void *Opaque, uint32_t Sid)
+/* Item 6: DCP stream on the DCP DART, scanout and PIODMA streams on disp0's.
+ * Dispatched by stream index (not SID alone) because J313 uses SID 0 on both
+ * dart-dcp and dart-disp0. */
+static int J813sInvalidateStream(void *Opaque, uint32_t Stream, uint32_t Sid)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
     const struct asi_dcp_board_config *Board =
         C->Board != NULL ? C->Board : &asi_dcp_board_j813;
     const struct ntasi_dart_t8110_handoff_mmio_io *Io;
     uint32_t Reads = 0;
-    unsigned Stream;
     int Status;
 
-    if (Sid == Board->sid_dcp) {
+    if (Board->dart_gen3 != 0u) {
+        if (Stream >= ASI_DIRECT_STREAM_COUNT)
+            return -1;
+        C->Gate->streams[Stream].invalidations++;
+#if defined(_M_ARM64)
+        {
+            register ULONGLONG x0 __asm__("x0") = ASI_J804_DISP_TLBI_HVC_CALL;
+            register ULONGLONG x1 __asm__("x1") = (ULONGLONG)Stream;
+            register ULONGLONG x2 __asm__("x2") = (ULONGLONG)Sid;
+
+            __dsb(_ARM64_BARRIER_SY);
+            __asm__ __volatile__("hvc #0"
+                                 : "+r"(x0), "+r"(x1), "+r"(x2)
+                                 :
+                                 : "x3", "memory");
+            if (x0 != ASI_J804_DISP_TLBI_HVC_ACK || x1 != 0ULL) {
+                C->Gate->streams[Stream].invalidate_failures++;
+                return -1;
+            }
+            return 0;
+        }
+#else
+        C->Gate->streams[Stream].invalidate_failures++;
+        return -1;
+#endif
+    }
+
+    if (Stream == ASI_DIRECT_STREAM_DCP) {
         Io = &C->DcpDartIo;
-        Stream = ASI_DIRECT_STREAM_DCP;
-    } else if (Sid == Board->sid_piodma) {
+    } else if (Stream == ASI_DIRECT_STREAM_PIODMA ||
+               Stream == ASI_DIRECT_STREAM_SCANOUT) {
         Io = &C->Disp0DartIo;
-        Stream = ASI_DIRECT_STREAM_PIODMA;
-    } else if (Sid == Board->sid_scanout) {
-        Io = &C->Disp0DartIo;
-        Stream = ASI_DIRECT_STREAM_SCANOUT;
     } else {
         return -1;
     }
@@ -614,8 +835,11 @@ static int J813sInvalidate(void *Opaque, uint32_t Sid)
         struct ntasi_dart_t8110_handoff_mmio_io Timed = *Io;
 
         Timed.read32 = J813sDartReadStalled;
-        Status = ntasi_dart_t8110_handoff_invalidate(
-            &Timed, Sid, J813S_RANGE_POLLS, &Reads);
+        Status = Board->dart_t8020
+                     ? ntasi_dart_t8020_handoff_invalidate(
+                           &Timed, Sid, J813S_RANGE_POLLS, &Reads)
+                     : ntasi_dart_t8110_handoff_invalidate(
+                           &Timed, Sid, J813S_RANGE_POLLS, &Reads);
     }
     C->Gate->streams[Stream].invalidations++;
     if (Status != NTASI_DART_T8110_HANDOFF_MMIO_OK) {
@@ -625,6 +849,21 @@ static int J813sInvalidate(void *Opaque, uint32_t Sid)
                    : -1;
     }
     return 0;
+}
+
+static int J813sInvalidate(void *Opaque, uint32_t Sid)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    const struct asi_dcp_board_config *Board =
+        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+
+    if (Sid == Board->sid_dcp)
+        return J813sInvalidateStream(Opaque, ASI_DIRECT_STREAM_DCP, Sid);
+    if (Sid == Board->sid_piodma)
+        return J813sInvalidateStream(Opaque, ASI_DIRECT_STREAM_PIODMA, Sid);
+    if (Sid == Board->sid_scanout)
+        return J813sInvalidateStream(Opaque, ASI_DIRECT_STREAM_SCANOUT, Sid);
+    return -1;
 }
 
 /* Range build, R1/R5/R8: the scanout stream's range form on disp0's DART,
@@ -671,6 +910,49 @@ static int J813sDartErrors(void *Opaque, struct asi_direct_dart_snapshot *Snap)
     const struct asi_dcp_board_config *Board =
         C->Board != NULL ? C->Board : &asi_dcp_board_j813;
     uint32_t Disp0Params3 = 0, DcpParams3 = 0;
+
+    if (Board->dart_t8020) {
+        uint32_t Disp0Err = 0, DcpErr = 0;
+
+        /* T8020 fault registers (+0x40/+0x50/+0x54/+0x60). Never read T8110's
+         * +0x100 here: on T8020 that offset is TCR[0] (TRANSLATE_ENABLE). */
+        if (J813sDartRead32(&C->Disp0Dart, NTASI_DART_T8020_HANDOFF_ERROR_OFFSET,
+                            &Disp0Err) != 0 ||
+            J813sDartRead32(&C->Disp0Dart,
+                            NTASI_DART_T8020_HANDOFF_ERROR_ADDR_LO_OFFSET,
+                            &Snap->sid0_lo) != 0 ||
+            J813sDartRead32(&C->Disp0Dart,
+                            NTASI_DART_T8020_HANDOFF_ERROR_ADDR_HI_OFFSET,
+                            &Snap->sid0_hi) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                            &Snap->disp0_diag) != 0 ||
+            J813sDartRead32(&C->DcpDart, NTASI_DART_T8020_HANDOFF_ERROR_OFFSET,
+                            &DcpErr) != 0 ||
+            J813sDartRead32(&C->DcpDart,
+                            NTASI_DART_T8020_HANDOFF_ERROR_ADDR_LO_OFFSET,
+                            &Snap->sid23_lo) != 0 ||
+            J813sDartRead32(&C->DcpDart,
+                            NTASI_DART_T8020_HANDOFF_ERROR_ADDR_HI_OFFSET,
+                            &Snap->sid23_hi) != 0 ||
+            J813sDartRead32(&C->DcpDart, NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                            &Snap->dcp_diag) != 0)
+            return ASI_DIRECT_ERR_MAP;
+        Snap->disp0_block = Disp0Err;
+        Snap->disp0_bitmap =
+            (Disp0Err & NTASI_DART_T8020_HANDOFF_ERROR_FLAG) != 0u
+                ? (UINT32_C(1) << ((Disp0Err &
+                                    NTASI_DART_T8020_HANDOFF_ERROR_STREAM_MASK) >>
+                                   NTASI_DART_T8020_HANDOFF_ERROR_STREAM_SHIFT))
+                : 0u;
+        Snap->dcp_block = DcpErr;
+        Snap->dcp_bitmap =
+            (DcpErr & NTASI_DART_T8020_HANDOFF_ERROR_FLAG) != 0u
+                ? (UINT32_C(1) << ((DcpErr &
+                                    NTASI_DART_T8020_HANDOFF_ERROR_STREAM_MASK) >>
+                                   NTASI_DART_T8020_HANDOFF_ERROR_STREAM_SHIFT))
+                : 0u;
+        return 0;
+    }
 
     if (J813sDartRead32(&C->Disp0Dart, ASI_DIRECT_DART_PARAMS3, &Disp0Params3) != 0 ||
         J813sDartRead32(&C->DcpDart, ASI_DIRECT_DART_PARAMS3, &DcpParams3) != 0)
@@ -771,10 +1053,8 @@ static int J813sPump(void *Opaque)
 
 static uint64_t J813sNowUs(void *Opaque)
 {
-    ULONG64 Qpc;
-
     UNREFERENCED_PARAMETER(Opaque);
-    return (uint64_t)KeQueryInterruptTimePrecise(&Qpc) / 10u;
+    return J813sNowUsAnyIrql();
 }
 
 /* D209: Unix epoch milliseconds (item 14). */
@@ -845,6 +1125,464 @@ static uint64_t J813sNowTicks24Mhz(void *Opaque)
 #endif
 }
 
+/* ---- T8142 (J813) DCP S2R hardware power-off / warm-restart ---- */
+
+#define J813S_T8142_PMGR_PS_PA       UINT64_C(0x380700000)
+#define J813S_T8142_PMGR_PS_LEN      0x14000u
+#define J813S_T8142_PMGR_PWRGATE_PA  UINT64_C(0x380724000)
+#define J813S_T8142_PMGR_PWRGATE_LEN 0x2000u
+#define J813S_T8142_PSWRDIS_PAGE_PA  UINT64_C(0x380717000)
+#define J813S_T8142_PSWRDIS_OFF      0xfdcu
+#define J813S_T8142_PSWRDIS_BIT      (1u << 6)
+
+#define J813S_T6030_PMGR_PS_PA       UINT64_C(0x350700000)
+#define J813S_T6030_PMGR_PS_LEN      0x14000u
+#define J813S_T6030_PMGR_PWRGATE_PA  UINT64_C(0x350724000)
+#define J813S_T6030_PMGR_PWRGATE_LEN 0x1000u
+
+#define J813S_T6031_PMGR_PS_PA       UINT64_C(0x292280000)
+#define J813S_T6031_PMGR_PS_LEN      0xc000u
+#define J813S_T6031_PMGR_PWRGATE_PA  UINT64_C(0x292290000)
+#define J813S_T6031_PMGR_PWRGATE_LEN 0x4000u
+
+#define J813S_ASC_CPU_CONTROL        0x44u
+#define J813S_ASC_CPU_STATUS         0x48u
+#define J813S_ASC_CPU_STATUS_IDLE    (1u << 0)
+#define J813S_ASC_CPU_STATUS_STOPPED (1u << 4)
+
+#define J813S_DART_TLB_CMD           0x80u
+#define J813S_DART_TLB_CMD_BUSY      (1u << 31)
+#define J813S_DART_TLB_CMD_PWRDOWN   0xa000u
+#define J813S_DART_V1_ERROR          0x100u
+#define J813S_DART_V1_ERROR_MASK     0x104u
+#define J813S_DART_DIAG_LOCK         0x210u
+#define J813S_DART_ERR_IRQ_STATUS    0x704u
+#define J813S_DART_ENABLE_STREAMS    0xc00u
+#define J813S_DART_DISABLE_STREAMS   0xc20u
+#define J813S_DART_EXCEPTION0        0x4000u
+#define J813S_DART_V2_ERROR_MASK     0x4060u
+
+static NTSTATUS J813sOpenParamsKey(ACCESS_MASK Access, PHANDLE OutKey)
+{
+    static const PCWSTR kPaths[2] = {
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleAgxWddm\\Parameters",
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleDisplay\\Parameters",
+    };
+    for (ULONG i = 0; i < 2u; i++) {
+        UNICODE_STRING Path;
+        OBJECT_ATTRIBUTES Attr;
+        NTSTATUS Status;
+
+        RtlInitUnicodeString(&Path, kPaths[i]);
+        InitializeObjectAttributes(&Attr, &Path,
+                                   OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                                   NULL, NULL);
+        Status = ZwOpenKey(OutKey, Access, &Attr);
+        if (NT_SUCCESS(Status))
+            return Status;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+static BOOLEAN J813sReadS2rEnableFlag(VOID)
+{
+    UNICODE_STRING Name;
+    HANDLE Key = NULL;
+    UCHAR Buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION Info = (PKEY_VALUE_PARTIAL_INFORMATION)Buf;
+    ULONG Bytes = 0;
+    NTSTATUS Status;
+
+    /* Default ON for supported boards with verified S2R layouts (T8142/T6030/T6031);
+     * explicit DcpS2rEnable = 0 in Parameters acts as a kill-switch. */
+    Status = J813sOpenParamsKey(KEY_QUERY_VALUE, &Key);
+    if (!NT_SUCCESS(Status))
+        return TRUE;
+    RtlInitUnicodeString(&Name, L"DcpS2rEnable");
+    Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, Buf,
+                             sizeof(Buf), &Bytes);
+    ZwClose(Key);
+    if (NT_SUCCESS(Status) && Info->Type == REG_DWORD &&
+        Info->DataLength == sizeof(ULONG)) {
+        ULONG Val = 0;
+        RtlCopyMemory(&Val, Info->Data, sizeof(ULONG));
+        return Val != 0u;
+    }
+    return TRUE;
+}
+
+static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
+                                   const J813S_CONTEXT *C)
+{
+    HANDLE Key = NULL;
+    static const PCWSTR Names[] = {
+        L"DcpS2rSuspends", L"DcpS2rResumes", L"DcpS2rLastStep",
+        L"DcpS2rLastStatus", L"DcpS2rCpuPsOff", L"DcpS2rCpuPsOn",
+        L"DcpS2rDiag1", L"DcpS2rDiag2", L"DcpS2rDiag3", L"DcpS2rDiag4",
+        L"DcpDarkUnmaps", L"DcpDarkFlushes", L"DcpDarkSlots",
+    };
+    ULONG Vals[RTL_NUMBER_OF(Names)];
+    ULONG LastCbTag = 0;
+    ULONG LastDeclTag = 0;
+
+    if (Session == NULL || C == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (Session->dcpep.callbacks_seen > 0u) {
+        const char *T = Session->dcpep.cb_tag_ring[
+            (Session->dcpep.callbacks_seen - 1u) % ASI_DCP_DCPEP_CB_RING];
+        LastCbTag = ((ULONG)(UCHAR)T[0] << 24) | ((ULONG)(UCHAR)T[1] << 16) |
+                    ((ULONG)(UCHAR)T[2] << 8) | (ULONG)(UCHAR)T[3];
+    }
+    LastDeclTag = ((ULONG)(UCHAR)Session->dcpep.last_declined_tag[0] << 24) |
+                  ((ULONG)(UCHAR)Session->dcpep.last_declined_tag[1] << 16) |
+                  ((ULONG)(UCHAR)Session->dcpep.last_declined_tag[2] << 8) |
+                  (ULONG)(UCHAR)Session->dcpep.last_declined_tag[3];
+    Vals[0] = Session->s2r_suspends;
+    Vals[1] = Session->s2r_resumes;
+    Vals[2] = Session->s2r_last_step;
+    Vals[3] = (ULONG)Session->s2r_last_status;
+    Vals[4] = C->S2rCpuPsOff;
+    Vals[5] = C->S2rCpuPsOn;
+    Vals[6] = ((ULONG)(Session->s2r_d572_seen ? 1u : 0u) << 24) |
+              ((ULONG)(Session->s2r_d572_on & 0xffu) << 16) |
+              ((ULONG)(Session->dcpep.deadline_abandoned_calls & 0xffu) << 8) |
+              (ULONG)(Session->dcpep.unrecognised_messages & 0xffu);
+    Vals[7] = ((ULONG)(Session->dcpep.callbacks_seen & 0xffffu) << 16) |
+              (ULONG)(Session->dcpep.callbacks_declined & 0xffffu);
+    Vals[8] = LastCbTag;
+    Vals[9] = LastDeclTag;
+    Vals[10] = Session->dark_unmaps;
+    Vals[11] = Session->dark_flushes;
+    Vals[12] = Session->dark_slots;
+
+    if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
+        return;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(Names); i++) {
+        UNICODE_STRING Name;
+        RtlInitUnicodeString(&Name, Names[i]);
+        (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
+    }
+    ZwClose(Key);
+}
+
+static void J813sCpuWrite32(void *Opaque, uint32_t Offset, uint32_t Value)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    if (C->S2rEnabled && C->Asc != NULL)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->Asc + Offset), Value);
+}
+
+static int J813sDartStreamsControl(const J813S_DART_WINDOW *Dart,
+                                   uint32_t Streams, BOOLEAN On,
+                                   BOOLEAN Flush)
+{
+    PUCHAR Base;
+    BOOLEAN HasV2;
+
+    if (Dart == NULL || Dart->Base == NULL ||
+        Dart->Length < (J813S_DART_DISABLE_STREAMS + sizeof(ULONG)))
+        return -1;
+    Base = Dart->Base;
+    /* T8110 v2 DARTs (M4/M5, >=0x0202, 48-128 KiB maps) place the error mask
+     * and exception bitmaps at +0x4060/+0x4000 and use TLB_CMD 0xa000.
+     * T8110 v1 DARTs (M2/M3, e.g. T6031, 16 KiB = 0x4000 maps) have only
+     * +0x100/+0x104 error registers and flush with 0x0; touching +0x4060
+     * faults past the end of the 16 KiB MMIO mapping (BugCheck 0x50). */
+    HasV2 = (Dart->Length >= (J813S_DART_V2_ERROR_MASK + sizeof(ULONG)));
+    if (On) {
+        if (HasV2) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Base + J813S_DART_DIAG_LOCK),
+                                 0u);
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)(Base + J813S_DART_V2_ERROR_MASK), 0u);
+        } else {
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)(Base + J813S_DART_V1_ERROR_MASK), 0u);
+        }
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_ENABLE_STREAMS), Streams);
+        KeMemoryBarrier();
+        return 0;
+    }
+    if (HasV2) {
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_V2_ERROR_MASK), 0xffffffffu);
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_EXCEPTION0), 0u);
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_ERR_IRQ_STATUS), 0xffffffffu);
+    } else {
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_V1_ERROR_MASK), 0xffffffffu);
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_V1_ERROR), 0xffffffffu);
+    }
+    for (uint32_t sid = 0; sid < 32u; sid++) {
+        if ((Streams & (1u << sid)) != 0u)
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)(Base + J813S_DART_DISABLE_STREAMS),
+                (1u << sid));
+    }
+    KeMemoryBarrier();
+    if (!Flush)
+        return 0;
+
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + J813S_DART_TLB_CMD),
+                         HasV2 ? J813S_DART_TLB_CMD_PWRDOWN : 0u);
+    KeMemoryBarrier();
+    for (ULONG i = 0; i < 5000u; i++) {
+        if ((READ_REGISTER_ULONG(
+                 (volatile ULONG *)(Base + J813S_DART_TLB_CMD)) &
+             J813S_DART_TLB_CMD_BUSY) == 0u)
+            return 0;
+        KeStallExecutionProcessor(10u);
+    }
+    return -2;
+}
+
+static int J813sS2rDispDartStreams(void *Opaque, uint32_t On)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    const struct asi_dcp_s2r_layout *L =
+        C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
+    if (!C->S2rEnabled || C->Disp0Dart.Base == NULL)
+        return 0;
+    return J813sDartStreamsControl(&C->Disp0Dart,
+                                   L->disp_streams,
+                                   On != 0u, FALSE);
+}
+
+static VOID J813sPsLower(PUCHAR PsBase, uint32_t Offset)
+{
+    volatile ULONG *Reg = (volatile ULONG *)(PsBase + Offset);
+    ULONG Val = READ_REGISTER_ULONG(Reg);
+    if ((Val & (1u << 28)) != 0u) {
+        Val &= ~((1u << 28) | 0x300u);
+        WRITE_REGISTER_ULONG(Reg, Val);
+    }
+    WRITE_REGISTER_ULONG(Reg, (Val & ~0xfu) | 0x300u);
+    KeMemoryBarrier();
+}
+
+static int J813sS2rPowerDown(void *Opaque)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    const struct asi_dcp_s2r_layout *L =
+        C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
+    volatile ULONG *PsWrDis;
+    ULONG Val;
+    int Ret;
+
+    if (!C->S2rEnabled || C->Asc == NULL || C->S2rPs == NULL ||
+        C->S2rPwrgate == NULL || (L->has_ps_wr_dis != 0u && C->S2rPsWrDis == NULL))
+        return -1;
+
+    /* Mute mailbox ISR before stopping CPU and cutting domain power.
+     * Set Armed=0 first so ISR exits early, then poll ProducerBusy without
+     * acquiring it (PASSIVE_LEVEL must never write ProducerBusy). */
+    {
+        LONG prev = InterlockedExchange(&J813sIrq.Armed, 0);
+        if (prev)
+            C->S2rSavedIrqArmed = prev;
+    }
+    KeMemoryBarrier();
+    /* Poll for any in-flight ISR to finish (max 5ms) */
+    for (ULONG i = 0; i < 1000u; i++) {
+        if (InterlockedCompareExchange(&J813sIrq.ProducerBusy, 0, 0) == 0)
+            break;
+        KeStallExecutionProcessor(5u);
+    }
+
+    /* POWER-DOWN MUST BE SAFE ON ALREADY-POWERED-OFF DOMAINS.
+     *
+     * Recovery paths call this from ASI_DIRECT_S2R_FAULTED, and that state is
+     * also entered when the domains never came back up (Step 11 cost us
+     * -21) or when Step 5 lowered them and the rollback power-up failed.
+     * Reaching the ASC page or the DART with DISP_CPU/DISP_SYS parked makes
+     * the read/write a bus fault (SError) on Apple Silicon, so gate every
+     * block on the live PMGR actual power state and fall straight through to
+     * the (idempotent) domain-off sequence when the hardware is already off. */
+    {
+        ULONG CpuPs = READ_REGISTER_ULONG(
+            (volatile ULONG *)(C->S2rPs + L->disp_cpu));
+        ULONG FePs = READ_REGISTER_ULONG(
+            (volatile ULONG *)(C->S2rPs + L->disp_fe));
+        ULONG SysPs = READ_REGISTER_ULONG(
+            (volatile ULONG *)(C->S2rPs + L->disp_sys));
+        BOOLEAN CpuOn = (CpuPs & 0xf0u) != 0u;
+        BOOLEAN FeOn = (FePs & 0xf0u) != 0u;
+        BOOLEAN SysOn = (SysPs & 0xf0u) != 0u;
+        BOOLEAN DartOn = (L->fe_first != 0u) ? (FeOn && SysOn) : SysOn;
+
+        if (CpuOn) {
+            /* Wait up to 5 ms for CPU_STATUS IDLE|STOPPED (macOS order). */
+            for (ULONG i = 0; i < 50u; i++) {
+                Val = READ_REGISTER_ULONG(
+                    (volatile ULONG *)(C->Asc + J813S_ASC_CPU_STATUS));
+                if ((Val & (J813S_ASC_CPU_STATUS_IDLE |
+                            J813S_ASC_CPU_STATUS_STOPPED)) ==
+                    (J813S_ASC_CPU_STATUS_IDLE |
+                     J813S_ASC_CPU_STATUS_STOPPED))
+                    break;
+                KeStallExecutionProcessor(100u);
+            }
+
+            /* macOS writes CPU_CONTROL = 0 twice. */
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)(C->Asc + J813S_ASC_CPU_CONTROL), 0u);
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)(C->Asc + J813S_ASC_CPU_CONTROL), 0u);
+            KeMemoryBarrier();
+        }
+
+        /* Disable + flush dart-dcp streams. The DART lives in DISP_SYS on
+         * T8142 and DISP_FE on T6031; touching it while its domain is off is
+         * a synchronous external abort (SError). */
+        if (DartOn) {
+            Ret = J813sDartStreamsControl(&C->DcpDart, L->dcp_streams,
+                                          FALSE, TRUE);
+            if (Ret != 0)
+                return -10 + Ret;
+        }
+    }
+
+    /* Clear shared ps-wr-dis bit 6 on T8142 (allows DISP_CPU PS writes). */
+    if (L->has_ps_wr_dis != 0u) {
+        PsWrDis = (volatile ULONG *)(C->S2rPsWrDis + J813S_T8142_PSWRDIS_OFF);
+        Val = READ_REGISTER_ULONG(PsWrDis);
+        WRITE_REGISTER_ULONG(PsWrDis, Val & ~J813S_T8142_PSWRDIS_BIT);
+        KeMemoryBarrier();
+        if ((READ_REGISTER_ULONG(PsWrDis) & J813S_T8142_PSWRDIS_BIT) != 0u)
+            return -15;
+    }
+
+    /* PMGR domains off (T8142: CPU -> FE -> SYS; T6031 fe_first: FE -> CPU -> SYS). */
+    if (L->fe_first != 0u)
+        J813sPsLower(C->S2rPs, L->disp_fe);
+
+    Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
+    if ((Val & (1u << 28)) != 0u)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu),
+                             Val & ~((1u << 28) | 0x300u));
+    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 3u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 0u);
+    J813sPsLower(C->S2rPs, L->disp_cpu);
+    if (L->fe_first == 0u)
+        J813sPsLower(C->S2rPs, L->disp_fe);
+    J813sPsLower(C->S2rPs, L->disp_sys);
+
+    /* Poll DISP_CPU actual state [7:4] == 0 (up to 50 ms). */
+    for (ULONG i = 0; i < 500u; i++) {
+        Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
+        if ((Val & 0xf0u) == 0u) {
+            C->S2rCpuPsOff = Val;
+            return 0;
+        }
+        KeStallExecutionProcessor(100u);
+    }
+    C->S2rCpuPsOff = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
+    return -20;
+}
+
+static int J813sS2rPowerUp(void *Opaque)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    const struct asi_dcp_s2r_layout *L =
+        C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
+    volatile ULONG *PsWrDis;
+    ULONG Val;
+    int Ret;
+
+    if (!C->S2rEnabled || C->S2rPs == NULL || C->S2rPwrgate == NULL ||
+        (L->has_ps_wr_dis != 0u && C->S2rPsWrDis == NULL))
+        return -1;
+
+    /* PMGR domains on:
+     * T8142 (fe_first == 0): DISP_SYS -> DISP_FE -> DISP_CPU + ret ungating.
+     * T6031 (fe_first == 1): DISP_SYS -> DISP_CPU + ret ungating -> DISP_FE. */
+    Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys)) &
+          ~(0x30fu | (1u << 28));
+    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys), Val | 0xfu);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys),
+                         Val | 0xfu | (1u << 28));
+    KeMemoryBarrier();
+
+    if (L->fe_first == 0u) {
+        Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe)) & ~0x30fu;
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe), Val | 0xfu);
+        KeMemoryBarrier();
+    }
+
+    Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu)) &
+          ~(0x30fu | (1u << 28));
+    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu), Val | 0xfu);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 0u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 1u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu),
+                         Val | 0xfu | (1u << 28));
+    KeMemoryBarrier();
+
+    /* Poll DISP_CPU actual state [7:4] == 0xf (up to 50 ms). */
+    Ret = -21;
+    for (ULONG i = 0; i < 500u; i++) {
+        Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
+        if ((Val & 0xf0u) == 0xf0u) {
+            C->S2rCpuPsOn = Val;
+            Ret = 0;
+            break;
+        }
+        KeStallExecutionProcessor(100u);
+    }
+    if (Ret != 0) {
+        C->S2rCpuPsOn = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
+        return Ret;
+    }
+
+    if (L->fe_first != 0u) {
+        Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe)) & ~0x30fu;
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe), Val | 0xfu);
+        KeMemoryBarrier();
+        Ret = -22;
+        for (ULONG i = 0; i < 500u; i++) {
+            Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe));
+            if ((Val & 0xf0u) == 0xf0u) {
+                Ret = 0;
+                break;
+            }
+            KeStallExecutionProcessor(100u);
+        }
+        if (Ret != 0)
+            return Ret;
+    }
+
+    /* Restore shared ps-wr-dis bit 6 on T8142, then re-enable dart-dcp streams. */
+    if (L->has_ps_wr_dis != 0u) {
+        PsWrDis = (volatile ULONG *)(C->S2rPsWrDis + J813S_T8142_PSWRDIS_OFF);
+        Val = READ_REGISTER_ULONG(PsWrDis);
+        WRITE_REGISTER_ULONG(PsWrDis, Val | J813S_T8142_PSWRDIS_BIT);
+        KeMemoryBarrier();
+    }
+
+    Ret = J813sDartStreamsControl(&C->DcpDart, L->dcp_streams, TRUE, FALSE);
+    if (Ret != 0)
+        return -30 + Ret;
+
+    /* Reset SPSC ring indices while Armed == 0 so warm_restart polls cleanly. */
+    J813sIrq.Head = 0u;
+    J813sIrq.Tail = 0u;
+    C->HasRxMsg = FALSE;
+    
+    /* Re-arm IRQ BEFORE warm_restart releases DCP CPU to prevent level-triggered
+     * IRQ storm when DCP starts sending messages. Use memory barrier. */
+    KeMemoryBarrier();
+    if (C->S2rSavedIrqArmed) {
+        (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
+        C->S2rSavedIrqArmed = 0;
+    }
+    KeMemoryBarrier();
+    return 0;
+}
+
 static const struct asi_direct_session_ops J813sOps = {
     .cpu_read32 = J813sCpuRead32,
     .mailbox_read32 = J813sMailboxRead32,
@@ -867,6 +1605,9 @@ static const struct asi_direct_session_ops J813sOps = {
     .prop_free = J813sPropFree,
     .crashed = J813sCrashed,
     .now_ticks_24mhz = J813sNowTicks24Mhz,
+    .invalidate_stream = J813sInvalidateStream,
+    .mailbox_read_pair = J813sMailboxReadPair,
+    .mailbox_write_pair = J813sMailboxWritePair,
 };
 
 /* ---- Mappings ---- */
@@ -910,15 +1651,24 @@ static VOID J813sUnmapAll(PDIRECT_SESSION_CONTEXT C)
     for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         if (C->Roots[i] != NULL)
             MmUnmapIoSpace(C->Roots[i], J813S_PAGE);
+        if (C->ResumeRoots[i] != NULL)
+            MmUnmapIoSpace(C->ResumeRoots[i], J813S_PAGE);
     }
     if (C->Asc != NULL)
         MmUnmapIoSpace(C->Asc, J813S_PAGE);
     if (C->Mailbox != NULL)
-        MmUnmapIoSpace(C->Mailbox, J813S_PAGE);
+        MmUnmapIoSpace(C->Mailbox,
+                       C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE);
     if (C->DcpDart.Base != NULL)
         MmUnmapIoSpace(C->DcpDart.Base, C->DcpDart.Length);
     if (C->Disp0Dart.Base != NULL)
         MmUnmapIoSpace(C->Disp0Dart.Base, C->Disp0Dart.Length);
+    if (C->S2rPs != NULL && C->S2rPsLen != 0u)
+        MmUnmapIoSpace(C->S2rPs, C->S2rPsLen);
+    if (C->S2rPwrgate != NULL && C->S2rPwrgateLen != 0u)
+        MmUnmapIoSpace(C->S2rPwrgate, C->S2rPwrgateLen);
+    if (C->S2rPsWrDis != NULL)
+        MmUnmapIoSpace(C->S2rPsWrDis, 0x1000u);
     if (C->Ram != NULL)
         ExFreePool(C->Ram);
 }
@@ -942,7 +1692,11 @@ static int J813sAttachStreams(PDIRECT_SESSION_CONTEXT C,
             i == ASI_DIRECT_STREAM_DCP ? &C->DcpDartIo : &C->Disp0DartIo;
 
         RtlZeroMemory(&Snap, sizeof(Snap));
-        G->attach_status = ntasi_dart_t8110_handoff_attach(&Snap, Io, Sid[i]);
+        G->attach_status = Board->dart_t8020
+                               ? ntasi_dart_t8020_handoff_attach(
+                                     &Snap, Io, Sid[i])
+                               : ntasi_dart_t8110_handoff_attach(
+                                     &Snap, Io, Sid[i]);
         G->tcr = Snap.tcr;
         G->ttbr = Snap.ttbr;
         G->pa_width = Snap.pa_width;
@@ -1070,6 +1824,12 @@ typedef struct _DIRECT_SESSION_RUN {
     volatile LONG PendingSwap;
     volatile LONG TimerFired;
     uint64_t LastVBlankUs;
+    volatile LONG64 LastPrimaryD590Us;
+    volatile LONG CursorGraceArmed;
+    volatile LONG InRpcWait;
+    uint32_t ActiveSourceWidth;
+    uint32_t ActiveSourceHeight;
+    uint8_t ActiveScaling;
     J813S_CURSOR_STATE Cursor;
     /* Runtime IRQ & cursor telemetry (persisted to AppleDisplayDirectRuntimeStatsV1). */
     uint32_t D590IrqCount;
@@ -1093,6 +1853,17 @@ typedef struct _DIRECT_SESSION_RUN {
     uint64_t LastServiceUs;
     BOOLEAN Stopped;            /* under Lock: no more session calls */
     BOOLEAN Quiescing;          /* close mutation, retain service/Unmap */
+    /* Adapter D3 until the D0 resume check: no session service (a cold
+     * DCP after S4 must not see the old session's traffic). Under Lock. */
+    BOOLEAN Suspended;
+    BOOLEAN Disowned;           /* resume refused: the DCP is not ours, stop
+                                   without a swap or a crashlog read */
+    uint32_t Resumes;
+    uint32_t ResumesCold;
+    int32_t ResumeLastState;    /* J813S_RESUME_* */
+    int32_t ResumeLastStatus;
+    /* Power words the last D0 check read: disp_sys, disp_fe, disp_cpu. */
+    uint32_t ResumePs[3];
     /* Item 75: this start's probe (the sid-23 runs), and the crash. */
     struct asi_direct_probe_result *Probe;
     volatile LONG CrashPending;
@@ -1181,6 +1952,19 @@ static VOID J813sReadDartErrors(
         Regs = MmMapIoSpaceEx(Pa, MapLen, PAGE_READONLY | PAGE_NOCACHE);
         if (Regs == NULL) {
             Dart[i].status = ASI_DIRECT_ERR_MAP;
+            continue;
+        }
+        if (Board->dart_t8020) {
+            Dart[i].error =
+                J813sRead(Regs, NTASI_DART_T8020_HANDOFF_ERROR_OFFSET);
+            Dart[i].streams =
+                J813sRead(Regs, NTASI_DART_T8020_HANDOFF_STREAMS_ENABLE_OFFSET);
+            Dart[i].addr_lo =
+                J813sRead(Regs, NTASI_DART_T8020_HANDOFF_ERROR_ADDR_LO_OFFSET);
+            Dart[i].addr_hi =
+                J813sRead(Regs, NTASI_DART_T8020_HANDOFF_ERROR_ADDR_HI_OFFSET);
+            MmUnmapIoSpace(Regs, MapLen);
+            Dart[i].status = ASI_DIRECT_OK;
             continue;
         }
         Dart[i].params3 = J813sRead(Regs, ASI_DIRECT_DART_PARAMS3);
@@ -1366,8 +2150,12 @@ static VOID J813sIrqWakeDpcRoutine(
         (PVOID volatile *)&J813sOwner, NULL, NULL);
     if (Run != NULL && !Run->Stopped) {
         (VOID)InterlockedIncrement(&J813sIrq.DpcWakes);
-        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
-        (VOID)KeSetEvent(&Run->RpcWakeEvent, IO_NO_INCREMENT, FALSE);
+        if (InterlockedCompareExchange(&Run->InRpcWait, 0, 0) != 0) {
+            (VOID)KeSetEvent(&Run->RpcWakeEvent, IO_NO_INCREMENT, FALSE);
+        } else {
+            (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+            (VOID)KeSetEvent(&Run->RpcWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
 }
 
@@ -1381,8 +2169,12 @@ VOID AppleDisplayDirectDpcRoutine(VOID)
     Run = (PDIRECT_SESSION_RUN)InterlockedCompareExchangePointer(
         (PVOID volatile *)&J813sOwner, NULL, NULL);
     if (Run != NULL && !Run->Stopped) {
-        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
-        (VOID)KeSetEvent(&Run->RpcWakeEvent, IO_NO_INCREMENT, FALSE);
+        if (InterlockedCompareExchange(&Run->InRpcWait, 0, 0) != 0) {
+            (VOID)KeSetEvent(&Run->RpcWakeEvent, IO_NO_INCREMENT, FALSE);
+        } else {
+            (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+            (VOID)KeSetEvent(&Run->RpcWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
 }
 
@@ -1405,6 +2197,7 @@ static VOID J813sPumpWaitIrq(PDIRECT_SESSION_CONTEXT C)
     PDIRECT_SESSION_RUN Run = (PDIRECT_SESSION_RUN)InterlockedCompareExchangePointer(
         (PVOID volatile *)&J813sOwner, NULL, NULL);
     LARGE_INTEGER Timeout;
+    NTSTATUS WaitStatus;
 
     if (Run == NULL || Run->Stopped || &Run->C != C) {
         KeStallExecutionProcessor(J813S_STALL_US);
@@ -1413,9 +2206,11 @@ static VOID J813sPumpWaitIrq(PDIRECT_SESSION_CONTEXT C)
     if (J813sIrqRingDepth() != 0u)
         return;
     Timeout.QuadPart = -20000LL; /* 2 ms bounded wait; AIC 779 wakes immediately */
-    (VOID)KeWaitForSingleObject(&Run->RpcWakeEvent, Executive, KernelMode,
-                                FALSE, &Timeout);
+    WaitStatus = KeWaitForSingleObject(&Run->RpcWakeEvent, Executive, KernelMode,
+                                       FALSE, &Timeout);
     (VOID)InterlockedIncrement(&J813sIrq.RpcWakes);
+    if (WaitStatus == STATUS_TIMEOUT && J813sIrqRingDepth() == 0u && !C->HasRxMsg)
+        (VOID)J813sIrqTryBootOrFallbackDrain(C);
 }
 
 static VOID J813sFillRuntimeStats(PDIRECT_SESSION_RUN Run)
@@ -1566,7 +2361,8 @@ static VOID J813sCursorPrepareForSwapLocked(PDIRECT_SESSION_RUN Run, BOOLEAN IsP
     INT X, Y;
     BOOLEAN ShapeValid, SourceVisible, AdmissionOpen;
     BOOLEAN TargetVisible = FALSE, NeedCopy = FALSE;
-    uint32_t PanelW, PanelH;
+    uint32_t PanelW, PanelH, SrcW, SrcH;
+    struct asi_disp_rect PrimaryDst, CurInSrc, PanelCurDst;
 
     Cur->PendingNeedsSwap = FALSE;
     Cur->PendingValid = FALSE;
@@ -1592,12 +2388,31 @@ static VOID J813sCursorPrepareForSwapLocked(PDIRECT_SESSION_RUN Run, BOOLEAN IsP
 
     PanelW = Run->Session->client.dfb_width;
     PanelH = Run->Session->client.dfb_height;
+    SrcW = (Run->ActiveSourceWidth != 0u) ? Run->ActiveSourceWidth : PanelW;
+    SrcH = (Run->ActiveSourceHeight != 0u) ? Run->ActiveSourceHeight : PanelH;
+    PrimaryDst.x = 0u;
+    PrimaryDst.y = 0u;
+    PrimaryDst.width = PanelW;
+    PrimaryDst.height = PanelH;
+    if (SrcW != PanelW || SrcH != PanelH) {
+        if (asi_disp_compute_scaled_dst_rect(
+                SrcW, SrcH, PanelW, PanelH,
+                (enum asi_disp_scaling)Run->ActiveScaling,
+                &PrimaryDst) != ASI_DISP_OK) {
+            SrcW = PanelW;
+            SrcH = PanelH;
+            PrimaryDst.x = 0u;
+            PrimaryDst.y = 0u;
+            PrimaryDst.width = PanelW;
+            PrimaryDst.height = PanelH;
+        }
+    }
     RtlZeroMemory(&Rects, sizeof(Rects));
     if (AdmissionOpen &&
         asi_disp_cursor_visibility_target(&Vis, ShapeValid, SourceVisible,
                                           Run->Owner.panel_on != 0) &&
-        PanelW != 0u && PanelH != 0u) {
-        if (asi_disp_cursor_clip(&Shape, X, Y, PanelW, PanelH, &Rects) ==
+        SrcW != 0u && SrcH != 0u) {
+        if (asi_disp_cursor_clip(&Shape, X, Y, SrcW, SrcH, &Rects) ==
                 ASI_DISP_CURSOR_OK &&
             Rects.visible) {
             TargetVisible = TRUE;
@@ -1670,14 +2485,22 @@ static VOID J813sCursorPrepareForSwapLocked(PDIRECT_SESSION_RUN Run, BOOLEAN IsP
     Plane.surface.colorspace = ASI_DCP_H17G_COLORSPACE_P3_D65;
     Plane.surface.format = ASI_DCP_H17G_FORMAT_BGRA8;
     Plane.surface.straight_alpha = 1u;
+    CurInSrc.x = Rects.dst_x;
+    CurInSrc.y = Rects.dst_y;
+    CurInSrc.width = Rects.width;
+    CurInSrc.height = Rects.height;
+    if (asi_disp_scale_cursor_rect(SrcW, SrcH, &PrimaryDst, &CurInSrc,
+                                   &PanelCurDst) != ASI_DISP_OK) {
+        PanelCurDst = CurInSrc;
+    }
     Plane.src.x = Rects.src_x;
     Plane.src.y = Rects.src_y;
     Plane.src.width = Rects.width;
     Plane.src.height = Rects.height;
-    Plane.dst.x = Rects.dst_x;
-    Plane.dst.y = Rects.dst_y;
-    Plane.dst.width = Rects.width;
-    Plane.dst.height = Rects.height;
+    Plane.dst.x = PanelCurDst.x;
+    Plane.dst.y = PanelCurDst.y;
+    Plane.dst.width = PanelCurDst.width;
+    Plane.dst.height = PanelCurDst.height;
     asi_direct_session_set_cursor_plane(Run->Session, Cur->Slot, &Plane);
 
     Cur->PendingValid = TRUE;
@@ -1780,6 +2603,17 @@ BOOLEAN AppleDisplayDirectCursorReady(VOID)
     return Ready;
 }
 
+static VOID J813sCursorWakeServiceIfNeeded(PDIRECT_SESSION_RUN Run)
+{
+    /* Skip redundant wakes while a DCP swap is in flight or the piggyback grace
+     * timer is already armed; both paths check DesiredGen on completion/expiry
+     * (full memory barrier ordering against PendingSwap / CursorGraceArmed). */
+    if (InterlockedCompareExchange(&Run->PendingSwap, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Run->CursorGraceArmed, 0, 0) == 0) {
+        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 NTSTATUS AppleDisplayDirectCursorSetPosition(
     _In_ INT X, _In_ INT Y, _In_ BOOLEAN Visible, _In_ BOOLEAN UpdatePosition)
 {
@@ -1811,12 +2645,13 @@ NTSTATUS AppleDisplayDirectCursorSetPosition(
         Cur->DesiredGen++;
     KeReleaseSpinLock(&Cur->Lock, OldIrql);
     if (Changed)
-        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+        J813sCursorWakeServiceIfNeeded(Run);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS AppleDisplayDirectCursorSetShape(
-    _In_reads_bytes_(Pitch * Height) const VOID *Pixels,
+    _In_ ULONG Flags,
+    _In_ const VOID *Pixels,
     _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Pitch,
     _In_ ULONG XHot, _In_ ULONG YHot)
 {
@@ -1830,6 +2665,10 @@ NTSTATUS AppleDisplayDirectCursorSetShape(
     NTSTATUS Status = STATUS_SUCCESS;
     int CoreStatus = ASI_DISP_CURSOR_OK;
 
+    if (Flags != ASI_DISP_CURSOR_FLAG_MONOCHROME &&
+        Flags != ASI_DISP_CURSOR_FLAG_COLOR &&
+        Flags != ASI_DISP_CURSOR_FLAG_MASKED_COLOR)
+        return STATUS_NOT_SUPPORTED;
     if (Run == NULL || Run->Stopped || !Run->Cursor.Ready)
         return STATUS_DEVICE_NOT_READY;
     Cur = &Run->Cursor;
@@ -1853,8 +2692,8 @@ NTSTATUS AppleDisplayDirectCursorSetShape(
     KeReleaseSpinLock(&Cur->Lock, OldIrql);
 
     __try {
-        CoreStatus = asi_disp_cursor_copy_argb(
-            Pixels, Width, Height, Pitch, XHot, YHot,
+        CoreStatus = asi_disp_cursor_copy_shape(
+            Flags, Pixels, Width, Height, Pitch, XHot, YHot,
             ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
@@ -1890,7 +2729,7 @@ NTSTATUS AppleDisplayDirectCursorSetShape(
 
     ExReleasePushLockExclusive(&Cur->ShapeLock);
     KeLeaveCriticalRegion();
-    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+    J813sCursorWakeServiceIfNeeded(Run);
     return STATUS_SUCCESS;
 }
 
@@ -1911,7 +2750,7 @@ VOID AppleDisplayDirectCursorSetSourceVisible(_In_ BOOLEAN Visible)
     }
     KeReleaseSpinLock(&Run->Cursor.Lock, OldIrql);
     if (Changed)
-        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+        J813sCursorWakeServiceIfNeeded(Run);
 }
 
 static VOID J813sClose(PDIRECT_SESSION_RUN Run)
@@ -1988,12 +2827,55 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     Platform = asi_direct_gate_check_probe_ex(Board, Probe, ProbeRoot);
     if (Platform == ASI_DIRECT_GATE_OK) {
         C->Ram = MmGetPhysicalMemoryRanges();
+        if ((Board == &asi_dcp_board_j813 || Board == &asi_dcp_board_j815) &&
+            J813sReadS2rEnableFlag()) {
+            C->S2rLayout = &asi_dcp_s2r_layout_t8142;
+            C->S2rPsLen = J813S_T8142_PMGR_PS_LEN;
+            C->S2rPwrgateLen = J813S_T8142_PMGR_PWRGATE_LEN;
+            C->S2rPs = J813sMap(J813S_T8142_PMGR_PS_PA, C->S2rPsLen, TRUE);
+            C->S2rPwrgate = J813sMap(J813S_T8142_PMGR_PWRGATE_PA,
+                                     C->S2rPwrgateLen, TRUE);
+            C->S2rPsWrDis = J813sMap(J813S_T8142_PSWRDIS_PAGE_PA,
+                                     0x1000u, TRUE);
+            if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
+                C->S2rPsWrDis != NULL)
+                C->S2rEnabled = TRUE;
+        } else if (Board == &asi_dcp_board_j514s && J813sReadS2rEnableFlag()) {
+            C->S2rLayout = &asi_dcp_s2r_layout_t6030;
+            C->S2rPsLen = J813S_T6030_PMGR_PS_LEN;
+            C->S2rPwrgateLen = J813S_T6030_PMGR_PWRGATE_LEN;
+            C->S2rPs = J813sMap(J813S_T6030_PMGR_PS_PA, C->S2rPsLen, TRUE);
+            C->S2rPwrgate = J813sMap(J813S_T6030_PMGR_PWRGATE_PA,
+                                     C->S2rPwrgateLen, TRUE);
+            C->S2rPsWrDis = NULL;
+            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                C->S2rEnabled = TRUE;
+        } else if (Board == &asi_dcp_board_j516c && J813sReadS2rEnableFlag()) {
+            C->S2rLayout = &asi_dcp_s2r_layout_t6031;
+            C->S2rPsLen = J813S_T6031_PMGR_PS_LEN;
+            C->S2rPwrgateLen = J813S_T6031_PMGR_PWRGATE_LEN;
+            C->S2rPs = J813sMap(J813S_T6031_PMGR_PS_PA, C->S2rPsLen, TRUE);
+            C->S2rPwrgate = J813sMap(J813S_T6031_PMGR_PWRGATE_PA,
+                                     C->S2rPwrgateLen, TRUE);
+            C->S2rPsWrDis = NULL;
+            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                C->S2rEnabled = TRUE;
+        }
         C->Asc = J813sMap(
             Board->windows[ASI_DIRECT_DISP_3].start + Board->asc_offset,
-            J813S_PAGE, FALSE);
-        C->Mailbox = J813sMap(
-            Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset,
-            J813S_PAGE, TRUE);
+            J813S_PAGE, C->S2rEnabled);
+        if (Board->asc_v8_postoffice != 0u) {
+            C->MailboxLength = Board->postoffice_mbox_length != 0u
+                                   ? (SIZE_T)Board->postoffice_mbox_length
+                                   : 0x80u;
+            C->Mailbox = J813sMap(Board->postoffice_mbox_pa, C->MailboxLength,
+                                  TRUE);
+        } else {
+            C->MailboxLength = J813S_PAGE;
+            C->Mailbox = J813sMap(
+                Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset,
+                J813S_PAGE, TRUE);
+        }
         C->DcpDart.Length = (ULONG)Board->windows[ASI_DIRECT_DCP_DART].length;
         C->DcpDart.Base = J813sMap(Board->windows[ASI_DIRECT_DCP_DART].start,
                                    C->DcpDart.Length, TRUE);
@@ -2040,9 +2922,21 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
             (Probe->fb_status == ASI_DIRECT_OK && Probe->fb_length != 0)
                 ? Probe->fb_length
                 : (uint64_t)Board->panel_stride * Board->panel_height;
+        Config.proto_override =
+            (uint32_t)InterlockedCompareExchange(&J813sProtoOverride, 0, 0);
         Config.poll_limit = J813S_POLL_LIMIT;
         Config.last_step = Arm == ASI_DIRECT_GATE_ARM_B ? ASI_DIRECT_STEP_POWER : 0;
-        if (asi_direct_session_init(Run->Session, &J813sOps, C, &Config) !=
+        Config.s2r_panel_off_only =
+            (C->S2rEnabled && C->S2rLayout != NULL &&
+             C->S2rLayout->panel_off_only != 0u) ? 1u : 0u;
+        struct asi_direct_session_ops SessionOps = J813sOps;
+        if (C->S2rEnabled) {
+            SessionOps.cpu_write32 = J813sCpuWrite32;
+            SessionOps.s2r_disp_dart_streams = J813sS2rDispDartStreams;
+            SessionOps.s2r_power_down = J813sS2rPowerDown;
+            SessionOps.s2r_power_up = J813sS2rPowerUp;
+        }
+        if (asi_direct_session_init(Run->Session, &SessionOps, C, &Config) !=
             ASI_DIRECT_SESSION_OK)
             Platform = ASI_DIRECT_GATE_ERR_INIT;
     }
@@ -2206,6 +3100,151 @@ NTSTATUS AppleDisplayDirectSessionGateRun(
 #define J813S_VBLANK_WINDOW_START_US UINT64_C(12500)
 #define J813S_SERVICE_PERIOD_100NS (-80000LL)   /* 8 ms fallback */
 #define J813S_RECORD_PERIOD_US UINT64_C(10000000)
+/* Piggyback grace window after a primary D590 completes: while DWM is actively
+ * flipping (e.g. window drag), defer standalone cursor swaps so they never
+ * steal DCP's single outstanding swap slot (max_outstanding_presents == 1) and
+ * force the next primary PresentScanout into settle_cursor. Primary presents
+ * arriving inside this window piggyback the latest cursor state atomically;
+ * once DWM stops flipping, standalone 120 Hz cursor swaps resume cleanly. */
+#define J813S_CURSOR_PIGGYBACK_GRACE_120HZ_US UINT64_C(22000)
+#define J813S_CURSOR_PIGGYBACK_GRACE_60HZ_US  UINT64_C(19000)
+
+static BOOLEAN J813sPinCurrentThreadToPerfCores(
+    _Out_ PGROUP_AFFINITY PreviousAffinity)
+{
+    KAFFINITY PerfMask = 0u;
+    ULONG Length = 0u;
+    NTSTATUS Status;
+
+    if (PreviousAffinity == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    RtlZeroMemory(PreviousAffinity, sizeof(*PreviousAffinity));
+
+    Status = KeQueryLogicalProcessorRelationship(
+        NULL, RelationProcessorCore, NULL, &Length);
+    if (Status == STATUS_INFO_LENGTH_MISMATCH &&
+        Length > 0u && Length <= 65536u) {
+        PUCHAR Buffer = (PUCHAR)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, Length, J813S_TAG);
+        if (Buffer != NULL) {
+            Status = KeQueryLogicalProcessorRelationship(
+                NULL, RelationProcessorCore,
+                (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)Buffer, &Length);
+            if (NT_SUCCESS(Status)) {
+                UCHAR MinEff = 0xffu;
+                UCHAR MaxEff = 0u;
+                BOOLEAN Seen = FALSE;
+                ULONG Offset = 0u;
+
+                while (Offset + RTL_SIZEOF_THROUGH_FIELD(
+                                    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                                    Size) <= Length) {
+                    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX Entry =
+                        (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(Buffer + Offset);
+                    if (Entry->Size == 0u || Entry->Size > Length - Offset)
+                        break;
+                    if (Entry->Relationship == RelationProcessorCore &&
+                        Entry->Processor.GroupCount > 0u) {
+                        KAFFINITY CoreMask = 0u;
+                        USHORT G;
+
+                        for (G = 0u; G < Entry->Processor.GroupCount; G++) {
+                            if (Entry->Processor.GroupMask[G].Group == 0u)
+                                CoreMask |= Entry->Processor.GroupMask[G].Mask;
+                        }
+                        if (CoreMask != 0u) {
+                            UCHAR Eff = Entry->Processor.EfficiencyClass;
+                            if (!Seen) {
+                                MinEff = Eff;
+                                MaxEff = Eff;
+                                PerfMask = CoreMask;
+                                Seen = TRUE;
+                            } else {
+                                if (Eff < MinEff)
+                                    MinEff = Eff;
+                                if (Eff > MaxEff) {
+                                    MaxEff = Eff;
+                                    PerfMask = CoreMask;
+                                } else if (Eff == MaxEff) {
+                                    PerfMask |= CoreMask;
+                                }
+                            }
+                        }
+                    }
+                    Offset += Entry->Size;
+                }
+                if (!Seen || MaxEff <= MinEff)
+                    PerfMask = 0u;
+            }
+            ExFreePoolWithTag(Buffer, J813S_TAG);
+        }
+    }
+
+#if defined(_M_ARM64)
+    if (PerfMask == 0u) {
+        ULONG Count = KeQueryActiveProcessorCountEx(0u);
+        if (Count > 1u && Count <= 64u) {
+            ULONG MinPart = 0xffffffffu;
+            ULONG MaxPart = 0u;
+            BOOLEAN AllApple = TRUE;
+            BOOLEAN Seen = FALSE;
+            KAFFINITY PartMask = 0u;
+            ULONG I;
+
+            for (I = 0u; I < Count; I++) {
+                GROUP_AFFINITY ProbeAff;
+                GROUP_AFFINITY StepPrev;
+                UINT64 Midr;
+                ULONG Impl;
+                ULONG Part;
+
+                RtlZeroMemory(&ProbeAff, sizeof(ProbeAff));
+                RtlZeroMemory(&StepPrev, sizeof(StepPrev));
+                ProbeAff.Group = 0u;
+                ProbeAff.Mask = (KAFFINITY)1ULL << I;
+                KeSetSystemGroupAffinityThread(&ProbeAff, &StepPrev);
+                Midr = (UINT64)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 0, 0));
+                KeRevertToUserGroupAffinityThread(&StepPrev);
+
+                Impl = (ULONG)((Midr >> 24) & 0xffu);
+                Part = (ULONG)((Midr >> 4) & 0xfffu);
+                if (Impl != 0x61u) {
+                    AllApple = FALSE;
+                    break;
+                }
+                if (!Seen) {
+                    MinPart = Part;
+                    MaxPart = Part;
+                    PartMask = (KAFFINITY)1ULL << I;
+                    Seen = TRUE;
+                } else {
+                    if (Part < MinPart)
+                        MinPart = Part;
+                    if (Part > MaxPart) {
+                        MaxPart = Part;
+                        PartMask = (KAFFINITY)1ULL << I;
+                    } else if (Part == MaxPart) {
+                        PartMask |= (KAFFINITY)1ULL << I;
+                    }
+                }
+            }
+            if (AllApple && Seen && MaxPart > MinPart)
+                PerfMask = PartMask;
+        }
+    }
+#endif
+
+    if (PerfMask != 0u) {
+        GROUP_AFFINITY Aff;
+
+        RtlZeroMemory(&Aff, sizeof(Aff));
+        Aff.Group = 0u;
+        Aff.Mask = PerfMask;
+        KeSetSystemGroupAffinityThread(&Aff, PreviousAffinity);
+        return TRUE;
+    }
+    return FALSE;
+}
 
 static VOID J813sServiceTimerCallback(PEX_TIMER Timer, PVOID Context)
 {
@@ -2272,6 +3311,8 @@ static VOID J813sRecordWriteWorker(PVOID Context)
                                (const UCHAR *)&Run->RuntimeStatsWriteBuf,
                                (ULONG)sizeof(Run->RuntimeStatsWriteBuf), Flush);
     }
+    if (Run->C.S2rEnabled)
+        J813sWriteS2rTelemetry(Run->Session, &Run->C);
     Wrote = J813sNowUs(NULL) - Wrote;
     J813sLock(Run);
     Run->Owner.record_writes++;
@@ -2290,10 +3331,14 @@ static VOID J813sServiceThread(PVOID Context)
     PVOID WaitObjects[2];
     uint64_t LastRecord = J813sNowUs(NULL);
     uint32_t PriorServiceUs = 0, PriorRecordUs = 0;
+    GROUP_AFFINITY PrevAffinity;
+    BOOLEAN PinnedPerf;
 
-    /* Run at LOW_REALTIME_PRIORITY (16) alongside GPU completion so D590
-     * swap completions reach DWM before the next 60 Hz VBlank deadline. */
-    (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    /* Pin onto performance cores (avoiding E-core wake latency) and elevate
+     * above DWM/MMCSS threads (priority 24) so D590 swap completions reach
+     * AppleAgxWddm and DWM immediately after DCP's mailbox IRQ. */
+    PinnedPerf = J813sPinCurrentThreadToPerfCores(&PrevAffinity);
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 8);
 
     WaitObjects[0] = &Run->StopEvent;
     WaitObjects[1] = &Run->ServiceWakeEvent;
@@ -2307,16 +3352,53 @@ static VOID J813sServiceThread(PVOID Context)
         uint64_t Now;
         SIZE_T Size = 0;
         BOOLEAN Write, Dirty, QueuedAsync = FALSE;
+        BOOLEAN HaveEvent = FALSE;
         BOOLEAN IrqDriven =
             AppleDisplayDirectIrqActive() &&
             InterlockedCompareExchange(&J813sIrq.Observed, 0, 0) != 0;
         BOOLEAN Pending =
             InterlockedCompareExchange(&Run->PendingSwap, 0, 0) != 0;
-        BOOLEAN CursorDirty = !Pending && J813sCursorHasPendingUpdate(Run);
+        BOOLEAN PanelOff =
+            (Run->Owner.panel_on == 0 || Run->Suspended) ? TRUE : FALSE;
+        BOOLEAN CursorDirty =
+            !PanelOff && !Pending && J813sCursorHasPendingUpdate(Run);
+        BOOLEAN CursorDeferred = FALSE;
         BOOLEAN SkipSleep = FALSE;
+        BOOLEAN WaitIndefinite = FALSE;
+        uint32_t ActiveHz =
+            (Run->Session != NULL && Run->Session->active_refresh_hz == 120u)
+                ? 120u
+                : 60u;
+        uint64_t CursorGraceUs = (ActiveHz == 120u)
+                                     ? J813S_CURSOR_PIGGYBACK_GRACE_120HZ_US
+                                     : J813S_CURSOR_PIGGYBACK_GRACE_60HZ_US;
+        uint64_t LastPrimUs =
+            (uint64_t)InterlockedCompareExchange64(&Run->LastPrimaryD590Us, 0, 0);
 
         if (CursorDirty) {
-            SkipSleep = TRUE;
+            if (InterlockedCompareExchange(&Run->ExternalOwned, 0, 0) != 0 &&
+                LastPrimUs != 0u && Slept >= LastPrimUs &&
+                (Slept - LastPrimUs) < CursorGraceUs) {
+                uint64_t RemainUs =
+                    (CursorGraceUs - (Slept - LastPrimUs)) + UINT64_C(100);
+                CursorDeferred = TRUE;
+                if (IrqDriven) {
+                    TargetUs = RemainUs;
+                    if (J813sIrqRingDepth() != 0u)
+                        SkipSleep = TRUE;
+                } else if (RemainUs < TargetUs) {
+                    TargetUs = RemainUs;
+                }
+            } else {
+                SkipSleep = TRUE;
+            }
+        } else if (Run->Suspended ||
+                   (PanelOff && !Pending &&
+                    (J813sIrqRingDepth() == 0u ||
+                     (Run->Session != NULL &&
+                      Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING &&
+                      Run->Session->s2r_state != ASI_DIRECT_S2R_REFUSED_OFF)))) {
+            WaitIndefinite = TRUE;
         } else if (IrqDriven) {
             TargetUs = Pending ? J813S_IRQ_WATCHDOG_ACTIVE_US
                                : J813S_IRQ_WATCHDOG_IDLE_US;
@@ -2324,10 +3406,6 @@ static VOID J813sServiceThread(PVOID Context)
                 SkipSleep = TRUE;
         } else if (Pending) {
             uint64_t LastVb = Run->LastVBlankUs;
-            uint32_t ActiveHz =
-                (Run->Session != NULL && Run->Session->active_refresh_hz == 120u)
-                    ? 120u
-                    : 60u;
             uint64_t VBlankWindowStartUs =
                 (ActiveHz == 120u) ? UINT64_C(6250) : J813S_VBLANK_WINDOW_START_US;
             if (LastVb != 0 && Slept >= LastVb &&
@@ -2346,29 +3424,42 @@ static VOID J813sServiceThread(PVOID Context)
 
         (VOID)InterlockedExchange(&Run->TimerFired, 0);
         if (SkipSleep) {
+            (VOID)InterlockedExchange(&Run->CursorGraceArmed, 0);
             if (KeReadStateEvent(&Run->StopEvent) != 0)
+                break;
+        } else if (WaitIndefinite) {
+            /* Panel is blanked (Modern Standby / monitor off): sleep with zero
+             * timer wakeups until StopEvent or ServiceWakeEvent (panel on). */
+            Wait = KeWaitForMultipleObjects(2, WaitObjects, WaitAny,
+                                            Executive, KernelMode, FALSE,
+                                            NULL, NULL);
+            if (Wait == STATUS_WAIT_0)
                 break;
         } else if (Run->ServiceTimer != NULL) {
             EXT_SET_PARAMETERS SetParams;
             PEXT_SET_PARAMETERS ParamsPtr = NULL;
 
-            if (!IrqDriven) {
+            if (!IrqDriven || CursorDeferred) {
                 ExInitializeSetTimerParameters(&SetParams);
                 SetParams.NoWakeTolerance = 0;
                 ParamsPtr = &SetParams;
             }
+            (VOID)InterlockedExchange(&Run->CursorGraceArmed,
+                                      CursorDeferred ? 1 : 0);
             /* EX_TIMER_HIGH_RESOLUTION with zero wake tolerance when polled
-             * honours sub-ms intervals without coalescing or 15.6 ms
-             * quantization. */
+             * or deferring cursor grace honours sub-ms intervals without
+             * coalescing or 15.6 ms quantization. */
             (VOID)ExSetTimer(Run->ServiceTimer,
                              -(LONGLONG)TargetUs * 10LL, 0, ParamsPtr);
             Wait = KeWaitForMultipleObjects(2, WaitObjects, WaitAny,
                                             Executive, KernelMode, FALSE,
                                             NULL, NULL);
             (VOID)ExCancelTimer(Run->ServiceTimer, NULL);
+            (VOID)InterlockedExchange(&Run->CursorGraceArmed, 0);
             if (Wait == STATUS_WAIT_0)
                 break;
         } else {
+            (VOID)InterlockedExchange(&Run->CursorGraceArmed, 0);
             Wait = KeWaitForSingleObject(&Run->StopEvent, Executive,
                                          KernelMode, FALSE, &Period);
             if (Wait == STATUS_SUCCESS)
@@ -2382,7 +3473,7 @@ static VOID J813sServiceThread(PVOID Context)
         }
         if (InterlockedExchange(&Run->TimerFired, 0) != 0)
             Run->ServiceWakeTimer++;
-        else if (CursorDirty)
+        else if (CursorDirty && !CursorDeferred)
             Run->ServiceWakeCursor++;
         else if (IrqDriven || J813sIrqRingDepth() != 0u)
             Run->ServiceWakeIrq++;
@@ -2408,8 +3499,15 @@ static VOID J813sServiceThread(PVOID Context)
         }
         Run->LastServiceUs = Now;
         FrameDoneBefore = Run->Session->frame_done_count;
-        Run->Gate->service_status =
-            asi_direct_session_service(Run->Session, 64, &Handled);
+        if ((Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING &&
+             Run->Session->s2r_state != ASI_DIRECT_S2R_REFUSED_OFF) ||
+            Run->Suspended) {
+            Handled = 0;
+            Run->Gate->service_status = ASI_DIRECT_SESSION_OK;
+        } else {
+            Run->Gate->service_status =
+                asi_direct_session_service(Run->Session, 64, &Handled);
+        }
         Run->Gate->service_rounds++;
         Run->Gate->service_messages += Handled;
         /* Track real hardware D590 VBlank phase only; D300 nits reports arrive
@@ -2418,6 +3516,9 @@ static VOID J813sServiceThread(PVOID Context)
         if (Run->Session->frame_done_count != FrameDoneBefore) {
             uint64_t DoneNow = J813sNowUs(NULL);
             Run->LastVBlankUs = Now;
+            if (Run->External.event_ready)
+                (VOID)InterlockedExchange64(&Run->LastPrimaryD590Us,
+                                            (LONGLONG)DoneNow);
             if (IrqDriven) {
                 Run->D590IrqCount++;
                 if (Run->C.RxTimeUs != 0u && DoneNow >= Run->C.RxTimeUs) {
@@ -2435,23 +3536,43 @@ static VOID J813sServiceThread(PVOID Context)
             J813sCursorOnSwapCompleteLocked(Run);
         }
         /* Coalesced standalone hardware cursor swap when no primary flip is
-         * in flight. If DWM is actively flipping, primary presents piggyback
-         * the latest cursor state with zero extra DCP RPCs. */
-        if (Run->Cursor.Ready && Run->Owner.panel_on && Run->External.active &&
-            !Run->External.pending && !Run->External.cursor_pending &&
-            !Run->External.event_ready && !Run->External.closed &&
-            !Run->External.closing && J813sCursorHasPendingUpdate(Run)) {
-            J813sCursorPrepareForSwapLocked(Run, FALSE);
-            if (Run->Cursor.PendingNeedsSwap) {
-                uint32_t SubmitRet = 0u;
-                int CStatus = asi_direct_external_cursor_present(
-                    &Run->External, &Run->Owner, &SubmitRet);
-                if (CStatus == ASI_DIRECT_SESSION_OK) {
-                    (VOID)InterlockedIncrement(&Run->Cursor.StandaloneSwaps);
-                    if (!Run->External.cursor_pending)
-                        J813sCursorOnSwapCompleteLocked(Run);
-                } else {
-                    J813sCursorOnSwapFailedLocked(Run, SubmitRet);
+         * in flight AND the primary piggyback grace window has elapsed.
+         * While DWM is actively flipping (window drag/animation), primary
+         * presents piggyback the latest cursor state with zero extra DCP
+         * RPCs and zero VBlank stealing. */
+        {
+            uint64_t CursorCheckNow = J813sNowUs(NULL);
+            uint64_t LastPrimNow = (uint64_t)InterlockedCompareExchange64(
+                &Run->LastPrimaryD590Us, 0, 0);
+            uint32_t CurActiveHz =
+                (Run->Session != NULL && Run->Session->active_refresh_hz == 120u)
+                    ? 120u
+                    : 60u;
+            uint64_t CurGraceUs = (CurActiveHz == 120u)
+                                      ? J813S_CURSOR_PIGGYBACK_GRACE_120HZ_US
+                                      : J813S_CURSOR_PIGGYBACK_GRACE_60HZ_US;
+            BOOLEAN InPiggybackGrace =
+                LastPrimNow != 0u && CursorCheckNow >= LastPrimNow &&
+                (CursorCheckNow - LastPrimNow) < CurGraceUs;
+
+            if (Run->Cursor.Ready && Run->Owner.panel_on && !Run->Suspended &&
+                Run->External.active &&
+                !Run->External.pending && !Run->External.cursor_pending &&
+                !Run->External.event_ready && !Run->External.closed &&
+                !Run->External.closing && !InPiggybackGrace &&
+                J813sCursorHasPendingUpdate(Run)) {
+                J813sCursorPrepareForSwapLocked(Run, FALSE);
+                if (Run->Cursor.PendingNeedsSwap) {
+                    uint32_t SubmitRet = 0u;
+                    int CStatus = asi_direct_external_cursor_present(
+                        &Run->External, &Run->Owner, &SubmitRet);
+                    if (CStatus == ASI_DIRECT_SESSION_OK) {
+                        (VOID)InterlockedIncrement(&Run->Cursor.StandaloneSwaps);
+                        if (!Run->External.cursor_pending)
+                            J813sCursorOnSwapCompleteLocked(Run);
+                    } else {
+                        J813sCursorOnSwapFailedLocked(Run, SubmitRet);
+                    }
                 }
             }
         }
@@ -2477,9 +3598,13 @@ static VOID J813sServiceThread(PVOID Context)
                 LastRecord = Now;
             }
         }
+        HaveEvent = Run->External.event_ready != 0;
+        (VOID)InterlockedExchange(&Run->ExternalOwned,
+                                  Run->External.active ? 1 : 0);
         PriorServiceUs = J813sClampUs(J813sNowUs(NULL) - Now);
         J813sUnlock(Run);
-        J813sDeliver(Run);
+        if (HaveEvent)
+            J813sDeliver(Run);
         PriorRecordUs = 0;
         if (QueuedAsync) {
             /* Offload periodic registry persistence to DelayedWorkQueue so
@@ -2502,6 +3627,8 @@ static VOID J813sServiceThread(PVOID Context)
         }
         J813sCaptureAfterCrash(Run);
     }
+    if (PinnedPerf)
+        KeRevertToUserGroupAffinityThread(&PrevAffinity);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -2602,6 +3729,8 @@ NTSTATUS AppleDisplayDirectOwnerStartEx(
 #endif
     KeMemoryBarrier();
     (VOID)InterlockedExchangePointer((PVOID volatile *)&J813sOwner, Run);
+    if (Run->C.S2rEnabled)
+        J813sWriteS2rTelemetry(Run->Session, &Run->C);
     if (J813sIrqRingDepth() != 0u)
         (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
@@ -2679,7 +3808,9 @@ VOID AppleDisplayDirectOwnerCollect(_Inout_updates_bytes_(Size) PUCHAR Io,
     if (Run == NULL)
         goto out;
     J813sLock(Run);
-    if (!Run->Stopped && Run->SessionUsed) {
+    if (!Run->Stopped && Run->SessionUsed &&
+        Run->Session->s2r_state != ASI_DIRECT_S2R_DOMAINS_OFF &&
+        Run->Session->s2r_state != ASI_DIRECT_S2R_FAULTED) {
         asi_direct_session_dart_snapshot(Run->Session,
             &Run->Session->dart_collect, 5u, 0u);
         Sequence = ++Run->Owner.collect_sequence;
@@ -2774,6 +3905,11 @@ NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On)
         J813sCursorOnPanelPowerLocked(Run, On);
         Status = asi_direct_external_panel_power(&Run->External, &Run->Owner,
                                                Run->Gate, On ? 1 : 0);
+        if (On && Status == ASI_DIRECT_SESSION_OK && Run->C.S2rEnabled &&
+            !(Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF) && Run->C.S2rSavedIrqArmed) {
+            (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
+            Run->C.S2rSavedIrqArmed = 0;
+        }
         if (On && Status == ASI_DIRECT_SESSION_OK && Run->Cursor.PendingValid)
             J813sCursorOnSwapCompleteLocked(Run);
         if (!Run->External.pending && !Run->External.cursor_pending)
@@ -2782,11 +3918,19 @@ NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On)
         J813sCursorOnPanelPowerLocked(Run, On);
         Status = asi_direct_owner_panel_power(&Run->Owner, Run->Session,
                                             Run->Gate, On ? 1 : 0);
+        if (On && Status == ASI_DIRECT_SESSION_OK && Run->C.S2rEnabled &&
+            !(Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF) && Run->C.S2rSavedIrqArmed) {
+            (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
+            Run->C.S2rSavedIrqArmed = 0;
+        }
         if (On && Status == ASI_DIRECT_SESSION_OK && Run->Cursor.PendingValid)
             J813sCursorOnSwapCompleteLocked(Run);
     }
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
+    if (Run->C.S2rEnabled && KeGetCurrentIrql() == PASSIVE_LEVEL)
+        J813sWriteS2rTelemetry(Run->Session, &Run->C);
+    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: J813 panel %s status=%d (ext=%u)\n",
                On ? "on" : "off", Status, Run->External.active ? 1u : 0u);
@@ -2828,15 +3972,11 @@ BOOLEAN AppleDisplayDirectOwnerBrightnessEnabled(VOID)
 ULONG AppleDisplayDirectOwnerGetBrightness(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
-    ULONG Nits = 0;
 
     if (Run == NULL || Run->Stopped)
         return 0;
-    J813sLock(Run);
-    if (!Run->Stopped)
-        Nits = Run->Owner.saved_nits;
-    J813sUnlock(Run);
-    return Nits;
+    return (ULONG)InterlockedCompareExchange(
+        (volatile LONG *)&Run->Owner.saved_nits, 0, 0);
 }
 
 /* PASSIVE_LEVEL, no AppleDisplay lock held (gate 7 item 37). */
@@ -2860,12 +4000,19 @@ NTSTATUS AppleDisplayDirectOwnerAttachSurface(_In_ PHYSICAL_ADDRESS Physical,
         J813sUnlock(Run);
         return STATUS_SUCCESS;
     }
+    if (Run->Session != NULL &&
+        (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+         Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED)) {
+        J813sUnlock(Run);
+        return STATUS_DEVICE_NOT_READY;
+    }
     Status = asi_direct_owner_attach_surface(&Run->Owner, Run->Session,
                                            Run->Gate,
                                            (uint64_t)Physical.QuadPart, Width,
                                            Height, Pitch);
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
+    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: J813 surface %llx %lux%lu/%lu attach=%d\n",
                (unsigned long long)Physical.QuadPart, Width, Height, Pitch,
@@ -2895,7 +4042,10 @@ NTSTATUS AppleDisplayDirectOwnerAttachSurfaces(_In_ PHYSICAL_ADDRESS Physical,
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_DEVICE_NOT_READY;
     J813sLock(Run);
-    if (Run->Stopped || Run->Quiescing) {
+    if (Run->Stopped || Run->Quiescing ||
+        (Run->Session != NULL &&
+         (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+          Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED))) {
         J813sUnlock(Run);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -2907,6 +4057,7 @@ NTSTATUS AppleDisplayDirectOwnerAttachSurfaces(_In_ PHYSICAL_ADDRESS Physical,
     *BackMapped = Run->Owner.flip.physical[1] != 0 ? TRUE : FALSE;
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
+    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: J813 attach %llx back %llx attach=%d flips=%u "
                "enable=%d\n",
@@ -2941,6 +4092,7 @@ NTSTATUS AppleDisplayDirectOwnerSetBrightness(_In_ ULONG Nits)
     }
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
+    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     return Status == ASI_DIRECT_SESSION_OK ? STATUS_SUCCESS
                                          : STATUS_DEVICE_HARDWARE_ERROR;
 }
@@ -3030,9 +4182,30 @@ NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID)
     PDIRECT_SESSION_RUN Run = J813sOwner;
     int Core;
     ULONG Attempt;
+    int Status;
+    
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
     if (Run == NULL) return STATUS_SUCCESS;
+    
+    J813sLock(Run);
+    /* If S2R is suspended, resume DCP before quiesce to ensure mailbox works */
+    if (Run->Session != NULL &&
+        Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING) {
+        Status = asi_direct_session_s2r_resume(Run->Session);
+        if (Status != ASI_DIRECT_SESSION_OK) {
+            /* Cannot resume - return busy, do not wedge */
+            J813sUnlock(Run);
+            return STATUS_DEVICE_BUSY;
+        }
+        /* Ensure IRQ is armed after resume */
+        if (Run->C.S2rEnabled && Run->C.S2rSavedIrqArmed) {
+            (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
+            Run->C.S2rSavedIrqArmed = 0;
+        }
+    }
+    J813sUnlock(Run);
+    
     for (Attempt = 0; Attempt < 2; Attempt++) {
         J813sLock(Run);
         Run->Quiescing = TRUE;
@@ -3094,10 +4267,12 @@ static VOID J813sHvFbShadowCtl(ULONG64 Action)
 #endif
 }
 
+static VOID J813sStopLocked(PDIRECT_SESSION_RUN Run);
+static VOID J813sStopTail(PDIRECT_SESSION_RUN Run);
+
 VOID AppleDisplayDirectOwnerStop(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
-    SIZE_T Size;
 
     if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
@@ -3106,6 +4281,14 @@ VOID AppleDisplayDirectOwnerStop(VOID)
         J813sUnlock(Run);
         return;
     }
+    J813sStopLocked(Run);
+    J813sUnlock(Run);
+    J813sStopTail(Run);
+}
+
+/* Under Lock: no session call after this one. */
+static VOID J813sStopLocked(PDIRECT_SESSION_RUN Run)
+{
     Run->Stopped = TRUE;
     if (Run->Cursor.Ready) {
         KIRQL OldIrql;
@@ -3113,7 +4296,13 @@ VOID AppleDisplayDirectOwnerStop(VOID)
         Run->Cursor.AdmissionOpen = FALSE;
         KeReleaseSpinLock(&Run->Cursor.Lock, OldIrql);
     }
-    J813sUnlock(Run);
+}
+
+/* Unlocked, once, after J813sStopLocked. */
+static VOID J813sStopTail(PDIRECT_SESSION_RUN Run)
+{
+    SIZE_T Size;
+
     if (Run->Thread != NULL) {
         KeSetEvent(&Run->StopEvent, IO_NO_INCREMENT, FALSE);
         (VOID)KeWaitForSingleObject(Run->Thread, Executive, KernelMode, FALSE,
@@ -3131,7 +4320,10 @@ VOID AppleDisplayDirectOwnerStop(VOID)
     J813sLock(Run);
     /* Item 66: the POST framebuffer back on the panel before BasicDisplay
      * draws into it again. */
-    if (!Run->External.active)
+    if (!Run->External.active && !Run->Disowned &&
+        (Run->Session == NULL ||
+         (Run->Session->s2r_state != ASI_DIRECT_S2R_DOMAINS_OFF &&
+          Run->Session->s2r_state != ASI_DIRECT_S2R_FAULTED)))
         (VOID)asi_direct_owner_flip_disable(&Run->Owner, Run->Session);
     if (InterlockedExchange(&J813sHvFbPaused, 0) != 0)
         J813sHvFbShadowCtl(0ULL);
@@ -3140,7 +4332,318 @@ VOID AppleDisplayDirectOwnerStop(VOID)
     J813sUnlock(Run);
     (VOID)J813sWriteRecords(Run, Size, TRUE);
     (VOID)AppleDisplayDirectScanoutRegister(NULL, NULL);
-    J813sCaptureAfterCrash(Run);
+    if (!Run->Disowned)
+        J813sCaptureAfterCrash(Run);
+}
+
+/* ---- Adapter power: S4 cold restart (F16, failure model C1-C21) ---- */
+
+/* ResumeLastState: what the D0 check found. */
+#define J813S_RESUME_LIVE          0  /* warm: roots and slots as we left them */
+#define J813S_RESUME_COLD          1  /* iBoot cold-booted DCP: restarted */
+#define J813S_RESUME_MIXED         2  /* not ours to decide: stopped */
+#define J813S_RESUME_S2R_WARM      3  /* S2R domains still off: left to s2r_resume */
+#define J813S_RESUME_DOMAINS_OFF   4  /* domains neither on nor lowered by us:
+                                         stopped */
+#define J813S_RESUME_ATTACH        5  /* a stream did not attach: stopped */
+#define J813S_RESUME_ROOT_REFUSED  6  /* new root in OS RAM / unmappable / moved
+                                         under live slots: stopped */
+
+static VOID J813sWriteResumeTelemetry(const J813S_RUN *Run)
+{
+    HANDLE Key = NULL;
+    static const PCWSTR Names[] = {
+        L"DcpResumes", L"DcpResumesCold", L"DcpResumeLastState",
+        L"DcpResumeLastStatus", L"DcpResumeLastStep",
+        L"DcpResumePsSys", L"DcpResumePsFe", L"DcpResumePsCpu",
+    };
+    ULONG Vals[RTL_NUMBER_OF(Names)];
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    Vals[0] = Run->Resumes;
+    Vals[1] = Run->ResumesCold;
+    Vals[2] = (ULONG)Run->ResumeLastState;
+    Vals[3] = (ULONG)Run->ResumeLastStatus;
+    Vals[4] = Run->Session != NULL ? (ULONG)Run->Session->step : 0u;
+    Vals[5] = Run->ResumePs[0];
+    Vals[6] = Run->ResumePs[1];
+    Vals[7] = Run->ResumePs[2];
+    if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
+        return;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(Names); i++) {
+        UNICODE_STRING Name;
+        RtlInitUnicodeString(&Name, Names[i]);
+        (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
+    }
+    ZwClose(Key);
+}
+
+VOID AppleDisplayDirectOwnerSuspend(VOID)
+{
+    PDIRECT_SESSION_RUN Run = J813sOwner;
+
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    J813sLock(Run);
+    if (!Run->Stopped)
+        Run->Suspended = TRUE;
+    J813sUnlock(Run);
+}
+
+/* Whether the DART and ASC pages may be read (an SError with the domains
+ * off): ASI_DIRECT_RESUME_POWER_*. Keeps the words for the telemetry. */
+static int J813sResumePower(J813S_RUN *Run)
+{
+    PDIRECT_SESSION_CONTEXT C = &Run->C;
+    const struct asi_dcp_s2r_layout *L =
+        C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
+
+    Run->ResumePs[0] =
+        READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys));
+    Run->ResumePs[1] =
+        READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe));
+    Run->ResumePs[2] =
+        READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
+    return asi_direct_session_resume_power(Run->Session, Run->ResumePs[0],
+                                           Run->ResumePs[1], Run->ResumePs[2]);
+}
+
+/* Mailbox ISR off, ring empty, staged message dropped: nothing the old
+ * firmware sent may reach the restarted session. Returns what Armed was. */
+static LONG J813sIrqMuteForRestart(PDIRECT_SESSION_CONTEXT C)
+{
+    LONG Prev = InterlockedExchange(&J813sIrq.Armed, 0);
+
+    KeMemoryBarrier();
+    for (ULONG i = 0; i < 1000u; i++) {
+        if (InterlockedCompareExchange(&J813sIrq.ProducerBusy, 0, 0) == 0)
+            break;
+        KeStallExecutionProcessor(5u);
+    }
+    (VOID)InterlockedExchange(&J813sIrq.Head, 0);
+    (VOID)InterlockedExchange(&J813sIrq.Tail, 0);
+    (VOID)InterlockedExchange(&J813sIrq.Redrain, 0);
+    C->HasRxMsg = FALSE;
+    KeMemoryBarrier();
+    if (Prev == 0 && C->S2rSavedIrqArmed != 0)
+        Prev = C->S2rSavedIrqArmed;
+    return Prev;
+}
+
+/* Adapter D0 after D3. Warm (S0ix, S3 with the DCP kept): only lets the
+ * service thread run again. Cold (S4: iBoot booted DCP again and built new
+ * DART roots in its carveout): restart the session on the new roots, then
+ * give the owner or the external path the panel back. Anything else stops
+ * the run without touching the hardware. PASSIVE, no AppleDisplay locks
+ * that the service thread takes. */
+NTSTATUS AppleDisplayDirectOwnerResume(VOID)
+{
+    PDIRECT_SESSION_RUN Run = J813sOwner;
+    PDIRECT_SESSION_CONTEXT C;
+    const struct asi_dcp_board_config *Board;
+    struct asi_direct_probe_result *Probe = NULL;
+    struct ntasi_dart_t8110_handoff_snapshot Snap[ASI_DIRECT_STREAM_COUNT];
+    PUCHAR NewMap[ASI_DIRECT_STREAM_COUNT] = {NULL, NULL, NULL};
+    uint64_t *Roots[ASI_DIRECT_STREAM_COUNT];
+    uint32_t Sid[ASI_DIRECT_STREAM_COUNT];
+    BOOLEAN Moved = FALSE;
+    BOOLEAN PanelOn = FALSE;
+    BOOLEAN Deliver = FALSE;
+    int State = J813S_RESUME_LIVE;
+    int Status = ASI_DIRECT_SESSION_OK;
+    SIZE_T Size = 0;
+    unsigned i;
+
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_SUCCESS;
+    C = &Run->C;
+    Board = C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+    Sid[ASI_DIRECT_STREAM_DCP] = Board->sid_dcp;
+    Sid[ASI_DIRECT_STREAM_PIODMA] = Board->sid_piodma;
+    Sid[ASI_DIRECT_STREAM_SCANOUT] = Board->sid_scanout;
+    /* Before the lock: the cold path needs it, and it must not fail there. */
+    Probe = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Probe), J813S_TAG);
+
+    J813sLock(Run);
+    if (Run->Stopped || Run->Quiescing || !Run->Suspended ||
+        Run->Session == NULL) {
+        Run->Suspended = FALSE;
+        J813sUnlock(Run);
+        if (Probe != NULL)
+            ExFreePoolWithTag(Probe, J813S_TAG);
+        return STATUS_SUCCESS;
+    }
+    Run->Resumes++;
+
+    /* 1. Power: the DART and the ASC are only readable with the domains on. */
+    if (C->S2rEnabled && C->S2rPs != NULL) {
+        int Power = J813sResumePower(Run);
+
+        if (Power == ASI_DIRECT_RESUME_POWER_S2R) {
+            State = J813S_RESUME_S2R_WARM;   /* we turned them off: still ours */
+            goto Done;
+        }
+        if (Power != ASI_DIRECT_RESUME_POWER_ON) {
+            State = J813S_RESUME_DOMAINS_OFF;
+            goto Refuse;
+        }
+    }
+
+    /* 2. The roots the DARTs use now. Read only; refused as at the start. */
+    for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        const struct ntasi_dart_t8110_handoff_mmio_io *Io =
+            i == ASI_DIRECT_STREAM_DCP ? &C->DcpDartIo : &C->Disp0DartIo;
+        int Attach;
+
+        RtlZeroMemory(&Snap[i], sizeof(Snap[i]));
+        Attach = Board->dart_t8020
+                     ? ntasi_dart_t8020_handoff_attach(&Snap[i], Io, Sid[i])
+                     : ntasi_dart_t8110_handoff_attach(&Snap[i], Io, Sid[i]);
+        if (Attach != NTASI_DART_T8110_HANDOFF_MMIO_OK || Snap[i].valid == 0) {
+            Status = Attach;
+            State = J813S_RESUME_ATTACH;
+            goto Refuse;
+        }
+        Roots[i] = (uint64_t *)C->Roots[i];
+        if (Snap[i].root_physical == Run->Gate->streams[i].root_physical)
+            continue;
+        Moved = TRUE;
+        if (J813sInOsRam(C, Snap[i].root_physical, J813S_PAGE)) {
+            State = J813S_RESUME_ROOT_REFUSED;
+            goto Refuse;
+        }
+        NewMap[i] = J813sMap(Snap[i].root_physical, J813S_PAGE, TRUE);
+        if (NewMap[i] == NULL) {
+            State = J813S_RESUME_ROOT_REFUSED;
+            goto Refuse;
+        }
+        Roots[i] = (uint64_t *)NewMap[i];
+    }
+
+    /* 3. Whose slots are they. */
+    State = asi_direct_session_dart_resume_state(Run->Session, Roots);
+    if (State == ASI_DIRECT_DART_RESUME_LIVE) {
+        if (Moved) {
+            /* Our tables under a root we never wrote: not a state we know. */
+            State = J813S_RESUME_ROOT_REFUSED;
+            goto Refuse;
+        }
+        State = J813S_RESUME_LIVE;
+        goto Done;
+    }
+    if (State != ASI_DIRECT_DART_RESUME_COLD) {
+        State = J813S_RESUME_MIXED;
+        goto Refuse;
+    }
+
+    /* 4. Cold. iBoot's scanout this boot, for the owner's view (C18). */
+    State = J813S_RESUME_COLD;
+    Run->ResumesCold++;
+    if (Probe != NULL &&
+        !NT_SUCCESS(AppleDisplayDirectPlatformProbeCollect(Board, Probe)) &&
+        Probe->fb_status != ASI_DIRECT_OK) {
+        ExFreePoolWithTag(Probe, J813S_TAG);
+        Probe = NULL;
+    }
+    {
+        LONG Armed = J813sIrqMuteForRestart(C);
+
+        /* The session boots with the ISR feeding the ring, as at start. */
+        if (Armed != 0)
+            (VOID)InterlockedExchange(&J813sIrq.Armed, Armed);
+        C->S2rSavedIrqArmed = 0;
+        KeMemoryBarrier();
+    }
+    Status = asi_direct_session_restart_cold(Run->Session, Roots);
+    if (Status != ASI_DIRECT_SESSION_OK) {
+        /* The session may have adopted the new roots before it failed:
+         * keep every mapping, stop. */
+        for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+            C->ResumeRoots[i] = NewMap[i];
+            NewMap[i] = NULL;
+        }
+        goto Refuse;
+    }
+    for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        struct asi_direct_gate_stream *G = &Run->Gate->streams[i];
+
+        if (NewMap[i] != NULL) {
+            MmUnmapIoSpace(C->Roots[i], J813S_PAGE);
+            C->Roots[i] = NewMap[i];
+            NewMap[i] = NULL;
+        }
+        G->tcr = Snap[i].tcr;
+        G->ttbr = Snap[i].ttbr;
+        G->root_physical = Snap[i].root_physical;
+    }
+    J813sCursorOnPanelPowerLocked(Run, FALSE);
+    {
+        struct asi_direct_scanout Boot;
+        BOOLEAN HaveBoot = FALSE;
+        int WasOn;
+
+        if (Probe != NULL && Probe->fb_status == ASI_DIRECT_OK) {
+            J813sScanout(Probe, Run->Session, &Boot);
+            HaveBoot = Boot.length != 0u;
+        }
+        WasOn = asi_direct_owner_cold_restarted(&Run->Owner, Run->Session,
+                                                HaveBoot ? &Boot : NULL);
+        if (WasOn < 0)
+            Status = WasOn;
+        PanelOn = WasOn == 1;
+    }
+    if (Run->External.active) {
+        int Ext = asi_direct_external_cold_restarted(&Run->External);
+
+        if (Ext != ASI_DIRECT_SESSION_OK && Status == ASI_DIRECT_SESSION_OK)
+            Status = Ext;
+        Deliver = TRUE;
+    }
+    if (!Run->External.pending && !Run->External.cursor_pending)
+        (VOID)InterlockedExchange(&Run->PendingSwap, 0);
+    /* The hypervisor came back fresh: its fb shadow writes again. */
+    if (InterlockedCompareExchange(&J813sHvFbPaused, 0, 0) != 0)
+        J813sHvFbShadowCtl(1ULL);
+    goto Done;
+
+Refuse:
+    /* MIXED, or a root we may not use: the old firmware's state is not
+     * ours any more and the new one is not ours yet. No more session calls,
+     * no swap on the way out. */
+    Run->Disowned = TRUE;
+    J813sStopLocked(Run);
+
+Done:
+    for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        if (NewMap[i] != NULL)
+            MmUnmapIoSpace(NewMap[i], J813S_PAGE);
+    }
+    Run->ResumeLastState = State;
+    Run->ResumeLastStatus = Status;
+    Run->Suspended = FALSE;
+    InterlockedExchange(&Run->Dirty, 1);
+    Size = J813sSerialize(Run);
+    J813sUnlock(Run);
+    if (Probe != NULL)
+        ExFreePoolWithTag(Probe, J813S_TAG);
+    (VOID)J813sWriteRecords(Run, Size, TRUE);
+    J813sWriteResumeTelemetry(Run);
+    if (C->S2rEnabled)
+        J813sWriteS2rTelemetry(Run->Session, C);
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
+               "AppleDisplay: J813 resume state=%d status=%d stopped=%u\n",
+               State, Status, Run->Stopped ? 1u : 0u);
+    if (Run->Disowned) {
+        J813sStopTail(Run);
+        return STATUS_SUCCESS;
+    }
+    if (Deliver)
+        J813sDeliver(Run);
+    if (PanelOn)
+        (VOID)AppleDisplayDirectOwnerSetPanelPower(TRUE);
+    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
 }
 
 /* J813 v3 backend. The retained Run is the sole mailbox/DART owner. */
@@ -3182,7 +4685,9 @@ NTSTATUS AppleDisplayDirectScanoutCaps(struct apple_display_scanout_caps_v3 *Cap
     Caps->format = APPLE_DISPLAY_FMT_BGRA8888;
     Caps->dart_page_size = J813S_PAGE;
     Caps->supports_surface_switch = 1;
-    if (Run->C.Board != NULL && Run->C.Board->proto == ASI_DCP_PROTO_V27_2) {
+    if (Run->Session != NULL &&
+        (Run->Session->proto == ASI_DCP_PROTO_V27_2 ||
+         Run->Session->proto == ASI_DCP_PROTO_V27_3)) {
         Caps->completion_source = AppleDisplayDirectIrqActive()
                                       ? APPLE_DISPLAY_COMPLETION_V27_D594_IRQ
                                       : APPLE_DISPLAY_COMPLETION_V27_D594_POLLED;
@@ -3230,7 +4735,8 @@ static BOOLEAN J813sExternalRam(PDIRECT_SESSION_CONTEXT C, uint64_t Pa)
 {
     PPHYSICAL_MEMORY_RANGE R;
     if (C->Ram == NULL || Pa == 0 || (Pa & (J813S_PAGE - 1u)) != 0 ||
-        Pa > MAXULONGLONG - J813S_PAGE)
+        Pa > MAXULONGLONG - J813S_PAGE ||
+        (C->HighestPhysical != 0 && Pa + J813S_PAGE - 1u > C->HighestPhysical))
         return FALSE;
     for (R = C->Ram; R->BaseAddress.QuadPart || R->NumberOfBytes.QuadPart; R++) {
         uint64_t Base = (uint64_t)R->BaseAddress.QuadPart;
@@ -3264,7 +4770,9 @@ NTSTATUS AppleDisplayDirectScanoutMap(const uint64_t *Pages, uint32_t Count,
     for (I = 0; I < Count; I++)
         if (!J813sExternalRam(&Run->C, Copy[I])) goto Done;
     J813sLock(Run);
-    if (Run->Stopped || Run->Quiescing) {
+    if (Run->Stopped || Run->Quiescing ||
+        Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+        Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) {
         Status = STATUS_DEVICE_NOT_READY;
     } else {
         Core = asi_direct_external_acquire(&Run->External, Run->Session,
@@ -3286,6 +4794,8 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
     NTSTATUS Status;
+    BOOLEAN WakeService = FALSE;
+    BOOLEAN HaveEvent = FALSE;
     if (Run == NULL || SwapId == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     *SwapId = 0;
@@ -3295,11 +4805,20 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     } else if (!Run->Owner.panel_on) {
         /* Child D3 deliberately keeps external mappings intact; return
          * OCCLUDED so the GPU flip worker retires cleanly without waking the
-         * panel against Windows' display power policy. */
+         * panel against Windows' display power policy.
+         *
+         * No surface at all means the caller wants the current one released.
+         * The panel shows nothing, so no swap is needed once the pipe is done
+         * with it, as after a cold restart: QuerySurfaceRetired then says so.
+         * In every other case the surface stays current, as before. */
+        if (Handle == NULL)
+            (VOID)asi_direct_external_release_dark(&Run->External,
+                                                 &Run->Owner);
         Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
     } else {
         uint32_t FrameDoneBefore =
             Run->Session != NULL ? Run->Session->frame_done_count : 0u;
+        (VOID)InterlockedExchange(&Run->InRpcWait, 1);
         if (Run->External.cursor_pending) {
             (VOID)asi_direct_external_settle_cursor(&Run->External);
             if (!Run->External.cursor_pending && Run->Cursor.PendingValid)
@@ -3311,9 +4830,16 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
             J813sCursorPrepareForSwapLocked(Run, TRUE);
         Status = J813sExternalStatus(asi_direct_external_present(&Run->External,
             (uint64_t)(ULONG_PTR)Handle, Run->Owner.saved_nits, SwapId));
+        (VOID)InterlockedExchange(&Run->InRpcWait, 0);
         if (Run->Session != NULL &&
-            Run->Session->frame_done_count != FrameDoneBefore)
-            Run->LastVBlankUs = J813sNowUs(NULL);
+            Run->Session->frame_done_count != FrameDoneBefore) {
+            uint64_t DoneNow = J813sNowUs(NULL);
+            Run->LastVBlankUs = DoneNow;
+            if (NT_SUCCESS(Status) && !Run->External.pending &&
+                Run->External.event_ready)
+                (VOID)InterlockedExchange64(&Run->LastPrimaryD590Us,
+                                            (LONGLONG)DoneNow);
+        }
         if (!Run->External.pending && Run->Cursor.PendingValid) {
             if (NT_SUCCESS(Status))
                 J813sCursorOnSwapCompleteLocked(Run);
@@ -3325,10 +4851,17 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     }
     if (Run->External.pending || Run->External.cursor_pending) {
         (VOID)InterlockedExchange(&Run->PendingSwap, 1);
-        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+        WakeService = TRUE;
+    } else if (J813sIrqRingDepth() != 0u) {
+        WakeService = TRUE;
     }
+    HaveEvent = Run->External.event_ready != 0;
+    (VOID)InterlockedExchange(&Run->ExternalOwned, Run->External.active ? 1 : 0);
     J813sUnlock(Run);
-    J813sDeliver(Run);
+    if (WakeService)
+        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+    if (HaveEvent)
+        J813sDeliver(Run);
     return Status;
 }
 NTSTATUS AppleDisplayDirectScanoutRetired(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
@@ -3353,7 +4886,9 @@ NTSTATUS AppleDisplayDirectScanoutUnmap(APPLE_DISPLAY_SCANOUT_HANDLE Handle)
     if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     J813sLock(Run);
-    Status = Run->Stopped ? STATUS_DEVICE_NOT_READY :
+    Status = (Run->Stopped ||
+              Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) ?
+             STATUS_DEVICE_NOT_READY :
         J813sExternalStatus(asi_direct_external_unmap(&Run->External,
             (uint64_t)(ULONG_PTR)Handle));
     InterlockedExchange(&Run->ExternalOwned, Run->External.active ? 1 : 0);
@@ -3381,7 +4916,8 @@ BOOLEAN AppleDisplayDirectOwnerHdrCapable(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
     return Run != NULL && !Run->Stopped && Run->C.Board != NULL &&
-           Run->C.Board->board_id == ASI_DCP_BOARD_J516C &&
+           (Run->C.Board->board_id == ASI_DCP_BOARD_J516C ||
+            Run->C.Board->board_id == ASI_DCP_BOARD_J514S) &&
            Run->C.Board->panel_peak_nits > Run->C.Board->panel_max_nits;
 }
 
@@ -3397,6 +4933,50 @@ NTSTATUS AppleDisplayDirectScanoutSetColor(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
         J813sExternalStatus(asi_direct_external_set_surface_color(
             &Run->External, (uint64_t)(ULONG_PTR)Handle,
             Colorspace, XferFunc, EdrHeadroomX1000));
+    J813sUnlock(Run);
+    return Status;
+}
+
+VOID AppleDisplayDirectOwnerSetActiveSourceMode(
+    uint32_t Width, uint32_t Height, uint8_t ScalingMode)
+{
+    PDIRECT_SESSION_RUN Run = J813sOwner;
+    KIRQL OldIrql;
+    BOOLEAN Wake = FALSE;
+
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    J813sLock(Run);
+    if (!Run->Stopped) {
+        Run->ActiveSourceWidth = Width;
+        Run->ActiveSourceHeight = Height;
+        Run->ActiveScaling = ScalingMode;
+        if (Run->Session != NULL)
+            asi_direct_session_set_scaling(Run->Session, ScalingMode);
+        if (Run->Cursor.Ready && Run->Cursor.HwVisible) {
+            KeAcquireSpinLock(&Run->Cursor.Lock, &OldIrql);
+            Run->Cursor.DesiredGen++;
+            KeReleaseSpinLock(&Run->Cursor.Lock, OldIrql);
+            Wake = TRUE;
+        }
+    }
+    J813sUnlock(Run);
+    if (Wake)
+        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+NTSTATUS AppleDisplayDirectScanoutReconfigure(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    uint32_t Width, uint32_t Height, uint32_t Stride)
+{
+    PDIRECT_SESSION_RUN Run = J813sOwner;
+    NTSTATUS Status;
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    J813sLock(Run);
+    Status = Run->Stopped ? STATUS_DEVICE_NOT_READY :
+        J813sExternalStatus(asi_direct_external_reconfigure(
+            &Run->External, (uint64_t)(ULONG_PTR)Handle,
+            Width, Height, Stride));
     J813sUnlock(Run);
     return Status;
 }

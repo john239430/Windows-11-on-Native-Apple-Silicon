@@ -244,6 +244,49 @@ int agxw_read_range_certificate_lookup(
     return AGXW_DIRECT_BINDING_OK;
 }
 
+int agxw_read_range_certificate_lookup_prefix(
+    struct agxw_read_range_certificate_table *table,
+    uint64_t gpu_va, uint64_t max_length,
+    uint64_t *covered_length, uint64_t *page_count)
+{
+    struct agxw_read_range_certificate_entry *entry;
+    uint64_t request_end;
+    uint64_t request_pages;
+    uint64_t entry_end;
+    uint64_t entry_pages;
+    uint64_t covered;
+    uint32_t upper;
+
+    if (covered_length != NULL)
+        *covered_length = 0u;
+    if (page_count != NULL)
+        *page_count = 0u;
+    if (table == NULL || table->entries == NULL ||
+        table->capacity < AGXW_READ_RANGE_CERTIFICATE_WAYS * 2u ||
+        table->live > table->capacity || covered_length == NULL ||
+        page_count == NULL ||
+        !agxw_read_range_certificate_interval_valid(
+            gpu_va, max_length, &request_end, &request_pages))
+        return AGXW_DIRECT_BINDING_INVALID;
+    upper = agxw_read_range_certificate_upper_bound(table, gpu_va);
+    if (upper == 0u)
+        return AGXW_DIRECT_BINDING_NOT_FOUND;
+    entry = &table->entries[upper - 1u];
+    if (!agxw_read_range_certificate_interval_valid(
+            entry->gpu_va, entry->length, &entry_end, &entry_pages) ||
+        entry->page_count != entry_pages || entry->reserved != 0u)
+        return AGXW_DIRECT_BINDING_STALE;
+    if (entry->gpu_va > gpu_va || entry_end <= gpu_va)
+        return AGXW_DIRECT_BINDING_NOT_FOUND;
+    covered = entry_end < request_end ? (entry_end - gpu_va) : max_length;
+    if (covered == 0u || (covered & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
+        return AGXW_DIRECT_BINDING_NOT_FOUND;
+    agxw_read_range_certificate_touch(table, entry);
+    *covered_length = covered;
+    *page_count = covered / AGXW_DIRECT_BINDING_PAGE_SIZE;
+    return AGXW_DIRECT_BINDING_OK;
+}
+
 int agxw_read_range_certificate_publish(
     struct agxw_read_range_certificate_table *table,
     uint64_t gpu_va, uint64_t length, uint64_t page_count,

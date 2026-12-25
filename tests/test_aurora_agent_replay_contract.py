@@ -42,7 +42,7 @@ class AuroraAgentReplayContractTests(unittest.TestCase):
         agent = AGENT.read_text(encoding="utf-8")
         for marker in (
             "$REPLAY_LIMIT = 128",
-            "$AGENT_VERSION = 'aurora-2026.08.02.2'",
+            "$AGENT_VERSION = 'aurora-2026.08.03.2'",
             "CRC32 startup self-test failed",
             "'INFO' {",
             "BOUNDED=1",

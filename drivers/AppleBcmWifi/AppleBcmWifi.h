@@ -14,6 +14,7 @@
 
 #include "AppleBcmWifiCore.h"
 #include "AppleBcmWifiTelemetry.h"
+#include "../AppleWifiCommon/WifiCountry.h"
 #include "../AppleBcmCommon/AppleBcmDartClient.h"
 #include "../AppleBcmCommon/AppleBcmInterruptDiag.h"
 /* Defines APPLE_BCM_WIFI_HARDWARE and only forward-declares the device
@@ -33,9 +34,9 @@
  * Floor and cap bound what the registry can ask for; an EXPLICIT 0 is
  * refused at the read site, not here -- see AppleBcmWifiCreatePollTimer.
  */
-#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 32u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 8u
 #define APPLE_BCM_WIFI_POLL_IDLE_DEFAULT_MS 512u
-#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 8u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 4u
 #define APPLE_BCM_WIFI_POLL_INTERVAL_CAP_MS 1000u
 
 /*
@@ -64,7 +65,7 @@
  * silently ignored -- a drop counter that never moves is evidence, and one
  * that does move is a tuning signal.
  */
-#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 512u
+#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 2048u
 #define APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE 2048u
 #define APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH 8u
 
@@ -158,6 +159,7 @@ typedef struct _APPLE_BCM_WIFI_PENDING_EAPOL_FRAME {
 /* Registry configuration under the device hardware key. */
 #define APPLE_BCM_WIFI_REG_SYNTHETIC_TRANSPORT L"SyntheticTransport"
 #define APPLE_BCM_WIFI_REG_MANIFEST_PATH L"ManifestPath"
+#define APPLE_BCM_WIFI_REG_COUNTRY L"WifiCountry"
 /*
  * Written by the driver, not the operator: a monotonic count of
  * EvtDevicePrepareHardware entries that survives device removal. Lives under
@@ -241,11 +243,69 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      * 512 to 32 in the BT record).
      */
     WDFTIMER PollTimer;
+    PEX_TIMER HighResPollTimer;
+    WDFWORKITEM PollWorkItem;
+    EX_RUNDOWN_REF PollTimerRundown;
+    BOOLEAN PollTimerRundownWaited;
     ULONG PollIntervalMs;
     ULONG PollIdleIntervalMs;
     BOOLEAN PollTimerBackedOff;
     BOOLEAN PollStopping;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
+    volatile LONG PollWorkItemOwnsRearm;
+    volatile LONG PollIdleStreak;
     volatile LONG PollTicks;
+    LONG PollLastInterruptsClaimed;
+    ULONG PollNoMsiMsgStreak;
+
+    /*
+     * The BAR access gate (0.149.0.0). KMDF takes a started device out of D0
+     * as D0Exit -> Dx IRP (pci.sys: D3hot) -> ReleaseHardware, and in D3hot a
+     * BAR read is an Unsupported Request that this root complex turns into a
+     * guest-killing synchronous external abort. Before 0.149 no D0Exit was
+     * registered, so nothing stopped the BAR readers in time.
+     *
+     *   HwBarGateClosed  non-zero once D0Exit (or a failed D0 entry) has run
+     *                    its device steps: every BAR0/BAR2 accessor refuses,
+     *                    with no bus access, until PrepareHardware or D0Entry
+     *                    reopens it. Read without a lock: it only ever closes
+     *                    after HwRundown has drained every holder.
+     *   HwClosing        set first in D0Exit: IOCTL waits and the console
+     *                    dump stop early instead of holding D0Exit up.
+     *   HwRundown        held across every runtime path that reaches the BARs
+     *                    (an IOCTL, a poll tick, the ring service). D0Exit
+     *                    waits for it before its own device steps, so no
+     *                    accessor is mid-flight when the gate closes.
+     *   HwRundownWaited  the rundown has been waited for and must be
+     *                    re-initialized, not waited for again, on reopen.
+     *   HwBarGateRefusals  BAR accesses refused with the gate closed (copied
+     *                    into hw_gate_refusals in the start telemetry).
+     *   QuiesceSiteThisStart  APPLE_BCM_WIFI_QUIESCE_SITE_* of the last
+     *                    quiesce attempt since PrepareHardware; zero if none.
+     *                    ReleaseHardware keeps a D0-side receipt instead of
+     *                    overwriting it with its own refusal.
+     *   FirmwareStoppedByD0Exit  a sleep/hibernate D0Exit quiesced the
+     *                    firmware; if D0 comes back without ReleaseHardware,
+     *                    the device is restarted rather than driven.
+     */
+    volatile LONG HwBarGateClosed;
+    volatile LONG HwClosing;
+    EX_RUNDOWN_REF HwRundown;
+    BOOLEAN HwRundownWaited;
+    BOOLEAN FirmwareStoppedByD0Exit;
+    BOOLEAN InPlaceReattachPending;
+    BOOLEAN SuppressGetVerSetFailed;
+    ULONG ReattachAttempt;
+    WDFWORKITEM RuntimeRecoveryWorkItem;
+    volatile LONG RuntimeRecoveryScheduled;
+    volatile LONG RuntimeRecoveryInProgress;
+    volatile LONG D0ExitInProgress;
+    volatile LONG ConsecutiveIoctlTimeouts;
+    ULONG RuntimeRecoveryCount;
+    PVOID RuntimeRecoveryThread;
+    volatile LONG HwBarGateRefusals;
+    ULONG QuiesceSiteThisStart;
 
     /*
      * Three distinct MAC identities (0.139.0.0) -- do NOT collapse them:
@@ -317,6 +377,7 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      */
     volatile LONG TxNotificationEnabled;
     volatile LONG RxNotificationEnabled;
+    volatile LONG TxBackpressured;
 
     /* Set by the WDI dispatch (any IRQL) when the v52 WDI trace fields change;
      * the passive poll timer persists them to the registry and clears this. */
@@ -386,6 +447,18 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     WDI_PHY_TYPE BandPhyTypes[3][8];
     WIFI_BAND_INFO BandInfo[3];
     WIFI_PHY_INFO PhyInfo[8];
+
+    /* Regulatory country state: active ISO-3166 alpha-2 programmed via the
+     * Broadcom "country" iovar, provenance, pinned flag (explicit WifiCountry
+     * registry override), and per-scan 802.11d Country IE vote accumulator
+     * (guarded by WdiLock). */
+    char ActiveCountry[2];
+    BOOLEAN ActiveCountryValid;
+    BOOLEAN CountryPinned;
+    enum apple_wifi_country_source ActiveCountrySource;
+    int32_t ActiveCountryRev;
+    struct apple_wifi_country_votes ScanCountryVotes;
+    BOOLEAN CountryUpdateQueued;
 } APPLE_BCM_WIFI_DEVICE_CONTEXT, *PAPPLE_BCM_WIFI_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_DEVICE_CONTEXT,
@@ -454,6 +527,7 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE AppleBcmWifiEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AppleBcmWifiEvtD0Entry;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
     AppleBcmWifiEvtD0EntryPostInterruptsEnabled;
+EVT_WDF_DEVICE_D0_EXIT AppleBcmWifiEvtD0Exit;
 EVT_WIFI_DEVICE_SEND_COMMAND AppleBcmWifiEvtSendCommand;
 EVT_WIFI_DEVICE_CREATE_ADAPTER AppleBcmWifiEvtCreateAdapter;
 EVT_NET_ADAPTER_CREATE_TXQUEUE AppleBcmWifiEvtCreateTxQueue;
@@ -472,6 +546,7 @@ EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelRxQueue;
 EVT_WDF_INTERRUPT_ISR AppleBcmWifiEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleBcmWifiEvtInterruptDpc;
 EVT_WDF_TIMER AppleBcmWifiEvtPollTimer;
+EVT_WDF_WORKITEM AppleBcmWifiEvtRuntimeRecoveryWorkItem;
 
 VOID AppleBcmWifiSetOperationalMedia(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
@@ -485,5 +560,10 @@ VOID AppleBcmWifiReleaseBufferedEapol(
 VOID AppleBcmWifiClearBufferedEapol(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     BOOLEAN CountAsEpochChange);
+VOID AppleBcmWifiPublishCountryState(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+VOID AppleBcmWifiScheduleRuntimeRecovery(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+    ULONG TrapAddress);
 
 #endif

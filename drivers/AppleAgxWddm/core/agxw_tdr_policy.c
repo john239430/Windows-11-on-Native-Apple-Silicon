@@ -44,6 +44,10 @@ uint32_t agxw_tdr_idle_blocker_mask(
         blockers |= AGXW_TDR_IDLE_BLOCK_NOTIFY;
     if (snapshot->producer_poisoned != 0u)
         blockers |= AGXW_TDR_IDLE_BLOCK_POISON;
+    if (snapshot->firmware_halted != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_FIRMWARE_HALTED;
+    if (snapshot->devctrl_in_flight != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_DEVCTRL;
     return blockers;
 }
 
@@ -104,4 +108,21 @@ uint32_t agxw_tdr_transient_owner_mask_make(
     if (preempt_notification != 0u)
         mask |= AGXW_TDR_OWNER_PREEMPT_NOTIFICATION;
     return mask;
+}
+
+uint8_t agxw_pmgr_gfx_is_clocked_active(uint32_t pmgr_reg)
+{
+    uint32_t ps_actual = (pmgr_reg >> 4u) & 0xfu;
+    uint32_t inhibit = (UINT32_C(1) << 10u) | (UINT32_C(1) << 31u);
+
+    return (ps_actual == 0xfu && (pmgr_reg & inhibit) == 0u) ? 1u : 0u;
+}
+
+uint8_t agxw_pmgr_gfx_restart_ready(uint32_t reg)
+{
+    /* Require manual ACTIVE (actual=0xf, target=0xf) without AUTO_ENABLE,
+     * DEV_DISABLE, or RESET. Do not reject BUSY or PS_RESET bits. */
+    const uint32_t auto_enable = UINT32_C(1) << 28u;
+    return agxw_pmgr_gfx_is_clocked_active(reg) &&
+           (reg & (auto_enable | 0xfu)) == 0xfu;
 }

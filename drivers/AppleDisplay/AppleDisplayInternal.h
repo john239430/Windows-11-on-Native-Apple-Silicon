@@ -125,6 +125,7 @@ VOID AppleDisplayBrightnessMarkPendingLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 VOID AppleDisplayBrightnessRecordAcceptedLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+VOID AppleDisplayBrightnessRampShutdown(VOID);
 NTSTATUS AppleDisplayBrightnessApplyDesiredLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 VOID AppleDisplayRuntimeTelemetrySnapshotLocked(
@@ -137,6 +138,8 @@ VOID AppleDisplayPublishRuntimeTelemetry(
 VOID AppleDisplayWriteDiagValue(
     _In_ PAPPLE_DISPLAY_DEVICE Device, _In_z_ PCWSTR Name, _In_ ULONG Value,
     _In_ BOOLEAN Flush);
+NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 NTSTATUS AppleDisplayEnsureRetirementBarrierLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ BOOLEAN AllowFailedStartStop);
@@ -149,6 +152,14 @@ BOOLEAN AppleDisplayInterruptRoutine(
     _In_ const PVOID MiniportDeviceContext, _In_ ULONG MessageNumber);
 VOID AppleDisplayScheduleCursor(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ uint64_t Now100ns);
+VOID AppleDisplayFoldCursorForPrimarySwapLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_opt_ uint64_t *StagedGenerationOut);
+VOID AppleDisplayCommitFoldedCursorLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ uint64_t StagedGeneration,
+    _In_ BOOLEAN SwapAccepted);
+VOID AppleDisplayNotePrimaryPresent(_In_ uint64_t Now100ns);
 NTSTATUS AppleDisplayRingWorkerInitialize(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 VOID AppleDisplayArmIsrRingInternal(
@@ -174,6 +185,8 @@ VOID AppleDisplayInterfaceOpenAdmission(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 LONG AppleDisplayInterfaceCloseAdmission(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+BOOLEAN AppleDisplayInterfaceAdmissionOpen(
+    _In_ PAPPLE_DISPLAY_DEVICE Device);
 LONG AppleDisplayInterfaceReferenceCount(
     _In_ PAPPLE_DISPLAY_DEVICE Device);
 NTSTATUS AppleDisplayGetPossibleBrightness(
@@ -206,7 +219,7 @@ NTSTATUS AppleDisplayGetBrightness3(
 NTSTATUS AppleDisplayGetNitRanges(
     _In_ PVOID Context, _In_ ULONG ChildUid,
     _Out_ PDXGK_BRIGHTNESS_GET_NIT_RANGES_OUT pOut);
-VOID AppleDisplayProbeSwapCompletion(
+NTSTATUS AppleDisplayProbeSwapCompletionLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 NTSTATUS AppleDisplayQueryInterface(_In_ const PVOID MiniportDeviceContext,
                                            _In_ PQUERY_INTERFACE QueryInterface);

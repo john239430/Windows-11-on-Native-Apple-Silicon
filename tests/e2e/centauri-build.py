@@ -25,7 +25,7 @@ def main():
     files = [REPO / "tools/driver", REPO / "tests/e2e/centauri-build.py",
              REPO / "tools/internal/driver/verify-windows-arm64-pe.py"]
     files += list((REPO / "tools/internal/driver").glob("*-apple-centauri.py"))
-    for component in ("AppleCentauriCommon", "AppleCentauriWifi", "AppleCentauriBluetooth", "AppleCentauriBus"):
+    for component in ("AppleCentauriCommon", "AppleCentauriWifi", "AppleCentauriBluetooth", "AppleCentauriBus", "AppleWifiCommon"):
         files += [p for p in (REPO / "drivers" / component).iterdir() if p.is_file()]
     for source in files:
         target = fixture / source.relative_to(REPO)

@@ -14,6 +14,11 @@
 /* ---- channel.rs: tag-15 channel configuration record ---- */
 
 #define AGXW_G17_CHANNEL_CONFIG_BYTES 0x86u
+/* The configuration's gpu_state_update, set and value: the queue's completion word. */
+#define AGXW_G17_CHANNEL_HAS_COMPLETION 0x26u
+#define AGXW_G17_CHANNEL_COMPLETION 0x2au
+/* The configuration's update_scheduler word: 1 registers the scheduler again. */
+#define AGXW_G17_CHANNEL_UPDATE_SCHEDULER 0x52u
 
 enum agxw_g17_channel_status
 {
@@ -212,6 +217,9 @@ struct agxw_g17_render_order
 
 #define AGXW_G17_MAX_GRAPHICS_GENERATION UINT32_C(0x00ffffff)
 #define AGXW_G17_GRAPHICS_POINTER_COUNT UINT32_C(0x500)
+/* In a queue's pointer block, beside consumer +0, +0x30 and producer +0x40: where
+ * the firmware restarts the queue after a GPU reset. */
+#define AGXW_G17_POINTER_RECOVERY_TARGET 0x50u
 
 /* (1 + 3g) % 0x500. Kernel Rust with overflow checks panics for
  * g >= 0x55555555; this wraps like a release build. */
@@ -246,5 +254,53 @@ int agxw_g17_graphics_pair_complete_at(const struct agxw_g17_graphics_completion
                                        uint64_t list_address, uint32_t stamp);
 int agxw_g17_compute_complete_at(const struct agxw_g17_compute_completion *completion,
                                  uint64_t list_address, uint8_t queue_id, uint32_t stamp);
+
+/* ---- T8152 / G18G HAL400 extensions (g18/fw/render_command.rs) ---- */
+
+#define AGXW_G18_CHANNEL_CONFIG_BYTES 0x98u
+#define AGXW_G18_CHANNEL_STATE_RESET_SIZE 0x80u
+
+struct agxw_g18_channel_config
+{
+    uint64_t ring_low;
+    uint64_t ring_high;
+    uint16_t queue_id;
+    uint8_t install;
+    uint32_t priority;
+    uint32_t data_master;
+    uint8_t state_update_flag;
+    uint64_t state_update;
+    uint32_t context_id;
+    uint64_t uma_state;
+    uint8_t has_uma_generation;
+    uint64_t uma_generation;
+    uint32_t uma_slot;
+    uint64_t channel_control;
+    uint8_t update_scheduler;
+    uint32_t scheduler_index;
+    uint32_t pid;
+    uint32_t sub_priority;
+    uint8_t update_context;
+    uint8_t gart_flag;
+    uint8_t extension_flag;
+    uint64_t extension;
+    uint8_t has_parameter_buffer;
+    struct agxw_g17_parameter_buffer_event parameter_buffer;
+};
+
+int agxw_g18_encode_channel_config(const struct agxw_g18_channel_config *p,
+                                   uint8_t out[AGXW_G18_CHANNEL_CONFIG_BYTES]);
+
+struct agxw_g18_channel_state_reset_values
+{
+    uint64_t uncached_state;
+    uint64_t command_pointer_ring;
+    uint64_t gpu_va_10;
+    uint32_t word_44;
+    uint64_t channel_control;
+};
+
+void agxw_g18_encode_channel_state_reset(const struct agxw_g18_channel_state_reset_values *values,
+                                         uint8_t out[AGXW_G18_CHANNEL_STATE_RESET_SIZE]);
 
 #endif

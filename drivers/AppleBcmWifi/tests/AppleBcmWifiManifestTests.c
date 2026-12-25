@@ -111,6 +111,81 @@ TestValidManifest(void)
           "the optional wifi_signature role is absent and resolves to NULL");
 }
 
+static int
+ReplaceAll(char *Buffer, size_t Capacity, const char *From, const char *To)
+{
+    size_t from_len = strlen(From);
+    size_t to_len = strlen(To);
+    char *hit;
+
+    while ((hit = strstr(Buffer, From)) != NULL) {
+        size_t tail = strlen(hit + from_len);
+        size_t used = strlen(Buffer);
+
+        if (used - from_len + to_len + 1u > Capacity)
+            return 0;
+        memmove(hit + to_len, hit + from_len, tail + 1u);
+        memcpy(hit, To, to_len);
+    }
+    return 1;
+}
+
+static void
+TestJ316sManifest(void)
+{
+    static const struct {
+        const char *from;
+        const char *to;
+    } replacements[] = {
+        {"J414s", "J316s"},
+        {"apple,j414s", "apple,j316s"},
+        {"apple,tokara", "apple,madagascar"},
+        {"14e4:4434", "14e4:4433"},
+        {"14e4:5f72", "14e4:5f71"},
+        {"BCM4388", "BCM4387"},
+        {"C-4388__s-C0", "C-4387__s-C2"},
+        {"\"wifi_chip_revision\": \"C0\"", "\"wifi_chip_revision\": \"C2\""},
+        {"tokara.trx", "madagascar.trx"},
+        {"tokara.clmb", "madagascar.clmb"},
+        {"tokara.txcb", "madagascar.txcb"},
+        {"P-tokara-X3", "P-madagascar-X3"},
+        {"Tokara_USI", "Madagascar_USI"},
+    };
+    struct apple_bcm_wifi_manifest manifest;
+    char error[APPLE_BCM_WIFI_MANIFEST_ERROR_MAX];
+    char json[8192];
+    size_t i;
+    int ok;
+
+    memset(json, 0, sizeof(json));
+    if (strlen(kValidManifestJson) + 1u > sizeof(json)) {
+        CHECK(0, "J316s fixture fits the test buffer");
+        return;
+    }
+    memcpy(json, kValidManifestJson, strlen(kValidManifestJson) + 1u);
+    for (i = 0; i < sizeof(replacements) / sizeof(replacements[0]); i++) {
+        if (!ReplaceAll(json, sizeof(json), replacements[i].from,
+                        replacements[i].to)) {
+            CHECK(0, "J316s fixture replacement fits the test buffer");
+            return;
+        }
+    }
+    memset(error, 0, sizeof(error));
+    ok = AppleBcmWifiManifestParse(json, strlen(json), &manifest, error,
+                                   sizeof(error));
+    CHECK(ok == 1, "a J316s/BCM4387 schema-2 manifest parses");
+    if (!ok) {
+        fprintf(stderr, "  error: %s\n", error);
+        return;
+    }
+    CHECK(strcmp(manifest.pci_chip, "BCM4387") == 0,
+          "J316s manifest keeps BCM4387 identity");
+    CHECK(strcmp(manifest.machine_board_type, "apple,madagascar") == 0,
+          "J316s manifest keeps the madagascar board");
+    CHECK(strcmp(manifest.firmware_source_wifi_family, "C-4387__s-C2") == 0,
+          "J316s manifest keeps the C-4387 family");
+}
+
 static void
 TestInvalidVariants(void)
 {
@@ -229,6 +304,7 @@ int
 main(void)
 {
     TestValidManifest();
+    TestJ316sManifest();
     TestInvalidVariants();
     TestMalformedJsonFailsClosed();
     TestVerifyRoleHashing();

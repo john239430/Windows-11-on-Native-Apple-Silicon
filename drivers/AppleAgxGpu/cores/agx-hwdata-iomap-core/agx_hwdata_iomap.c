@@ -38,6 +38,7 @@ _Static_assert(NTASI_AGX_HWDATA_B_G14X_V13_5_POWER_PERIOD_OFF + 4u <=
 #define IOMAP_ATS_INDEX 7u
 #define IOMAP_MCACHE_BANK_SIZE 0xd8000u
 #define IOMAP_MCACHE_BANK_STRIDE 0x1000000ull
+#define IOMAP_ATS_T6000_PHYS 0x28e488000ull
 #define IOMAP_ATS_T6020_PHYS 0x28e460000ull
 
 struct iomap_spec {
@@ -87,9 +88,50 @@ static const struct iomap_spec kT602xTable[NTASI_AGX_IOMAP_MAX_ENTRIES] = {
 #undef MAP
 #undef GAP
 
+/* T600x table, drm/asahi hw/t600x.rs iomaps(mcc_count, has_die1). Entries
+ * 20..24 are the V13.5 array's unused tail and stay absent. */
+#define MAP(phys, size, range, rw, nm) \
+    { (phys), (size), (range), (rw), true, (nm) }
+#define GAP(nm) { 0, 0, 0, 0, false, (nm) }
+static const struct iomap_spec kT600xTable[NTASI_AGX_IOMAP_MAX_ENTRIES] = {
+    /*  0 */ MAP(0x404d00000ull, 0x1c000u, 0x1c000u, 1, "Fender"),
+    /*  1 */ MAP(0x20e100000ull, 0x4000u, 0x4000u, 0, "AICTimer"),
+    /*  2 */ MAP(0x28e104000ull, 0x4000u, 0x4000u, 1, "AICSWInt"),
+    /*  3 */ MAP(0x404000000ull, 0x20000u, 0x20000u, 1, "RGX"),
+    /*  4 */ GAP("UVD"),
+    /*  5 */ GAP("unused"),
+    /*  6 */ GAP("DisplayUnderrunWA"),
+    /*  7 */ MAP(0x28e494000ull, 0x4000u, 0x4000u, 0,
+                 "AnalogTempSensorControllerRegs"),
+    /*  8 */ GAP("PMPDoorbell"),
+    /*  9 */ MAP(0x404d80000ull, 0x8000u, 0x8000u, 1, "MetrologySensorRegs"),
+    /* 10 */ MAP(0x204d61000ull, 0x1000u, 0x1000u, 1, "GMGIFAFRegs"),
+    /* 11 */ MAP(0x200000000ull, 0u, IOMAP_MCACHE_BANK_SIZE, 1, "MCache"),
+    /* 12 */ GAP("AICBankedRegisters"),
+    /* 13 */ GAP("PMGRScratch"),
+    /* 14 */ MAP(0x2643c4000ull, 0x1000u, 0x1000u, 1,
+                 "NIA idle register die 0"),
+    /* 15 */ MAP(0x22643c4000ull, 0x1000u, 0x1000u, 1,
+                 "NIA idle register die 1"),
+    /* 16 */ GAP("CRE registers"),
+    /* 17 */ GAP("Streaming codec registers"),
+    /* 18 */ MAP(0x28e3d0000ull, 0x1000u, 0x1000u, 1, "unnamed_18"),
+    /* 19 */ MAP(0x28e3c0000ull, 0x2000u, 0x2000u, 0, "unnamed_19"),
+    /* 20 */ GAP("reserved_20"),
+    /* 21 */ GAP("reserved_21"),
+    /* 22 */ GAP("reserved_22"),
+    /* 23 */ GAP("reserved_23"),
+    /* 24 */ GAP("reserved_24"),
+};
+#undef MAP
+#undef GAP
+
 static bool chip_mcc_banks(uint32_t chip_id, uint32_t *out_banks)
 {
     switch (chip_id) {
+    case 0x6000u: *out_banks = 4u; return true;
+    case 0x6001u: *out_banks = 8u; return true;
+    case 0x6002u: *out_banks = 16u; return true;
     case 0x6020u: *out_banks = 4u; return true;
     case 0x6021u: *out_banks = 8u; return true;
     case 0x6022u: *out_banks = 16u; return true;
@@ -144,6 +186,7 @@ enum ntasi_agx_iomap_status ntasi_agx_iomap_build(
     struct ntasi_agx_iomap_entry *out, size_t capacity, uint32_t *out_count)
 {
     enum ntasi_agx_iomap_status status;
+    const struct iomap_spec *table;
     uint32_t count = 0;
     uint32_t banks = 0;
     uint32_t i;
@@ -156,6 +199,9 @@ enum ntasi_agx_iomap_status ntasi_agx_iomap_build(
     if (!chip_mcc_banks(chip_id, &banks))
         return NTASI_AGX_IOMAP_ERR_CHIP;
 
+    table = chip_id >= 0x6000u && chip_id <= 0x6002u ? kT600xTable
+                                                      : kT602xTable;
+
     status = ntasi_agx_iomap_entry_count(fw_major, fw_minor, &count);
     if (status != NTASI_AGX_IOMAP_OK)
         return status;
@@ -166,7 +212,7 @@ enum ntasi_agx_iomap_status ntasi_agx_iomap_build(
         return NTASI_AGX_IOMAP_ERR_CAPACITY;
 
     for (i = 0; i < count; i++) {
-        const struct iomap_spec *spec = &kT602xTable[i];
+        const struct iomap_spec *spec = &table[i];
 
         out[i].phys_addr = spec->phys_addr;
         out[i].virt_addr = 0;   /* driver-owned; see header */
@@ -183,10 +229,24 @@ enum ntasi_agx_iomap_status ntasi_agx_iomap_build(
             out[i].bank_count = banks;
             out[i].bank_stride = IOMAP_MCACHE_BANK_STRIDE;
         }
-        /* Asahi hw/t602x.rs:18-21: the T6020 analog temp sensor block is
-         * NOT where the other T602x parts have it. */
-        if (i == IOMAP_ATS_INDEX && spec->present && chip_id == 0x6020u)
-            out[i].phys_addr = IOMAP_ATS_T6020_PHYS;
+        /* Asahi hw/t600x.rs:10-12 and hw/t602x.rs:18-21: T6000 and T6020 place
+         * the analog temp sensor block lower than their multi-die siblings. */
+        if (i == IOMAP_ATS_INDEX && spec->present) {
+            if (chip_id == 0x6000u)
+                out[i].phys_addr = IOMAP_ATS_T6000_PHYS;
+            else if (chip_id == 0x6020u)
+                out[i].phys_addr = IOMAP_ATS_T6020_PHYS;
+        }
+        /* Only T6002 (M1 Max/Ultra) has the second die's NIA block. */
+        if (i == 15u && chip_id != 0x6002u && table == kT600xTable) {
+            out[i].phys_addr = 0;
+            out[i].size = 0;
+            out[i].range_size = 0;
+            out[i].readwrite = 0;
+            out[i].bank_count = 0u;
+            out[i].present = false;
+            out[i].name = "NIA idle register die 1";
+        }
     }
 
     *out_count = count;

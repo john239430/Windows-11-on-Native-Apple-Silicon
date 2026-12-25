@@ -361,6 +361,37 @@ static void test_sdport_optional_controls(void)
           "optional controls write each architectural register once");
 }
 
+static void test_adma2_select_enables_v4_64bit_addressing(void)
+{
+    struct sim s;
+    struct ntasi_sdhost_bus bus;
+
+    sim_init(&s, &bus);
+    s.bytes[NTASI_SDHOST_REG_HOST_CONTROL] = NTASI_SDHOST_CTRL_4BIT |
+                                             NTASI_SDHOST_CTRL_HIGH_SPEED;
+    sim_store32(&s, NTASI_SDHOST_REG_AUTO_CMD_ERROR,
+                ((uint32_t)NTASI_SDHOST_CTRL2_V4_MODE << 16));
+
+    ntasi_sdhost_set_adma2_select(&bus, true);
+    check(ntasi_sdhost_read8(&bus, NTASI_SDHOST_REG_HOST_CONTROL) ==
+              (NTASI_SDHOST_CTRL_4BIT | NTASI_SDHOST_CTRL_HIGH_SPEED |
+               NTASI_SDHOST_CTRL_DMA_ADMA2),
+          "ADMA2 select sets DMA mode while preserving width and speed");
+    check(ntasi_sdhost_read16(&bus, NTASI_SDHOST_REG_HOST_CONTROL2) ==
+              (NTASI_SDHOST_CTRL2_V4_MODE | NTASI_SDHOST_CTRL2_64BIT_ADDR),
+          "ADMA2 select enables SDHCI v4 64-bit addressing for 128-bit descriptors");
+
+    ntasi_sdhost_set_adma2_select(&bus, false);
+    check(ntasi_sdhost_read8(&bus, NTASI_SDHOST_REG_HOST_CONTROL) ==
+              (NTASI_SDHOST_CTRL_4BIT | NTASI_SDHOST_CTRL_HIGH_SPEED),
+          "ADMA2 deselect clears DMA mode while preserving width and speed");
+    check(ntasi_sdhost_read16(&bus, NTASI_SDHOST_REG_HOST_CONTROL2) ==
+              NTASI_SDHOST_CTRL2_V4_MODE,
+          "ADMA2 deselect clears 64-bit addressing while preserving v4 mode");
+    check(s.reads_subword == 0u,
+          "ADMA2 select never issues native sub-word reads");
+}
+
 static void test_reset_completes_through_the_dword_path(void)
 {
     struct sim s;
@@ -1104,6 +1135,7 @@ int main(void)
     test_gl9755_power_sequence();
     test_gl9755_bus_power_event_mask();
     test_sdport_optional_controls();
+    test_adma2_select_enables_v4_64bit_addressing();
     test_reset_completes_through_the_dword_path();
     test_reset_on_a_dead_aperture_is_not_a_stuck_bit();
     test_every_poll_is_bounded();

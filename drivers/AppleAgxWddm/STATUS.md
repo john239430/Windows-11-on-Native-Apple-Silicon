@@ -5,6 +5,49 @@ Deep write-ups live next to the code they describe.
 
 Updated: 2026-08-17 · driver 0.1.466 (on HW) · probe v65 · diag v65
 
+## J316s, T6000/G13S (branch `j316s-gpu`)
+
+The board below describes the T6020/G14X machine; this branch adds the G13
+port and is not covered by it. Measured on the J316s:
+
+- Adapter starts, NTAS0024 has no error, and run 131 reached the desktop with
+  the GPU driver loaded.
+- A D3D11 clear + CopyResource + Map returns the right pixels
+  (4096/4096 = `0xffbf8040`, run 135); compute submits execute.
+- G13 `BufferInfo` 4-byte shift (`info_shift`), `StartVertex.unk_38 = 1`,
+  `RunFragment.unk_buf_10 = 1`, G13 `Scene` 0x48 range, G13 aperture virtual
+  fill/transfer fallback, and Honeykrisp non-bridge shared VMA arena are
+  implemented and verified on hardware (runs 145-166).
+- `aurora-offscreen-test.exe` (`differ=0/4096`, `elapsed-ms=234`) and
+  `aurora-gears-test.exe` (20/20 and 100/100 frames, depth buffer, compiled
+  VS+PS) pass on G13 alongside live GPU-composited DWM.
+- Runs 170-194 (`dcp1`-`dcp9`): native T6000 DCP takeover at 120 Hz ProMotion
+  (`3456x2234`, zero-copy linear primaries, `FB=native`, `PRESENT_RT map` ~0.07 ms/flip),
+  runtime-device bridge enabled on G13 (fixing `#FF00FF` magenta D2D/WinUI corruption),
+  `ContinuedLeafInitial` enabled for G13 (`dcp6`, fixing `SUBMIT_DDI_FAIL 0xC0000018`
+  and `TDR_FAULT_REPORTS`), v3 read-set smallest-gap coalescing (`dcp7`, fixing
+  `dwm.exe` 256-range `ENOSPC` -> `VK_ERROR_DEVICE_LOST` 0.6 s black screens),
+  canonical-backing `READ_RANGE_CERT` (`dcp7`), and UMD `AGXW_ALLOC_SHAREABLE`
+  in Local Segment 2 (`dcp9`). Run 194: `SUBMIT_DDI_FAIL=0/2471`, `TDR=0`,
+  `FINAL_SYNC_SOURCE declared=0.066 ms/submit`, `shadow_bound=5664`,
+  `FINAL_SYNC_SHADOW=0/0`, `DISPLAY_SCANOUT presents=1112/1111`.
+- Open on J316s: WinUI 3 / XAML / Settings / Quick Settings missing/garbled
+  glyphs and faint icons (passes isolated D3D11/D2D/same-process shared probes;
+  cross-process / dynamic-buffer / G13 shader isolation next), T6000
+  `AppleCpuFreqPep` (CPUs still at 600 MHz boot P-state), and pipelined
+  `tritonPresentPublishDirect` on G13.
+- 0.1.891 (not yet hardware-verified): G13 v6 Honeykrisp sends no GPU write
+  set for non-primary memory, so no shadow page was ever `gpu_dirty` and each
+  submit's read-set sync re-gathered VidMm's 4 KiB pages over completed GPU
+  output in 16 KiB shadows (0.1.889 run: 17,416 shadow pages bound, 1.99 GB
+  copy-in, 38 MB copy-out). GPU-only shadows are now GPU-authoritative after
+  bind (`AgxwAllocationShadowGpuAuthoritative`); registry evidence
+  `AgxwShadowGpuAuthSkips` / `AgxwShadowGpuAuthPublishes`. CPU-visible
+  GPU-written shadows still have no write set.
+
+The full G13 delta list, the offset tables and the per-item state are in
+`T6000-G13-PORT.md`.
+
 ## Works (measured on hardware)
 
 - Adapter starts, GPU devnode OK, one VidPn source/target, 3024x1964 @ 60.000 Hz.

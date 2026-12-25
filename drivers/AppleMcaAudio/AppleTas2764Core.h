@@ -277,6 +277,14 @@ uint8_t ntasi_tas2764_chnl0_value(uint8_t current, unsigned int gain_field);
  */
 int ntasi_tas2764_audit_script(const struct ntasi_tas2764_write *writes, size_t count);
 
+/*
+ * Variant of ntasi_tas2764_audit_script() for speaker-protection supervised
+ * paths (live speakerguardd v2 lease + voicing/ATSP protection), enforcing
+ * `dvc_floor` (0..NTASI_TAS2764_DVC_CHIP_MAX) alongside all gain/quirk rules.
+ */
+int ntasi_tas2764_audit_script_floor(const struct ntasi_tas2764_write *writes, size_t count,
+                                     unsigned int dvc_floor);
+
 /* -- encoders ----------------------------------------------------------- */
 
 /* TDM_CFG0 rate bits for 44100/48000/88200/96000 (tas2764.c:312-347). */
@@ -405,6 +413,16 @@ int ntasi_tas2764_build_sense_arm_script(unsigned int dvc,
 int ntasi_tas2764_build_output_enable_script(unsigned int dvc,
                                              struct ntasi_tas2764_write *out,
                                              size_t capacity, size_t *out_count);
+
+/*
+ * Protected output-enable script for speakerguardd v2 supervised paths where
+ * an active thermal/excursion lease allows a lower attenuation floor than the
+ * unprotected -20 dB bring-up ceiling.
+ */
+int ntasi_tas2764_build_output_enable_script_floor(unsigned int dvc,
+                                                   unsigned int dvc_floor,
+                                                   struct ntasi_tas2764_write *out,
+                                                   size_t capacity, size_t *out_count);
 
 /*
  * Build the mute/shutdown transition script.  tas2764 requires ordered steps

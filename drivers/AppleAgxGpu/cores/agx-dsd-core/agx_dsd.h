@@ -71,4 +71,16 @@ int ntasi_agx_dsd_parse_named_u32(const void *arguments, size_t arguments_size,
                                   uint32_t argument_count, const char *name,
                                   uint32_t *value);
 
+/*
+ * The string value of `name`, copied NUL-terminated into `buffer`
+ * (`buffer_size` bytes, terminator included).  A value that is not exactly
+ * one ACPI string -- empty data, an embedded NUL, no terminator -- is
+ * NTASI_AGX_DSD_INVALID; one that does not fit is NTASI_AGX_DSD_RANGE.  On any
+ * failure `buffer` holds the empty string.  MISSING as for the integer form.
+ */
+int ntasi_agx_dsd_parse_named_string(const void *arguments,
+                                     size_t arguments_size,
+                                     uint32_t argument_count, const char *name,
+                                     char *buffer, size_t buffer_size);
+
 #endif

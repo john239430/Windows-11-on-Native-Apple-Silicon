@@ -29,6 +29,15 @@
     CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_USB4_QUIESCE \
     CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_USB4_GET_NET_STATUS \
+    CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_USB4_NET_GET_IFACE \
+    CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define APPLE_USB4_TBIP_OFF             0u
+#define APPLE_USB4_TBIP_DISCOVERING     1u
+#define APPLE_USB4_TBIP_LOGGING_IN      2u
+#define APPLE_USB4_TBIP_CONNECTED       3u
 
 #define APPLE_USB4_MAX_PORTS 4u
 
@@ -171,4 +180,90 @@ typedef struct _APPLE_USB4_CFG_RESPONSE {
     uint32_t Value;
 } APPLE_USB4_CFG_RESPONSE, *PAPPLE_USB4_CFG_RESPONSE;
 
+typedef struct _APPLE_USB4_PORT_NET_STATUS {
+    uint32_t Present;
+    uint32_t ProxyUsb4Only;
+    uint32_t TbIpState;
+    uint8_t  HostNhiPort;
+    uint8_t  LocalTxHop;
+    uint8_t  RemoteTxHop;
+    uint8_t  UseE2e;
+    uint32_t PeerPrtcstns;
+    uint32_t PeerHasNetwork;
+    uint32_t LoginSent;
+    uint32_t LoginReceived;
+    uint32_t Ring1Active;
+    uint32_t LinkSpeedGbps;
+    uint8_t  LocalMac[6];
+    uint8_t  PeerMac[6];
+    uint64_t DataTxFrames;
+    uint64_t DataRxFrames;
+    uint64_t EthTxPackets;
+    uint64_t EthRxPackets;
+    uint64_t EthTxBytes;
+    uint64_t EthRxBytes;
+    uint64_t RxDrops;
+    uint32_t PropsQueried;
+    uint32_t PropsLen;
+    uint32_t LoginRxCount;
+    uint32_t LoginRespRxCount;
+    uint32_t LogoutRxCount;
+    uint32_t StatusRxCount;
+    uint32_t DiagLoginRx[4];
+    uint32_t DiagLoginRespRx[4];
+    uint32_t DiagLoginRespMacLen;
+} APPLE_USB4_PORT_NET_STATUS, *PAPPLE_USB4_PORT_NET_STATUS;
+
+typedef struct _APPLE_USB4_NET_STATUS_RESPONSE {
+    uint32_t Version;
+    uint32_t ProxyUsb4PortMask;
+    uint32_t ActiveNetPort; /* 0xFFFFFFFF if none connected */
+    uint32_t Reserved;
+    APPLE_USB4_PORT_NET_STATUS Ports[APPLE_USB4_MAX_PORTS];
+} APPLE_USB4_NET_STATUS_RESPONSE, *PAPPLE_USB4_NET_STATUS_RESPONSE;
+
 #pragma pack(pop)
+
+#ifdef _KERNEL_MODE
+/* Direct kernel-mode data-plane interface returned by IOCTL_APPLE_USB4_NET_GET_IFACE */
+#define APPLE_USB4_NET_IFACE_VERSION 1u
+
+typedef BOOLEAN (*PFN_APPLE_USB4_NET_QUERY_LINK)(
+    void *Context,
+    BOOLEAN *OutConnected,
+    uint32_t *OutSpeedGbps,
+    uint8_t OutLocalMac[6]
+);
+
+typedef NTSTATUS (*PFN_APPLE_USB4_NET_SEND_ETH)(
+    void *Context,
+    const uint8_t *Frame,
+    uint32_t Length
+);
+
+typedef BOOLEAN (*PFN_APPLE_USB4_NET_RECV_ETH)(
+    void *Context,
+    uint8_t *OutBuf,
+    uint32_t BufCap,
+    uint32_t *OutLen
+);
+
+typedef void (*PFN_APPLE_USB4_NET_GET_STATS)(
+    void *Context,
+    uint64_t *OutTxPkts,
+    uint64_t *OutRxPkts,
+    uint64_t *OutTxBytes,
+    uint64_t *OutRxBytes,
+    uint64_t *OutRxDrops
+);
+
+typedef struct _APPLE_USB4_NET_INTERFACE {
+    uint32_t                       Version;
+    uint32_t                       Size;
+    void                          *Context;
+    PFN_APPLE_USB4_NET_QUERY_LINK  QueryLink;
+    PFN_APPLE_USB4_NET_SEND_ETH    SendEthernet;
+    PFN_APPLE_USB4_NET_RECV_ETH    RecvEthernet;
+    PFN_APPLE_USB4_NET_GET_STATS   GetStats;
+} APPLE_USB4_NET_INTERFACE, *PAPPLE_USB4_NET_INTERFACE;
+#endif

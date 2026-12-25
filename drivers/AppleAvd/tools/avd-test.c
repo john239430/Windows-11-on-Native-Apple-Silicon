@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * avd-test.c - Live M5 (T8142) AppleAvd.sys hardware video decoder verifier.
+ * avd-test.c - Live Apple Silicon AppleAvd.sys hardware video decoder verifier.
  *
  * Tests:
  *   1. IOCTL_AVD_GET_CAPS (HW version, AVQ1 v2 + AVM2 multi-VP pools, DART)
  *   2. IOCTL_AVD_ALLOC_BUF / FREE_BUF (small + 16 MiB buffer CPU read/write)
  *   3. Real H.264 128x128 High CABAC IDR hardware decode via IOCTL_AVD_SUBMIT
  *      compared byte-for-byte against FFmpeg software NV12 reference pixels!
+ *   4. Optional best-effort WDDM Node 1 (Video Decode) utilization brackets
+ *      and D3DKMTQueryStatistics counter verification.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +22,7 @@
 
 #include "../AppleAvdIoctl.h"
 #include "avd-test-vec.h"
+#include "AvdWddmUtil.h"
 
 static uint32_t roundup_pow2(uint32_t v)
 {
@@ -97,8 +100,20 @@ static void pb_pusha(struct prog_builder *pb, uint64_t addr)
     pb_push(pb, (uint32_t)(addr >> 32));
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int use_wddm = 1;
+    int iters = 4;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--wddm") == 0) use_wddm = 1;
+        else if (strcmp(argv[i], "--no-wddm") == 0) use_wddm = 0;
+        else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
+            iters = atoi(argv[++i]);
+            if (iters < 1) iters = 1;
+        }
+    }
+
     HANDLE h = CreateFileA(APPLE_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -253,15 +268,48 @@ int main(void)
     sub_in->TimeoutMs = 2000u;
     memcpy(sub_in->Words, pb.words, (size_t)pb.n * sizeof(uint32_t));
 
-    /* Submit 4 frames to also exercise multi-VP rotation! */
+    /* Best-effort WDDM Node 1 (Video Decode) utilization bracket setup (non-fatal) */
+    AVD_WDDM_VIDEO_CTX wddm;
+    memset(&wddm, 0, sizeof(wddm));
+    AVD_WDDM_NODE_STATS wddm_before, wddm_after;
+    memset(&wddm_before, 0, sizeof(wddm_before));
+    memset(&wddm_after, 0, sizeof(wddm_after));
+    int wddm_have_before = 0;
+
+    if (use_wddm) {
+        if (AvdWddmVideoInit(&wddm, 1u)) {
+            uint32_t node_count = 0, eng_type = 0;
+            WCHAR node_name[32];
+            memset(node_name, 0, sizeof(node_name));
+            (void)AvdWddmQueryAdapterNodeCount(&wddm, &node_count);
+            (void)AvdWddmQueryNodeMetadata(&wddm, 1u, &eng_type, node_name);
+            wddm_have_before = AvdWddmQueryNodeStats(&wddm, 1u, &wddm_before);
+            printf("WDDM_NODE1_INIT: active=1 agxw=%u luid=%08lx:%08lx nodes=%u engine=%u name='%ls' dummy_va=0x%llx\n",
+                   wddm.isAgxwAdapter,
+                   (unsigned long)(uint32_t)wddm.adapterLuid.HighPart,
+                   (unsigned long)(uint32_t)wddm.adapterLuid.LowPart,
+                   node_count, eng_type, node_name,
+                   (unsigned long long)wddm.dummyGpuVa);
+        } else {
+            printf("WDDM_NODE1_INIT: active=0 (non-fatal; stage=%s st=0x%08lx)\n",
+                   wddm.initFailStage ? wddm.initFailStage : "none",
+                   (unsigned long)(uint32_t)wddm.lastInitStatus);
+        }
+    }
+
+    /* Submit frames (default 4) to exercise multi-VP rotation and WDDM Node 1 accounting! */
     int rc = 0;
-    for (int iter = 0; iter < 4; ++iter) {
+    for (int iter = 0; iter < iters; ++iter) {
         memset(dst_cpu, 0xaa, w * h_px * 3u / 2u);
         AVD_SUBMIT_OUT sub_out;
         memset(&sub_out, 0, sizeof(sub_out));
         br = 0;
-        if (!DeviceIoControl(h, IOCTL_AVD_SUBMIT, sub_in, (DWORD)in_bytes,
-                             &sub_out, sizeof(sub_out), &br, NULL)) {
+        uint64_t wtag = AvdWddmVideoBegin(&wddm, 1500u);
+        BOOL ioctl_ok = DeviceIoControl(h, IOCTL_AVD_SUBMIT, sub_in, (DWORD)in_bytes,
+                                        &sub_out, sizeof(sub_out), &br, NULL);
+        if (wtag != 0ULL)
+            AvdWddmVideoEnd(&wddm, wtag);
+        if (!ioctl_ok) {
             printf("FAIL: iter=%d IOCTL_AVD_SUBMIT gle=%lu\n", iter, (unsigned long)GetLastError());
             rc = 5;
             break;
@@ -277,11 +325,14 @@ int main(void)
             if (d) { uv_diff++; if ((uint32_t)d > max_err) max_err = (uint32_t)d; }
         }
 
-        printf("DECODE[%d]: status=%u vp=%u elapsed_us=%u notify=0x%08x desc_st=%u dart_err=0x%x "
-               "y_diff=%u uv_diff=%u max_err=%u\n",
-               iter, sub_out.Status, sub_out.VpUsed, sub_out.ElapsedUs,
-               sub_out.NotifyWord, sub_out.DescStatus, sub_out.DartError,
-               y_diff, uv_diff, max_err);
+        if (iter < 4 || iter == iters - 1 || sub_out.Status != 0u || sub_out.DartError != 0u ||
+            y_diff != 0u || uv_diff != 0u) {
+            printf("DECODE[%d]: status=%u vp=%u elapsed_us=%u notify=0x%08x desc_st=%u dart_err=0x%x "
+                   "y_diff=%u uv_diff=%u max_err=%u\n",
+                   iter, sub_out.Status, sub_out.VpUsed, sub_out.ElapsedUs,
+                   sub_out.NotifyWord, sub_out.DescStatus, sub_out.DartError,
+                   y_diff, uv_diff, max_err);
+        }
         if (sub_out.Status != 0u || sub_out.DartError != 0u) {
             printf("  VP_STATUS: %08x %08x %08x %08x / %08x %08x %08x %08x (dart_addr=0x%llx)\n",
                    sub_out.VpStatus[0], sub_out.VpStatus[1], sub_out.VpStatus[2], sub_out.VpStatus[3],
@@ -310,8 +361,12 @@ int main(void)
             AVD_SUBMIT_OUT sub_out;
             memset(&sub_out, 0, sizeof(sub_out));
             br = 0;
-            if (!DeviceIoControl(h, IOCTL_AVD_SUBMIT, sub_in, (DWORD)in_bytes,
-                                 &sub_out, sizeof(sub_out), &br, NULL)) {
+            uint64_t wtag = AvdWddmVideoBegin(&wddm, 1500u);
+            BOOL ioctl_ok = DeviceIoControl(h, IOCTL_AVD_SUBMIT, sub_in, (DWORD)in_bytes,
+                                            &sub_out, sizeof(sub_out), &br, NULL);
+            if (wtag != 0ULL)
+                AvdWddmVideoEnd(&wddm, wtag);
+            if (!ioctl_ok) {
                 printf("FAIL: post-reset IOCTL_AVD_SUBMIT gle=%lu\n", (unsigned long)GetLastError());
                 rc = 9;
             } else {
@@ -328,8 +383,31 @@ int main(void)
         }
     }
 
+    if (use_wddm && wddm.hAdapter != 0) {
+        int have_after = AvdWddmQueryNodeStats(&wddm, 1u, &wddm_after);
+        int64_t d_run = (wddm_have_before && have_after)
+            ? (wddm_after.globalRunningTime - wddm_before.globalRunningTime) : 0;
+        int64_t d_sys = (wddm_have_before && have_after)
+            ? (wddm_after.systemRunningTime - wddm_before.systemRunningTime) : 0;
+        uint32_t d_cs = (wddm_have_before && have_after)
+            ? (wddm_after.globalContextSwitch - wddm_before.globalContextSwitch) : 0u;
+        uint64_t d_sub = (wddm_have_before && have_after)
+            ? (wddm_after.globalPacketsSubmitted - wddm_before.globalPacketsSubmitted) : 0ULL;
+        uint64_t d_cmp = (wddm_have_before && have_after)
+            ? (wddm_after.globalPacketsCompleted - wddm_before.globalPacketsCompleted) : 0ULL;
+        printf("WDDM_NODE1_STATS: brackets=%llu/%llu errs=%llu/%llu delta_running_100ns=%lld (%.3fms) "
+               "sys_delta_100ns=%lld ctx_sw_delta=%u pkts_delta=%llu/%llu\n",
+               (unsigned long long)wddm.submittedCount, (unsigned long long)wddm.completedCount,
+               (unsigned long long)wddm.submitErrors, (unsigned long long)wddm.escapeErrors,
+               (long long)d_run, (double)d_run / 10000.0,
+               (long long)d_sys, d_cs,
+               (unsigned long long)d_sub, (unsigned long long)d_cmp);
+    }
+    AvdWddmVideoClose(&wddm);
+
     if (rc == 0)
-        printf("AVD_HW_DECODE_PASS: 4x + post-reset bit-exact Apple Silicon hardware H.264 128x128 NV12 decodes!\n");
+        printf("AVD_HW_DECODE_PASS: %dx + post-reset bit-exact Apple Silicon hardware H.264 128x128 NV12 decodes!\n",
+               iters);
 
     free(sub_in);
     free_buf(h, slice_buf.Handle);

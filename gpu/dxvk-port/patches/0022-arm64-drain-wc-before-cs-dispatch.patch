@@ -1,0 +1,146 @@
+From 51ab175de0c403366c1f0c054a1aa51a07ed79cd Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <eng@aurorasilicon.org>
+Date: Fri, 11 Dec 2026 20:45:15 -0500
+Subject: [PATCH] dxvk: drain ARM64 WC gathering buffer before cross-thread CS
+ handoff
+
+---
+ src/d3d11/d3d11_context_def.cpp |  7 +++++++
+ src/d3d11/d3d11_initializer.cpp | 14 ++++++++++++++
+ src/dxvk/dxvk_cs.cpp            |  8 ++++++++
+ 3 files changed, 29 insertions(+)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index d58774c..811d80b 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -2,6 +2,14 @@
+ #include "d3d11_device.h"
+ 
+ namespace dxvk {
++
++  static inline void drainArm64WriteBufferDef() {
++#if defined(_MSC_VER) && defined(_M_ARM64)
++    __dsb(_ARM64_BARRIER_SY);
++#elif defined(__aarch64__) || defined(_M_ARM64)
++    __asm__ __volatile__("dsb sy" ::: "memory");
++#endif
++  }
+   
+   D3D11DeferredContext::D3D11DeferredContext(
+           D3D11Device*    pParent,
+@@ -184,6 +192,7 @@ namespace dxvk {
+ 
+     // Make sure all commands are visible to the command list
+     FlushCsChunk();
++    drainArm64WriteBufferDef();
+     
+     if (ppCommandList)
+       *ppCommandList = m_commandList.ref();
+diff --git a/src/d3d11/d3d11_initializer.cpp b/src/d3d11/d3d11_initializer.cpp
+index 70c5ca0..833f555 100644
+--- a/src/d3d11/d3d11_initializer.cpp
++++ b/src/d3d11/d3d11_initializer.cpp
+@@ -6,6 +6,14 @@
+ 
+ namespace dxvk {
+ 
++  static inline void drainArm64WriteBufferInit() {
++#if defined(_MSC_VER) && defined(_M_ARM64)
++    __dsb(_ARM64_BARRIER_SY);
++#elif defined(__aarch64__) || defined(_M_ARM64)
++    __asm__ __volatile__("dsb sy" ::: "memory");
++#endif
++  }
++
+   D3D11Initializer::D3D11Initializer(
+           D3D11Device*                pParent)
+   : m_parent(pParent),
+@@ -91,6 +99,7 @@ namespace dxvk {
+ 
+     if (IcbSize < icbSlice.length())
+       std::memset(srcSlice.mapPtr(IcbSize), 0, icbSlice.length() - IcbSize);
++    drainArm64WriteBufferInit();
+ 
+     EmitCs([
+       cIcbSlice = std::move(icbSlice),
+@@ -114,6 +123,7 @@ namespace dxvk {
+     if (pInitialData != nullptr && pInitialData->pSysMem != nullptr) {
+       auto stagingSlice = m_stagingBuffer.alloc(buffer->info().size);
+       std::memcpy(stagingSlice.mapPtr(0), pInitialData->pSysMem, stagingSlice.length());
++      drainArm64WriteBufferInit();
+ 
+       m_transferCommands += 1;
+ 
+@@ -150,6 +160,7 @@ namespace dxvk {
+       std::memcpy(pBuffer->GetMapPtr(), pInitialData->pSysMem, pBuffer->Desc()->ByteWidth);
+     else
+       std::memset(pBuffer->GetMapPtr(), 0, pBuffer->Desc()->ByteWidth);
++    drainArm64WriteBufferInit();
+   }
+ 
+ 
+@@ -210,6 +221,8 @@ namespace dxvk {
+         }
+       }
+ 
++      drainArm64WriteBufferInit();
++
+       // Upload all subresources of the image in one go
+       if (pTexture->HasImage()) {
+         EmitCs([
+@@ -242,6 +255,7 @@ namespace dxvk {
+           auto layout = pTexture->GetSubresourceLayout(formatInfo->aspectMask, i);
+           std::memset(pTexture->GetMapPtr(i, layout.Offset), 0, layout.Size);
+         }
++        drainArm64WriteBufferInit();
+       }
+     }
+ 
+@@ -298,6 +312,8 @@ namespace dxvk {
+       }
+     }
+ 
++    drainArm64WriteBufferInit();
++
+     // Initialize the image on the GPU
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+ 
+diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
+index 06f6aa4..f905400 100644
+--- a/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/dxvk_cs.cpp
+@@ -1,6 +1,14 @@
+ #include "dxvk_cs.h"
+ 
+ namespace dxvk {
++
++  static inline void drainArm64WriteBufferCs() {
++#if defined(_MSC_VER) && defined(_M_ARM64)
++    __dsb(_ARM64_BARRIER_SY);
++#elif defined(__aarch64__) || defined(_M_ARM64)
++    __asm__ __volatile__("dsb sy" ::: "memory");
++#endif
++  }
+   
+   DxvkCsChunk::DxvkCsChunk() {
+     
+@@ -115,6 +123,7 @@ namespace dxvk {
+   
+   
+   uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
++    drainArm64WriteBufferCs();
+     uint64_t seq;
+ 
+     { std::unique_lock<dxvk::mutex> lock(m_mutex);
+@@ -132,6 +141,7 @@ namespace dxvk {
+ 
+ 
+   void DxvkCsThread::injectChunk(DxvkCsQueue queue, DxvkCsChunkRef&& chunk, bool synchronize) {
++    drainArm64WriteBufferCs();
+     uint64_t timeline = 0u;
+ 
+     { std::unique_lock<dxvk::mutex> lock(m_mutex);
+-- 
+2.56.0
+

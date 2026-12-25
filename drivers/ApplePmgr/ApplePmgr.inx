@@ -26,6 +26,12 @@ ApplePmgr.sys = 1,,
 
 [ApplePmgr_Install.NT]
 CopyFiles = DriverCopyFiles
+AddReg = ApplePmgr_RtcUtc
+
+; Apple Silicon's SPMI PMU RTC keeps UTC time (shared with macOS and Mu UEFI).
+; Configure Windows HAL to read the hardware RTC as UTC on every Apple Silicon Mac.
+[ApplePmgr_RtcUtc]
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","RealTimeIsUniversal",0x00010001,1
 
 [DriverCopyFiles]
 ApplePmgr.sys

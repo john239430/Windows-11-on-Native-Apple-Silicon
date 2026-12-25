@@ -109,6 +109,8 @@ typedef struct _APPLE_SERIAL_CONTEXT {
      * keep in sync. */
     WDFTIMER RxPollTimer;
     ULONG RxPollIntervalMs;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
 
     /* Diagnostics / IOCTL_SERIAL_GET_STATS. */
     ULONG BytesTransmitted;

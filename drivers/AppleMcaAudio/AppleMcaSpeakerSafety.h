@@ -36,7 +36,8 @@
  * NTASI_SPKSAFE_LEASE_MS so a missed sense block is noticed inside the lease
  * rather than one whole lease late.
  */
-#define NTASI_MCA_SAFETY_TIMER_MS 50u
+#define NTASI_MCA_SAFETY_TIMER_MS      50u
+#define NTASI_MCA_SAFETY_IDLE_TIMER_MS 500u
 
 /*
  * The supervisor's timebase, in 100 ns units.  Exported because the render
@@ -52,6 +53,9 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter);
 
 /* Stop the watchdog and leave every amplifier at maximum attenuation. */
 VOID AppleMcaSafetyStop(PNTASI_MCA_ADAPTER Adapter);
+
+/* Ensure the safety watchdog timer is armed at 50 ms when audio starts or display wakes. */
+VOID AppleMcaSafetyKickTimer(PNTASI_MCA_ADAPTER Adapter);
 
 /*
  * Hand the supervisor one block of interleaved I/V sense frames from MCA
@@ -80,6 +84,8 @@ BOOLEAN AppleMcaSafetyRenderPermitted(PNTASI_MCA_ADAPTER Adapter);
  * error path that cannot guarantee the model is still valid.
  */
 VOID AppleMcaSafetyPanic(PNTASI_MCA_ADAPTER Adapter, ULONG Reason);
+/* Caller holds HwLock. */
+VOID AppleMcaSafetyPanicLocked(PNTASI_MCA_ADAPTER Adapter, ULONG Reason);
 
 /* Read INT_LTCH0 and TEMP from all six amplifiers and feed them in.  Called
  * from the watchdog; exposed so the bring-up IOCTL can force a refresh. */

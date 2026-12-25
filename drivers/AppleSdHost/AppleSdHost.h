@@ -21,7 +21,7 @@
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x002E0000u /* 0.46.0.0 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x00330000u /* 0.51.0.0 */
 
 /* J414s/T8110 dart-apcie1. This package is board-specific, and its verified
  * ADT describes this exact register aperture and SID for PCI requester 0200.
@@ -88,12 +88,19 @@
 #define APPLE_SDHOST_PCI_COMMAND 0x04u
 #define APPLE_SDHOST_PCI_COMMAND_BUS_MASTER 0x0004u
 
-/* GL9755 vendor registers in PCI config space.  Writing them requires the
- * vendor write-protect at 0x80 to be unlocked first and re-locked after. */
-#define APPLE_SDHOST_GLI_WRITE_PROTECT 0x80u
+/* GL9755 vendor registers in PCI/PCIe config space.  Writing them requires the
+ * vendor write-protect at extended offset 0x800 to be unlocked first and
+ * re-locked after. */
+#define APPLE_SDHOST_GLI_WRITE_PROTECT 0x800u
+#define APPLE_SDHOST_GLI_PECONF 0x44u
 #define APPLE_SDHOST_GLI_PLL 0x64u
 #define APPLE_SDHOST_GLI_PLLSSC 0x68u
+#define APPLE_SDHOST_GLI_SERDES 0x70u
 #define APPLE_SDHOST_GLI_MISC 0x78u
+
+/* Card insertion/removal bits enabled in INT_SIGNAL_ENABLE for hotplug. */
+#define APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK \
+    (NTASI_SDHOST_INT_CARD_INSERT | NTASI_SDHOST_INT_CARD_REMOVE)
 
 /* The PLL needs a settle interval after it is re-enabled. */
 #define APPLE_SDHOST_GLI_PLL_SETTLE_US 1000u
@@ -153,6 +160,29 @@ typedef struct _APPLE_SDHOST_SLOT {
      * bus-master bit, and both are needed after initialisation. */
     struct _SD_MINIPORT *Miniport;
 
+    /* Direct PCI BUS_INTERFACE_STANDARD queried from the lower PCI PDO so the
+     * driver can reach GL9755's extended config space (WT unlock at 0x800) at
+     * <= DISPATCH_LEVEL; SdPortGetPciConfigSpace is limited to UCHAR offsets. */
+    BUS_INTERFACE_STANDARD PciBusInterface;
+    BOOLEAN PciBusInterfaceValid;
+
+    LONG GliVendorStatus;
+    ULONG GliWtValue;
+    ULONG GliPeconfBefore;
+    ULONG GliPeconfAfter;
+    ULONG GliSerdesAfter;
+    ULONG PreInvertPresentState;
+    ULONG CdSettleMs;
+    ULONG InitClockControl;
+    volatile LONG ToggleEventsSequence;
+    ULONG LastToggleEventMask;
+    ULONG LastToggleEnable;
+    volatile LONG CardChangeIsrSequence;
+    ULONG LastCardChangeBits;
+    ULONG LastCardChangePresentState;
+    volatile LONG CardDetectQuerySequence;
+    ULONG LastCardDetectPresentState;
+
     LONG DartProbeStatus;
     struct ntasi_sd_dart_snapshot DartSnapshot;
 
@@ -208,6 +238,10 @@ typedef struct _APPLE_SDHOST_SLOT {
     NTSTATUS PendingStatus;
 
     BOOLEAN Stopping;
+    BOOLEAN Suspended;
+    BOOLEAN GliInvertCached;
+    ULONG GliInvertCd;
+    ULONG GliInvertWp;
 
     /* The completion drain.  MSI never delivers on this platform, so this
      * timer -- not the ISR -- is what finishes every request. */

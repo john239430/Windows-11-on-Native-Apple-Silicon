@@ -54,6 +54,8 @@ run_suite BootCore "$root/AppleIspBootCore.c"
 run_suite IovaCore "$root/AppleIspIovaCore.c" "$root/../AppleDart/AppleDartCore.c"
 run_suite StreamCore "$root/AppleIspStreamCore.c" "$root/AppleIspIpcCore.c"
 
+sh "$root/tests/power_teardown.sh" "$out"
+
 # --- live-ADT topology contract -------------------------------------------
 # Parses the pinned J414s ADT capture (sha256 93d96b4a...) with m1n1's ADT
 # module.  No hardware is touched: nothing opens /dev/cu.usbmodem*, no proxy

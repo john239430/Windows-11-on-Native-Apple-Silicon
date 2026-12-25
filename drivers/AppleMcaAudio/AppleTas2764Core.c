@@ -96,18 +96,21 @@ uint8_t ntasi_tas2764_chnl0_value(uint8_t current, unsigned int gain_field)
     return (uint8_t)((kept | field) & 0xffu);
 }
 
-int ntasi_tas2764_audit_script(const struct ntasi_tas2764_write *writes, size_t count)
+int ntasi_tas2764_audit_script_floor(const struct ntasi_tas2764_write *writes, size_t count,
+                                     unsigned int dvc_floor)
 {
     size_t i;
 
     if (writes == NULL && count != 0)
         return NTASI_TAS2764_ERR_ARGUMENT;
+    if (dvc_floor > NTASI_TAS2764_DVC_CHIP_MAX)
+        dvc_floor = NTASI_TAS2764_DVC_CHIP_MAX;
 
     for (i = 0; i < count; i++) {
         const struct ntasi_tas2764_write *w = &writes[i];
 
         if (w->page == 0x00 && w->reg == NTASI_TAS2764_REG_DVC) {
-            if (w->value < NTASI_TAS2764_DVC_FLOOR)
+            if (w->value < dvc_floor)
                 return NTASI_TAS2764_ERR_SAFETY;
         }
 
@@ -126,6 +129,11 @@ int ntasi_tas2764_audit_script(const struct ntasi_tas2764_write *writes, size_t 
     }
 
     return NTASI_TAS2764_OK;
+}
+
+int ntasi_tas2764_audit_script(const struct ntasi_tas2764_write *writes, size_t count)
+{
+    return ntasi_tas2764_audit_script_floor(writes, count, NTASI_TAS2764_DVC_FLOOR);
 }
 
 /* -- encoders ----------------------------------------------------------- */
@@ -411,15 +419,24 @@ static uint8_t tas2764_pwr_ctrl_sense_on(uint8_t state)
                      NTASI_TAS2764_PWR_CTRL_BOP_SRC);
 }
 
-static int tas2764_build_power_script(unsigned int dvc, uint8_t state,
+static int tas2764_build_power_script(unsigned int dvc, unsigned int dvc_floor, uint8_t state,
                                       struct ntasi_tas2764_write *out,
                                       size_t capacity, size_t *out_count)
 {
     struct emit_ctx ctx;
+    unsigned int clamped;
     int rc;
 
     if (out == NULL || out_count == NULL)
         return NTASI_TAS2764_ERR_ARGUMENT;
+
+    if (dvc_floor > NTASI_TAS2764_DVC_CHIP_MAX)
+        dvc_floor = NTASI_TAS2764_DVC_CHIP_MAX;
+    clamped = dvc;
+    if (clamped > NTASI_TAS2764_DVC_CHIP_MAX)
+        clamped = NTASI_TAS2764_DVC_CHIP_MAX;
+    if (clamped < dvc_floor)
+        clamped = dvc_floor;
 
     ctx.out = out;
     ctx.capacity = capacity;
@@ -429,13 +446,13 @@ static int tas2764_build_power_script(unsigned int dvc, uint8_t state,
     emit(&ctx, 0x00, NTASI_TAS2764_REG_PAGE, 0x00);
     /* Clamp first, always.  This is the same ordering rule as the init script:
      * the attenuation is in place before the part can make a sound, not after. */
-    emit(&ctx, 0x00, NTASI_TAS2764_REG_DVC, ntasi_tas2764_clamp_dvc(dvc));
+    emit(&ctx, 0x00, NTASI_TAS2764_REG_DVC, (uint8_t)clamped);
     emit(&ctx, 0x00, NTASI_TAS2764_REG_PWR_CTRL, tas2764_pwr_ctrl_sense_on(state));
 
     if (ctx.overflow)
         return NTASI_TAS2764_ERR_CAPACITY;
 
-    rc = ntasi_tas2764_audit_script(out, ctx.count);
+    rc = ntasi_tas2764_audit_script_floor(out, ctx.count, dvc_floor);
     if (rc != NTASI_TAS2764_OK)
         return rc;
 
@@ -447,7 +464,8 @@ int ntasi_tas2764_build_sense_arm_script(unsigned int dvc,
                                          struct ntasi_tas2764_write *out,
                                          size_t capacity, size_t *out_count)
 {
-    return tas2764_build_power_script(dvc, NTASI_TAS2764_PWR_CTRL_MUTE, out,
+    return tas2764_build_power_script(dvc, NTASI_TAS2764_DVC_FLOOR,
+                                      NTASI_TAS2764_PWR_CTRL_MUTE, out,
                                       capacity, out_count);
 }
 
@@ -455,8 +473,17 @@ int ntasi_tas2764_build_output_enable_script(unsigned int dvc,
                                              struct ntasi_tas2764_write *out,
                                              size_t capacity, size_t *out_count)
 {
-    return tas2764_build_power_script(dvc, NTASI_TAS2764_PWR_CTRL_ACTIVE, out,
-                                      capacity, out_count);
+    return ntasi_tas2764_build_output_enable_script_floor(dvc, NTASI_TAS2764_DVC_FLOOR,
+                                                          out, capacity, out_count);
+}
+
+int ntasi_tas2764_build_output_enable_script_floor(unsigned int dvc,
+                                                   unsigned int dvc_floor,
+                                                   struct ntasi_tas2764_write *out,
+                                                   size_t capacity, size_t *out_count)
+{
+    return tas2764_build_power_script(dvc, dvc_floor, NTASI_TAS2764_PWR_CTRL_ACTIVE,
+                                      out, capacity, out_count);
 }
 
 int ntasi_tas2764_build_shutdown_script(struct ntasi_tas2764_write *out, size_t capacity,

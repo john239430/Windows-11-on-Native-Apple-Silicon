@@ -685,14 +685,16 @@ class AppleNvmeBootContractTests(unittest.TestCase):
     def test_ans2_reset_is_gated_on_the_mapped_word_not_the_profile(self):
         """The ANS2 reset writes a PMGR power-state word, so it must be gated
         on that word being mapped and validated -- NOT on the profile.  Gating
-        on `Profile == AppleNvmeProfileModernSart3` alone is what reached
-        PmgrResetRead32 with a NULL base once the 7-range _CRS rejection was
-        lifted and StartHardware became reachable for the first time."""
+        on the profile check alone is what reached PmgrResetRead32 with a
+        NULL base once the 7-range _CRS rejection was lifted and
+        StartHardware became reachable for the first time.  The profile half
+        is ProfileUsesPmgrGates() (SART3 and SART4 both carry PMGR domains);
+        the mapped-word half is unchanged."""
         self.assertRegex(
             self.source,
             re.compile(
                 r"ans2ResetAvailable\s*=\s*"
-                r"\(BOOLEAN\)\(Adapter->Profile == AppleNvmeProfileModernSart3 &&\s*"
+                r"\(BOOLEAN\)\(ProfileUsesPmgrGates\(Adapter->Profile\) &&\s*"
                 r"PmgrResetWordUsable\(Adapter, NTASI_ANS_PMGR_DOMAIN_ANS2\)\);",
                 re.DOTALL,
             ),
@@ -745,9 +747,14 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         the driver derives it from the selected, hardware-confirmed SoC layout
         rather than going without."""
         self.assertIn("ntasi_ans_pmgr_soc_for_asc_base(", self.source)
-        self.assertIn("Adapter->PmgrSoc->block_base +\n"
-                      "            Adapter->PmgrSoc->offset["
-                      "NTASI_ANS_PMGR_DOMAIN_ANS2]", self.source)
+        # The derived word address comes from the selected SoC layout through
+        # the shared helper (block_base + offset[]), never a hardcoded copy.
+        self.assertRegex(
+            self.source,
+            re.compile(
+                r"ntasi_ans_pmgr_domain_address\(Adapter->PmgrSoc,\s*"
+                r"NTASI_ANS_PMGR_DOMAIN_ANS2\)"),
+        )
         # Only ever the ANS2 word, and only when _CRS gave nothing. The gate
         # chain is a single if/else-if ladder, so scoping to it is exact.
         chain = self.source[
@@ -770,8 +777,8 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         self.assertIn("Adapter->PmgrLayoutValidated = TRUE;",
                       self.source[derive:derive + 1500])
         self.assertIn("PmgrLayoutValidated =\n"
-                      "        (BOOLEAN)(Adapter->Profile != "
-                      "AppleNvmeProfileModernSart3 ||\n"
+                      "        (BOOLEAN)(!ProfileUsesPmgrGates("
+                      "Adapter->Profile) ||\n"
                       "                  Adapter->PmgrAns2Derived)",
                       self.source)
         # The reference citations stay next to the code that depends on them.
@@ -802,9 +809,10 @@ class AppleNvmeBootContractTests(unittest.TestCase):
             self.assertIn("APPLE_NVME_PMGR_PAGE_SIZE",
                           self.code[index:index + 320], mapper)
         # The offsets come from the selected SoC layout, not from a second
-        # hardcoded copy in the adapter.
-        self.assertIn("Adapter->PmgrPageBase +\n"
-                      "                    Adapter->PmgrSoc->offset[step->domain]",
+        # hardcoded copy in the adapter: each domain pointer is the mapped
+        # page (or its aux-page sibling) plus soc->offset[domain].
+        self.assertIn("Adapter->PmgrSoc->offset[step->domain]", self.code)
+        self.assertIn("Adapter->PmgrPageBase : Adapter->PmgrAuxPageBase) +",
                       self.code)
         # And the resulting offset is verified rather than assumed.
         self.assertIn("Adapter->PmgrAns2VaOffset ==\n"
@@ -881,8 +889,11 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         runtime = (SOURCE.parents[1] /
                    "AppleRtkit/AppleRtkitRuntimeCore.c").read_text(
                        encoding="utf-8")
-        boot = runtime[runtime.index("int ntasi_rtkit_runtime_boot("):]
-        boot = boot[:boot.index("\nint ntasi_rtkit_runtime_sleep(")]
+        # The public ntasi_rtkit_runtime_boot() is a thin wrapper; the boot
+        # shapes live in rtkit_runtime_boot_internal(), which ends right
+        # before the wrapper definition.
+        boot = runtime[runtime.index("rtkit_runtime_boot_internal(\n"):]
+        boot = boot[:boot.index("\nint ntasi_rtkit_runtime_boot(")]
         # The wake path and the GPU's already-released path never write the
         # run bit. The latter is explicit because Asahi starts ASC before it
         # constructs the GPU RTKit manager.
@@ -972,8 +983,8 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         post-mortem sample separates none of them."""
         core = (SOURCE.parents[1] /
                 "AppleRtkit/AppleRtkitRuntimeCore.c").read_text(encoding="utf-8")
-        boot = core[core.index("int ntasi_rtkit_runtime_boot("):]
-        boot = boot[:boot.index("\nint ntasi_rtkit_runtime_sleep(")]
+        boot = core[core.index("rtkit_runtime_boot_internal(\n"):]
+        boot = boot[:boot.index("\nint ntasi_rtkit_runtime_boot(")]
         # Readback proves the write took.
         self.assertIn("runtime->cpu_control_readback", boot)
         self.assertIn("runtime->cpu_status_before_start", boot)
@@ -1389,7 +1400,7 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         consume exactly that region without asking StorPort to allocate."""
         header = (SOURCE.parent / "AppleNvme.h").read_text(encoding="utf-8")
         self.assertIn(
-            "#define APPLE_NVME_DUMP_POOL_SIZE       (128u * 1024u)",
+            "#define APPLE_NVME_DUMP_POOL_SIZE       (256u * 1024u)",
             header,
         )
         find = self.code[self.code.index("AppleNvmeHwFindAdapter("):]
@@ -1398,7 +1409,13 @@ class AppleNvmeBootContractTests(unittest.TestCase):
             "ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_SIZE;",
             find,
         )
-        crash = find[find.index("if (crashDumpMode) {"):]
+        # HwFindAdapter now has several `if (crashDumpMode)` blocks (dump
+        # policy, fence, hiber context); the pool split is the one whose
+        # branch assigns adapter->Pool.Base from DumpRegion.
+        crash = find[find.rindex(
+            "if (crashDumpMode) {", 0,
+            find.index("adapter->Pool.Base = ConfigInfo->DumpRegion."
+                       "VirtualBase;")):]
         normal = crash[crash.index("} else {"):]
         crash = crash[:crash.index("} else {")]
         self.assertIn("ConfigInfo->DumpRegion.VirtualBase", crash)
@@ -1447,7 +1464,14 @@ class AppleNvmeBootContractTests(unittest.TestCase):
             "AllocateRtkitShared",
         ):
             self.assertNotIn(forbidden, dump)
-        self.assertRegex(dump, r"\.service\s*=\s*NULL")
+        # .service is DumpNvmeService, not NULL: dump I/O has no interrupts,
+        # so the controller needs a bounded real-time poller that also
+        # services inbound RTKit syslog/IOReport (NAND SLC flush budget).
+        # It performs MMIO polling and StorPortStallExecution only -- no
+        # allocation, no boot, no IRQL sleep -- which is what "dump-safe"
+        # means here.  .synchronize stays NULL because no interrupt
+        # synchronization exists in polled dump I/O.
+        self.assertRegex(dump, r"\.service\s*=\s*DumpNvmeService")
         self.assertRegex(dump, r"\.synchronize\s*=\s*NULL")
 
     def test_crash_dump_skips_normal_irql_and_reset_paths(self):

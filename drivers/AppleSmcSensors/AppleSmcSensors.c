@@ -45,23 +45,25 @@ NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(
     PLARGE_INTEGER Timeout
 );
 
+#define SMCS_MAX_FALLBACKS 8u
+
 typedef struct _SMCS_KEY_SPEC {
     char        Key[4];
-    const char *Fallbacks[4];
+    const char *Fallbacks[SMCS_MAX_FALLBACKS];
     const char *Name;
     const char *FriendlyName;
     uint32_t    UnitKind; /* 0=temp(mC), 1=mW, 2=mV, 3=mA, 4=level */
 } SMCS_KEY_SPEC;
 
 static const SMCS_KEY_SPEC g_TempSpecs[APPLE_SMC_TEMP_SENSOR_COUNT] = {
-    { {'T','V','D','0'}, { "Tf06", "Tf04", "Tp01", NULL }, "SoC Die",       "Apple Silicon SoC Die",     0 },
-    { {'T','p','0','0'}, { "Tf16", "Tf14", "Tp09", NULL }, "CPU P-Cluster", "Apple Silicon CPU P-Core",  0 },
-    { {'T','g','0','4'}, { "Tf36", "Tf26", "Tg0f", NULL }, "GPU Die",       "Apple Silicon GPU",         0 },
-    { {'T','s','0','P'}, { "Ts0S", "Ts1S", "Tf46", NULL }, "Chassis Skin",  "Apple Chassis Skin",        0 },
-    { {'T','H','0','T'}, { "TH0x", "TH0a", "TH0b", NULL }, "NVMe SSD",      "Apple NVMe SSD",            0 },
-    { {'T','B','0','T'}, { "TB1T", "TB2T", NULL,   NULL }, "Battery Pack",  "Apple Battery Temp",        0 },
-    { {'T','W','0','P'}, { "TW0p", NULL,   NULL,   NULL }, "Wi-Fi/BT",      "Apple Wi-Fi/BT Temp",       0 },
-    { {'T','C','H','P'}, { "TaLP", "TaRF", NULL,   NULL }, "Charger IC",    "Apple Charger Temp",        0 },
+    { {'T','V','D','0'}, { "Tf06", "Tf04", "Tp0b", "Tp01", NULL },                 "SoC Die",       "Apple Silicon SoC Die",     0 },
+    { {'T','p','0','0'}, { "Tp0b", "Tp05", "Tp04", "Tf16", "Tf14", "Tp09", NULL }, "CPU P-Cluster", "Apple Silicon CPU P-Core",  0 },
+    { {'T','g','0','4'}, { "Tf34", "Tf24", "Tf36", "Tg0U", "Tg0X", "Tg0f", NULL }, "GPU Die",       "Apple Silicon GPU",         0 },
+    { {'T','s','0','P'}, { "Ts0S", "Ts1S", "Tf44", "TAOL", "Tf46", NULL },         "Chassis Skin",  "Apple Chassis Skin",        0 },
+    { {'T','H','0','T'}, { "TH0x", "TH0a", "TH0b", NULL },                         "NVMe SSD",      "Apple NVMe SSD",            0 },
+    { {'T','B','0','T'}, { "TB1T", "TB2T", NULL },                                 "Battery Pack",  "Apple Battery Temp",        0 },
+    { {'T','W','0','P'}, { "TW0p", NULL },                                         "Wi-Fi/BT",      "Apple Wi-Fi/BT Temp",       0 },
+    { {'T','C','H','P'}, { "TaLP", "TaRF", NULL },                                 "Charger IC",    "Apple Charger Temp",        0 },
 };
 
 static const SMCS_KEY_SPEC g_ElecSpecs[APPLE_SMC_ELEC_SENSOR_COUNT] = {
@@ -122,6 +124,11 @@ typedef struct _SMCS_CONTEXT {
     volatile LONG AcpiLidOpen;
     volatile LONG AcpiSystemPowerMw;
     volatile LONG AcpiThermalPressure;
+
+    /* Pause 1 s SMC sensor polling while console display is off (Modern Standby DRIPS). */
+    PVOID         DisplayStateHandle;
+    KEVENT        DisplayWakeEvent;
+    volatile LONG DisplayOff;
 } SMCS_CONTEXT, *PSMCS_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SMCS_CONTEXT, SmcsGetContext)
@@ -819,7 +826,7 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
                     RtlCopyMemory(firstKey, g_TempSpecs[i].Key, 4);
                     firstMilli = milliC;
                     /* Require > 1.0 C so stub 0.00 C keys (e.g. Tg04 on T6031)
-                     * fall through to the board's live sensor key (e.g. Tf36). */
+                     * fall through to the board's live sensor key (e.g. Tf34). */
                     if (milliC > 1000) {
                         RtlCopyMemory(Ctx->TempKeys[i], g_TempSpecs[i].Key, 4);
                         Ctx->TempKeyResolved[i] = TRUE;
@@ -828,7 +835,7 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
                 }
             }
             if (!Ctx->TempKeyResolved[i]) {
-                for (c = 0; c < 4u && g_TempSpecs[i].Fallbacks[c] != NULL; c++) {
+                for (c = 0; c < SMCS_MAX_FALLBACKS && g_TempSpecs[i].Fallbacks[c] != NULL; c++) {
                     st = SmcsReadKey(Ctx, g_TempSpecs[i].Fallbacks[c], raw, 4, &len, &sessionUp);
                     if (NT_SUCCESS(st) && len == 4) {
                         uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
@@ -879,6 +886,48 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
         WdfSpinLockRelease(Ctx->StateLock);
     }
 
+    /*
+     * On SoCs without a dedicated composite SoC Die key (e.g. T8142/J815, where
+     * TVD0/Tf06/Tf04/Tp01 are absent), synthesize SoC Die (slot 0) as the max of
+     * CPU P-cluster, CPU E-cluster (Te04), and GPU Die, matching Linux macsmc_soc_die.
+     */
+    if (!Ctx->TempKeyResolved[0]) {
+        int32_t maxDie = 0;
+        BOOLEAN haveDie = FALSE;
+        int32_t eMilli = 0;
+
+        st = SmcsReadKey(Ctx, "Te04", raw, 4, &len, &sessionUp);
+        if (NT_SUCCESS(st) && len == 4) {
+            uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                            ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+            if (SmcsFloatBitsToMilli(bits, &eMilli) && eMilli > 1000) {
+                maxDie = eMilli;
+                haveDie = TRUE;
+            }
+        }
+
+        WdfSpinLockAcquire(Ctx->StateLock);
+        if (Ctx->Snap.Temps[1].Valid &&
+            (!haveDie || Ctx->Snap.Temps[1].MilliCelsius > maxDie)) {
+            maxDie = Ctx->Snap.Temps[1].MilliCelsius;
+            haveDie = TRUE;
+        }
+        if (Ctx->Snap.Temps[2].Valid &&
+            (!haveDie || Ctx->Snap.Temps[2].MilliCelsius > maxDie)) {
+            maxDie = Ctx->Snap.Temps[2].MilliCelsius;
+            haveDie = TRUE;
+        }
+        if (haveDie) {
+            RtlCopyMemory(Ctx->Snap.Temps[0].Key, "MAX ", 4);
+            Ctx->Snap.Temps[0].MilliCelsius = maxDie;
+            Ctx->Snap.Temps[0].Valid        = 1u;
+            InterlockedExchange(&Ctx->AcpiTempTenthsK[0], SmcsMilliCToTenthsKelvin(maxDie));
+        } else {
+            Ctx->Snap.Temps[0].Valid        = 0u;
+        }
+        WdfSpinLockRelease(Ctx->StateLock);
+    }
+
     /* Read all 8 electrical/power/thermal-pressure sensors */
     for (i = 0; i < APPLE_SMC_ELEC_SENSOR_COUNT; i++) {
         int32_t milliVal = 0;
@@ -891,7 +940,7 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
                 RtlCopyMemory(Ctx->ElecKeys[i], g_ElecSpecs[i].Key, 4);
                 Ctx->ElecKeyResolved[i] = TRUE;
             } else {
-                for (c = 0; c < 4u && g_ElecSpecs[i].Fallbacks[c] != NULL; c++) {
+                for (c = 0; c < SMCS_MAX_FALLBACKS && g_ElecSpecs[i].Fallbacks[c] != NULL; c++) {
                     st = SmcsReadKey(Ctx, g_ElecSpecs[i].Fallbacks[c], raw, 4, &len, &sessionUp);
                     if (NT_SUCCESS(st) && len == 4) {
                         RtlCopyMemory(Ctx->ElecKeys[i], g_ElecSpecs[i].Fallbacks[c], 4);
@@ -1032,15 +1081,57 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
     }
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kSmcsGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS
+SmcsDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PSMCS_CONTEXT ctx = (PSMCS_CONTEXT)Context;
+    ULONG state;
+    LONG off;
+    LONG prev;
+
+    if (ctx == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kSmcsGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    state = *(const ULONG *)Value;
+    off = (state == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&ctx->DisplayOff, off);
+    if (off == 0 && prev != 0)
+        KeSetEvent(&ctx->DisplayWakeEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
 static VOID
 SmcsPollThreadProc(PVOID StartContext)
 {
     PSMCS_CONTEXT ctx = (PSMCS_CONTEXT)StartContext;
     LARGE_INTEGER interval;
+    PVOID waitObjs[2];
 
     interval.QuadPart = -10000000LL; /* 1000 ms relative */
+    waitObjs[0] = &ctx->StopEvent;
+    waitObjs[1] = &ctx->DisplayWakeEvent;
 
     for (;;) {
+        if (InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0) {
+            NTSTATUS st = KeWaitForMultipleObjects(
+                2u, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+            if (st == STATUS_WAIT_0)
+                break;
+            continue;
+        }
         SmcsPollOnce(ctx);
         if (KeWaitForSingleObject(&ctx->StopEvent, Executive, KernelMode, FALSE, &interval) == STATUS_SUCCESS)
             break;
@@ -1146,10 +1237,12 @@ SmcsEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     /* Do an initial poll before VHF starts so SensorsHid gets real values immediately */
     SmcsPollOnce(ctx);
 
-    status = SmcsCreateVhf(ctx);
-    if (!NT_SUCCESS(status)) {
-        SMCS_LOG(DPFLTR_WARNING_LEVEL, "VHF failed (%08lX); continuing with OpRegion/IOCTL\n",
-                 (ULONG)status);
+    if (ctx->Vhf == NULL) {
+        status = SmcsCreateVhf(ctx);
+        if (!NT_SUCCESS(status)) {
+            SMCS_LOG(DPFLTR_WARNING_LEVEL, "VHF failed (%08lX); continuing with OpRegion/IOCTL\n",
+                     (ULONG)status);
+        }
     }
 
     status = SmcsStartPolling(ctx);
@@ -1175,6 +1268,10 @@ SmcsEvtSelfManagedIoCleanup(WDFDEVICE Device)
 {
     PSMCS_CONTEXT ctx = SmcsGetContext(Device);
 
+    if (ctx->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(ctx->DisplayStateHandle);
+        ctx->DisplayStateHandle = NULL;
+    }
     SmcsStopPolling(ctx);
     SmcsDeregisterOpRegion(ctx);
     if (ctx->Vhf != NULL) {
@@ -1214,6 +1311,15 @@ SmcsEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
     KeInitializeEvent(&ctx->StopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&ctx->DisplayWakeEvent, SynchronizationEvent, FALSE);
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(device),
+            &kSmcsGuidConsoleDisplayState,
+            SmcsDisplayStateCallback,
+            ctx,
+            &ctx->DisplayStateHandle))) {
+        ctx->DisplayStateHandle = NULL;
+    }
 
     status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->StateLock);
     if (!NT_SUCCESS(status))

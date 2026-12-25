@@ -92,8 +92,8 @@ must be supplied below each radio function (for example by the N1 PCI bus
 integration or a lower filter coordinated with the Control driver). A sibling
 Control FDO alone does not automatically answer a radio's query-interface IRP.
 `CenPlatformProviderDescribe` supplies this interface's callbacks and
-`AppleCentauriBus` registers it on each radio child PDO. This backend is
-**not installed or runtime-qualified**. See [bus ownership](BUS.md) and
+`AppleCentauriBus` registers it on each radio child PDO. This backend
+runs on J815. See [bus ownership](BUS.md) and
 [Control/DART design and integration](PLATFORM.md) for the exact callback,
 resource-lifetime and failure contracts. The core is single-epoch: reset
 recovery, power transitions and ongoing Control events remain unimplemented.

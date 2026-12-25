@@ -79,13 +79,15 @@ static void fixture_fini(struct fixture *fixture)
     memset(fixture, 0, sizeof(*fixture));
 }
 
-static struct ntasi_agx_queue_reservation submit(
+static struct ntasi_agx_queue_reservation submit_pipe(
     struct fixture *fixture, uint32_t queue_id, uint32_t fence_id,
-    uint32_t *owner_slot, bool publish)
+    uint32_t *owner_slot, bool publish, unsigned pipe)
 {
     struct ntasi_agx_queue_reservation reservation;
-    const uint32_t counts[NTASI_AGX_QUEUE_PIPE_COUNT] = {0u, 1u, 0u};
+    uint32_t counts[NTASI_AGX_QUEUE_PIPE_COUNT] = {0};
     uint32_t generation;
+
+    counts[pipe] = 1u;
 
     memset(&reservation, 0, sizeof(reservation));
     check(ntasi_agx_queue_create(
@@ -117,6 +119,13 @@ static struct ntasi_agx_queue_reservation submit(
               "publish queue and scheduler ownership");
     }
     return reservation;
+}
+
+static struct ntasi_agx_queue_reservation submit(
+    struct fixture *fixture, uint32_t queue_id, uint32_t fence_id,
+    uint32_t *owner_slot, bool publish)
+{
+    return submit_pipe(fixture, queue_id, fence_id, owner_slot, publish, 1u);
 }
 
 static struct ntasi_agx_queue_reservation submit_multi_pipe(
@@ -458,6 +467,46 @@ static void test_reversible_owner_and_poison_boundary(void)
     fixture_fini(&fixture);
 }
 
+static void test_compute_timeout_reset_owner(void)
+{
+    struct agxw_completion_timeout_identity identity = {0};
+    enum agxw_completion_timeout_decision decision =
+        AGXW_COMPLETION_TIMEOUT_MISMATCH;
+    struct agxw_completion_transaction transaction = {0};
+    struct agxw_completion_notification notification = {0};
+    struct ntasi_agx_queue_reservation reservation;
+    struct fixture fixture;
+    uint32_t owner;
+
+    fixture_init(&fixture);
+    reservation = submit_pipe(&fixture, 72u, 78796u, &owner, true, 2u);
+    post_timeout(&fixture, 0u, reservation.event_slot[2], 1u);
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+          agxw_completion_event_timeout_probe(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &transaction, &decision, &identity) == AGXW_COMPLETION_OK &&
+          decision == AGXW_COMPLETION_TIMEOUT_WAIT &&
+          agxw_completion_reset_owns_halt(true, decision, &identity),
+          "unreached G13 compute timeout leaves the halt to reset");
+    check(!agxw_completion_reset_owns_halt(false, decision, &identity) &&
+          !agxw_completion_reset_owns_halt(
+              true, AGXW_COMPLETION_TIMEOUT_SUPERSEDED, &identity),
+          "other hardware and proved late Flags retain worker recovery");
+    check(agxw_completion_event_apply(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+          agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+          !notification.succeeded &&
+          notification.fault == NTASI_AGX_QUEUE_FAULT_TIMEOUT &&
+          notification.submission_fence_id == 78796u,
+          "the original compute fence faults without fabricated completion");
+    fixture_fini(&fixture);
+}
+
 static void test_timeout_recovery_precedes_late_flag_grace(void)
 {
     struct agxw_completion_timeout_identity identity;
@@ -486,6 +535,7 @@ static void test_timeout_recovery_precedes_late_flag_grace(void)
               &transaction, &decision, &identity) ==
                   AGXW_COMPLETION_OK &&
               decision == AGXW_COMPLETION_TIMEOUT_WAIT &&
+              !agxw_completion_reset_owns_halt(true, decision, &identity) &&
               identity.queue_id == reservation.queue_id &&
               identity.queue_generation == reservation.queue_generation &&
               identity.event_slot == slot && identity.pipe == 1u &&
@@ -1408,6 +1458,7 @@ int main(void)
     test_host_failure_uses_same_fence_route();
     test_failstop_backing_failure_retains_accepted_owner();
     test_reversible_owner_and_poison_boundary();
+    test_compute_timeout_reset_owner();
     test_timeout_recovery_precedes_late_flag_grace();
     test_timeout_grace_ineligible_and_expiry_stay_fatal();
     test_timeout_multi_pipe_flag_reordering();

@@ -89,6 +89,18 @@
  * connection, to hold the AFE in reset through the trackpad firmware upload.
  */
 #define APPLE_SMCGPIO_DIAG_SET_MTP_RESET 8u
+/*
+ * Added at version 3 (driver 0.7.9.0): control board DP-to-HDMI converter
+ * power rails (function-dp2hdmi_pwr_en and function-hdmi_pwr_en discovered
+ * exclusively from live ADT /arm-io/dp2hdmi-gpio0; caller cannot name keys).
+ *   Key[0] == 1: query prior HDMI +5 V latch, then enable PCON + HDMI +5 V;
+ *                returns out.Size = 8 with u32 hdmi5vWasOn at Data[0..3] and
+ *                raw prior latch u32 at Data[4..7].
+ *   Key[0] == 0: disable HDMI +5 V and PCON power.
+ *   Key[0] == 2: read-only query of HDMI +5 V latch into Data[0..7].
+ * Fails with STATUS_NOT_SUPPORTED on boards without /arm-io/dp2hdmi-gpio0.
+ */
+#define APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER 9u
 
 typedef struct _APPLE_SMCGPIO_DIAG_IN {
     UINT32 Version;  /* APPLE_SMCGPIO_DIAG_VERSION (2 accepted for v2 fns) */

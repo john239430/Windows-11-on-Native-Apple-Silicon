@@ -47,6 +47,17 @@ const char *asi_dcp_v27_2_method_tag(enum asi_dcp_v27_method method)
     return tags[(unsigned int)method];
 }
 
+const char *asi_dcp_v27_3_method_tag(enum asi_dcp_v27_method method)
+{
+    static const char *const tags[] = {
+        "A451", "A456", "A458", "A461", "A462", "A463", "A477",
+        "A516", "A517", "A530", "A535"
+    };
+    if ((unsigned int)method >= ASI_DCP_V27_METHOD_COUNT)
+        return NULL;
+    return tags[(unsigned int)method];
+}
+
 static bool surface_valid(const struct asi_dcp_v27_surface *s)
 {
     uint64_t bytes = (uint64_t)s->stride * s->height;
@@ -129,13 +140,19 @@ static uint64_t integer_nits_bits(uint32_t nits)
            ((uint64_t)(nits ^ (UINT32_C(1) << exponent)) << (52u - exponent));
 }
 
-int asi_dcp_v27_swap_pack(void *out, size_t size,
-                         const struct asi_dcp_v27_swap *swap)
+static int v27_swap_pack_common(void *out, size_t size,
+                                const struct asi_dcp_v27_swap *swap,
+                                bool v27_3)
 {
     uint8_t *p = out;
+    const size_t wire_size = v27_3 ? ASI_DCP_V27_3_SWAP_SIZE : ASI_DCP_V27_SWAP_SIZE;
+    const size_t s_hdr = v27_3 ? 0x40u : 0u;
+    const size_t s_bl = v27_3 ? 0x60u : 0u;
+    const size_t s_tail = v27_3 ? 0x150u : 0u;
+
     if (!out || !swap)
         return ASI_DCP_V27_ERR_ARGUMENT;
-    if (size < ASI_DCP_V27_SWAP_SIZE)
+    if (size < wire_size)
         return ASI_DCP_V27_ERR_SIZE;
     if (swap->enabled & ~(ASI_DCP_V27_BACKGROUND | UINT32_C(15)))
         return ASI_DCP_V27_ERR_RANGE;
@@ -150,33 +167,45 @@ int asi_dcp_v27_swap_pack(void *out, size_t size,
             (uint64_t)s->src.y + s->src.height > s->surface.height)
             return ASI_DCP_V27_ERR_RANGE;
     }
-    memset(p, 0, ASI_DCP_V27_SWAP_SIZE);
+    memset(p, 0, wire_size);
     put64(p, swap->timestamp);
     put64(p + 8, swap->timestamp ?
           (swap->previous_submit_timestamp ? swap->previous_submit_timestamp :
            swap->timestamp) : 0);
     put64(p + 48, swap->timestamp);
-    put32(p + 0x98, swap->swap_id);
-    put32(p + 0x14c, swap->enabled);
-    put32(p + 0x150, swap->enabled);
-    put32(p + 0x154, swap->background);
-    p[0x354] = (uint8_t)swap->brightness_update;
+    put32(p + 0x98u + s_hdr, swap->swap_id);
+    put32(p + 0x14cu + s_hdr, swap->enabled);
+    put32(p + 0x150u + s_hdr, swap->enabled);
+    put32(p + 0x154u + s_hdr, swap->background);
+    p[0x354u + s_bl] = (uint8_t)swap->brightness_update;
     if (swap->brightness_update)
-        put64(p + 0x35e, integer_nits_bits(swap->brightness_nits));
+        put64(p + 0x35eu + s_bl, integer_nits_bits(swap->brightness_nits));
     for (unsigned int i = 0; i < 4; ++i) {
         const struct asi_dcp_v27_plane *s = &swap->planes[i];
-        p[0xfeb + i] = (uint8_t)!s->present;
+        p[0xfebu + s_tail + i] = (uint8_t)!s->present;
         if (!s->present)
             continue;
-        rect_write(p + 0xac + 16u * i, &s->src);
-        rect_write(p + 0x10c + 16u * i, &s->dst);
-        surface_write(p + 0x6e0 + ASI_DCP_V27_SURFACE_SIZE * i, &s->surface);
-        put64(p + 0xf90 + 8u * i, s->surface.iova);
+        rect_write(p + 0xacu + s_hdr + 16u * i, &s->src);
+        rect_write(p + 0x10cu + s_hdr + 16u * i, &s->dst);
+        surface_write(p + 0x6e0u + s_tail + ASI_DCP_V27_SURFACE_SIZE * i, &s->surface);
+        put64(p + 0xf90u + s_tail + 8u * i, s->surface.iova);
     }
-    put32(p + 0xfe2, (uint32_t)swap->clear);
-    p[0xff0] = 1;         /* unkU32Ptr_null */
-    p[0xff1] = 1;         /* unkU32out_null */
+    put32(p + 0xfe2u + s_tail, (uint32_t)swap->clear);
+    p[0xff0u + s_tail] = 1;         /* unkU32Ptr_null */
+    p[0xff1u + s_tail] = 1;         /* unkU32out_null */
     return ASI_DCP_V27_OK;
+}
+
+int asi_dcp_v27_swap_pack(void *out, size_t size,
+                         const struct asi_dcp_v27_swap *swap)
+{
+    return v27_swap_pack_common(out, size, swap, false);
+}
+
+int asi_dcp_v27_3_swap_pack(void *out, size_t size,
+                           const struct asi_dcp_v27_swap *swap)
+{
+    return v27_swap_pack_common(out, size, swap, true);
 }
 
 int asi_dcp_v27_start_pack(void *out, size_t size, uint32_t swap_id,
@@ -293,7 +322,7 @@ static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface
      * so A=0 pixels scan out cleanly; straight-alpha cursor planes set
      * straight_alpha=1 so DCP blends anti-aliased edges by coverage without
      * additive halos. */
-    p[2] = s->straight_alpha ? 0u : 1u; /* is_premultiplied */
+    p[2] = (uint8_t)(s->straight_alpha ? 0u : 1u); /* is_premultiplied */
     put32(p + 3, 1);          /* plane_cnt */
     put32(p + 7, 1);          /* plane_cnt2 */
     put32(p + 11, fourcc);    /* format */
@@ -351,9 +380,10 @@ static uint64_t v27_binary64_ratio(uint64_t num, uint64_t den)
            (mantissa & ((UINT64_C(1) << 52) - 1u));
 }
 
-static void v27_backlight_write(uint8_t *p, uint32_t nits, uint32_t max_nits,
-                                uint32_t edr_headroom_x1000,
-                                uint32_t edr_peak_nits)
+static void v27_backlight_write_at(uint8_t *p, size_t bl_shift, uint32_t nits,
+                                   uint32_t max_nits,
+                                   uint32_t edr_headroom_x1000,
+                                   uint32_t edr_peak_nits)
 {
     uint32_t hm = edr_headroom_x1000 > 1000u ? edr_headroom_x1000 : 1000u;
     uint32_t peak = edr_peak_nits > max_nits ? edr_peak_nits : max_nits;
@@ -368,27 +398,32 @@ static void v27_backlight_write(uint8_t *p, uint32_t nits, uint32_t max_nits,
     if (hm > 1000u && bri * 13u > 4000u)
         limit = v27_binary64_ratio(bri * 13u, 10u);
 
-    put64(p + 0x36eu, ceiling);
-    put64(p + 0x376u, limit);
-    put32(p + 0x354u, 1);
-    p[0x358u] = 1;
-    p[0x359u] = 1;
-    p[0x35au] = 1;
-    v27_put16(p + 0x35cu, 1);
-    put64(p + 0x35eu, v27_binary64_ratio(bri, 1u));
-    put64(p + 0x37eu, v27_binary64_ratio(1000u, hm));
-    put64(p + 0x3e6u, v27_binary64_ratio(hm, 1000u));
+    put64(p + 0x36eu + bl_shift, ceiling);
+    put64(p + 0x376u + bl_shift, limit);
+    put32(p + 0x354u + bl_shift, 1);
+    p[0x358u + bl_shift] = 1;
+    p[0x359u + bl_shift] = 1;
+    p[0x35au + bl_shift] = 1;
+    v27_put16(p + 0x35cu + bl_shift, 1);
+    put64(p + 0x35eu + bl_shift, v27_binary64_ratio(bri, 1u));
+    put64(p + 0x37eu + bl_shift, v27_binary64_ratio(1000u, hm));
+    put64(p + 0x3e6u + bl_shift, v27_binary64_ratio(hm, 1000u));
 }
 
-int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
-                               const struct asi_dcp_h17g_swap *swap)
+static int v27_swap_pack_h17g_common(void *out, size_t size,
+                                     const struct asi_dcp_h17g_swap *swap,
+                                     bool v27_3)
 {
     uint8_t *p = out;
     const uint64_t dma_limit = UINT64_C(1) << 42;
+    const size_t wire_size = v27_3 ? ASI_DCP_V27_3_SWAP_SIZE : ASI_DCP_V27_SWAP_SIZE;
+    const size_t s_hdr = v27_3 ? 0x40u : 0u;
+    const size_t s_bl = v27_3 ? 0x60u : 0u;
+    const size_t s_tail = v27_3 ? 0x150u : 0u;
 
     if (!out || !swap)
         return ASI_DCP_V27_ERR_ARGUMENT;
-    if (size < ASI_DCP_V27_SWAP_SIZE)
+    if (size < wire_size)
         return ASI_DCP_V27_ERR_SIZE;
     if (swap->enabled & ~(ASI_DCP_V27_BACKGROUND | UINT32_C(15)))
         return ASI_DCP_V27_ERR_RANGE;
@@ -417,65 +452,99 @@ int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
             s->src.width == 0 || s->src.height == 0 ||
             s->dst.width == 0 || s->dst.height == 0 ||
             (uint64_t)s->src.x + s->src.width > s->surface.width ||
-            (uint64_t)s->src.y + s->src.height > s->surface.height)
+            (uint64_t)s->src.y + s->src.height > s->surface.height ||
+            (uint64_t)s->src.width > (uint64_t)s->dst.width * 2u ||
+            (uint64_t)s->dst.width > (uint64_t)s->src.width * 4u ||
+            (uint64_t)s->src.height > (uint64_t)s->dst.height * 2u ||
+            (uint64_t)s->dst.height > (uint64_t)s->src.height * 4u)
             return ASI_DCP_V27_ERR_RANGE;
     }
 
-    memset(p, 0, ASI_DCP_V27_SWAP_SIZE);
+    memset(p, 0, wire_size);
     if (swap->timestamp) {
         put64(p, swap->timestamp);
         put64(p + 8, swap->previous_submit_timestamp ?
               swap->previous_submit_timestamp : swap->timestamp);
         put64(p + 48, swap->timestamp);
     }
-    put32(p + 0x98, swap->swap_id);
-    put32(p + 0x14c, swap->enabled);
-    put32(p + 0x150, swap->enabled);
-    put32(p + 0x154, swap->background);
+    put32(p + 0x98u + s_hdr, swap->swap_id);
+    put32(p + 0x14cu + s_hdr, swap->enabled);
+    put32(p + 0x150u + s_hdr, swap->enabled);
+    put32(p + 0x154u + s_hdr, swap->background);
     if (swap->brightness_update)
-        v27_backlight_write(p, swap->brightness_nits, swap->brightness_max_nits,
-                            swap->edr_headroom_x1000, swap->edr_peak_nits);
+        v27_backlight_write_at(p, s_bl, swap->brightness_nits,
+                               swap->brightness_max_nits,
+                               swap->edr_headroom_x1000, swap->edr_peak_nits);
     for (unsigned int i = 0; i < 4; ++i) {
         const struct asi_dcp_h17g_plane *s = &swap->planes[i];
-        p[0xfeb + i] = (uint8_t)!s->present;
+        p[0xfebu + s_tail + i] = (uint8_t)!s->present;
         if (!s->present)
             continue;
-        put32(p + 0xac + 16u * i, s->src.x);
-        put32(p + 0xac + 16u * i + 4u, s->src.y);
-        put32(p + 0xac + 16u * i + 8u, s->src.width);
-        put32(p + 0xac + 16u * i + 12u, s->src.height);
-        put32(p + 0x10c + 16u * i, s->dst.x);
-        put32(p + 0x10c + 16u * i + 4u, s->dst.y);
-        put32(p + 0x10c + 16u * i + 8u, s->dst.width);
-        put32(p + 0x10c + 16u * i + 12u, s->dst.height);
-        v27_h17g_surface_write(p + 0x6e0 + ASI_DCP_V27_SURFACE_SIZE * i,
+        put32(p + 0xacu + s_hdr + 16u * i, s->src.x);
+        put32(p + 0xacu + s_hdr + 16u * i + 4u, s->src.y);
+        put32(p + 0xacu + s_hdr + 16u * i + 8u, s->src.width);
+        put32(p + 0xacu + s_hdr + 16u * i + 12u, s->src.height);
+        put32(p + 0x10cu + s_hdr + 16u * i, s->dst.x);
+        put32(p + 0x10cu + s_hdr + 16u * i + 4u, s->dst.y);
+        put32(p + 0x10cu + s_hdr + 16u * i + 8u, s->dst.width);
+        put32(p + 0x10cu + s_hdr + 16u * i + 12u, s->dst.height);
+        v27_h17g_surface_write(p + 0x6e0u + s_tail + ASI_DCP_V27_SURFACE_SIZE * i,
                                &s->surface);
-        put64(p + 0xf90 + 8u * i, s->surface.iova);
+        put64(p + 0xf90u + s_tail + 8u * i, s->surface.iova);
     }
-    put32(p + 0xfe2, (uint32_t)swap->clear);
-    p[0xff0] = 1; /* unkU32Ptr_null */
-    p[0xff1] = 1; /* unkU32out_null */
+    put32(p + 0xfe2u + s_tail, (uint32_t)swap->clear);
+    p[0xff0u + s_tail] = 1; /* unkU32Ptr_null */
+    p[0xff1u + s_tail] = 1; /* unkU32out_null */
+    return ASI_DCP_V27_OK;
+}
+
+int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
+                               const struct asi_dcp_h17g_swap *swap)
+{
+    return v27_swap_pack_h17g_common(out, size, swap, false);
+}
+
+int asi_dcp_v27_3_swap_pack_h17g(void *out, size_t size,
+                                 const struct asi_dcp_h17g_swap *swap)
+{
+    return v27_swap_pack_h17g_common(out, size, swap, true);
+}
+
+static int v27_blank_pack_common(void *out, size_t size, uint32_t swap_id,
+                                 uint32_t max_nits, bool v27_3)
+{
+    uint8_t *p = out;
+    const size_t wire_size = v27_3 ? ASI_DCP_V27_3_SWAP_SIZE : ASI_DCP_V27_SWAP_SIZE;
+    const size_t s_hdr = v27_3 ? 0x40u : 0u;
+    const size_t s_bl = v27_3 ? 0x60u : 0u;
+    const size_t s_tail = v27_3 ? 0x150u : 0u;
+
+    if (!out)
+        return ASI_DCP_V27_ERR_ARGUMENT;
+    if (size < wire_size)
+        return ASI_DCP_V27_ERR_SIZE;
+    if (max_nits == 0 || max_nits > ASI_DCP_H17G_MAX_NITS)
+        return ASI_DCP_V27_ERR_RANGE;
+    memset(p, 0, wire_size);
+    put32(p + 0x98u + s_hdr, swap_id);
+    put32(p + 0x14cu + s_hdr, ASI_DCP_V27_BACKGROUND | 0x7u);
+    put32(p + 0x150u + s_hdr, ASI_DCP_V27_BACKGROUND | 0x7u);
+    put32(p + 0x154u + s_hdr, 0);
+    v27_backlight_write_at(p, s_bl, 0, max_nits, 0, 0);
+    memset(p + 0xfebu + s_tail, 1, 4); /* all surf_null = 1 */
+    p[0xff0u + s_tail] = 1;
+    p[0xff1u + s_tail] = 1;
     return ASI_DCP_V27_OK;
 }
 
 int asi_dcp_v27_blank_pack(void *out, size_t size, uint32_t swap_id,
                            uint32_t max_nits)
 {
-    uint8_t *p = out;
-    if (!out)
-        return ASI_DCP_V27_ERR_ARGUMENT;
-    if (size < ASI_DCP_V27_SWAP_SIZE)
-        return ASI_DCP_V27_ERR_SIZE;
-    if (max_nits == 0 || max_nits > ASI_DCP_H17G_MAX_NITS)
-        return ASI_DCP_V27_ERR_RANGE;
-    memset(p, 0, ASI_DCP_V27_SWAP_SIZE);
-    put32(p + 0x98, swap_id);
-    put32(p + 0x14c, ASI_DCP_V27_BACKGROUND | 0x7u);
-    put32(p + 0x150, ASI_DCP_V27_BACKGROUND | 0x7u);
-    put32(p + 0x154, 0);
-    v27_backlight_write(p, 0, max_nits, 0, 0);
-    memset(p + 0xfeb, 1, 4); /* all surf_null = 1 */
-    p[0xff0] = 1;
-    p[0xff1] = 1;
-    return ASI_DCP_V27_OK;
+    return v27_blank_pack_common(out, size, swap_id, max_nits, false);
+}
+
+int asi_dcp_v27_3_blank_pack(void *out, size_t size, uint32_t swap_id,
+                             uint32_t max_nits)
+{
+    return v27_blank_pack_common(out, size, swap_id, max_nits, true);
 }

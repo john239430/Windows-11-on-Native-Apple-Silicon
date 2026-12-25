@@ -43,6 +43,11 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device);
 #define NTASI_ISP_T8142_CAPMETA_STRIDE    0x2c000u
 #define NTASI_ISP_T8142_SENSOR_IMX958     0x958u
 #define NTASI_ISP_T8142_CONFIG_INDEX      8u
+#define NTASI_ISP_T8142_MLVNR_CONFIG_INDEX 7u
+#define NTASI_ISP_T8142_BASE_INPUT_W      1520u
+#define NTASI_ISP_T8142_BASE_INPUT_H      1440u
+#define T8142_PEER_DOORBELL_PA            0x4a1668000ULL
+#define T8142_PEER_DOORBELL_VAL           0x10u
 
 static __forceinline ULONGLONG T8142FwIova(_In_ ULONGLONG Raw)
 {
@@ -61,22 +66,30 @@ static VOID T8142SetfileFixup(_Inout_updates_bytes_(Len) uint8_t *Buf, _In_ ULON
 
 
 /*
- * Optional IMX958 ISP calibration setfile extracted from the user's own macOS
- * installation (not redistributed in source control). Search order prefers
- * Aurora's canonical staged vendorfw tree before manual fallback paths:
- *   1. C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat
- *   2. C:\Windows\System32\drivers\apple\isp_2224_01XX.dat
- *   3. C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin
+ * IMX958 module tuning (setfile) from the user's own macOS installation (not
+ * redistributed in source control). Search order prefers J815's 2226_02 tuning
+ * before the 2224_01 fallback:
+ *   1. C:\Windows\System32\drivers\aurora-firmware\apple\isp_2226_02XX.dat
+ *   2. C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat
+ *   3. C:\Windows\System32\drivers\apple\isp_2224_01XX.dat
+ *   4. C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin
  *
- * Raw aurora-installer/macOS setfiles (magic 0x22240106 BE) receive the
- * idempotent clean-room H17 lens-shading stride fixup in-driver before
- * CH_SET_FILE_LOAD.
+ * Raw 2224 files (magic 0x22240106 BE) receive the idempotent clean-room H17
+ * lens-shading stride fixup in-driver before CH_SET_FILE_LOAD; 2226 files are
+ * already in H17 form and pass through unchanged.
  */
-static const PCWSTR g_T8142Imx958SetfilePaths[3] = {
+static const PCWSTR g_T8142Imx958SetfilePaths[4] = {
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2226_02XX.dat",
     L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2224_01XX.dat",
     L"\\SystemRoot\\System32\\drivers\\apple\\isp_2224_01XX.dat",
     L"\\SystemRoot\\System32\\drivers\\apple-isp-imx958-setfile.bin",
 };
+
+/*
+ * Image circle of the J813/J815 ultra-wide lens, per mille of the binned input
+ * width about its centre (matching Linux t8142-j813-isp.dtsi apple,lens-circle = <470>).
+ */
+#define NTASI_ISP_T8142_LENS_CIRCLE 470u
 
 
 /* ----------------------------------------------------- Hardware Definitions */
@@ -667,12 +680,10 @@ static NTSTATUS T8142ResetAndStage1(_Inout_ PNTASI_ISP_DEVICE Device)
         return st;
 
     /* 3. Raise remaining 7 T8142 ISP PMGR domains in parent-first order */
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_T8142SubDomains); ++i) {
-        st = AppleIspDirectPmgrSet("T8142", s->Pmgr, g_T8142SubDomains[i], NTASI_ISP_PMGR_PS_ACTIVE);
-        if (!NT_SUCCESS(st))
-            return st;
-    }
-    s->PmgrSubUp = TRUE;
+    st = AppleIspDirectSubDomainsUp(Device, "T8142", s->Pmgr, g_T8142SubDomains,
+                                    RTL_NUMBER_OF(g_T8142SubDomains));
+    if (!NT_SUCCESS(st))
+        return st;
     AppleIspAdvancePhase(Device, NtasiIspPhasePowerDomainsUp);
 
     /* Re-apply DAPF after power-up (t8142 apple,restore-on-power-up) */
@@ -946,6 +957,9 @@ static NTSTATUS T8142StartAndIdentify(_Inout_ PNTASI_ISP_DEVICE Device)
 
     AppleIspAdvancePhase(Device, NtasiIspPhaseCommandChannelLive);
 
+    /* 4b. Attach ANE peer endpoint (MLVNR) after START, before channel commands. */
+    AppleIspAneAttach(Device);
+
     /* 5. CONFIG_GET */
     len = ntasi_isp_cmd_config_get(blk, spc);
     st = AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
@@ -970,6 +984,26 @@ static NTSTATUS T8142StartAndIdentify(_Inout_ PNTASI_ISP_DEVICE Device)
 
     Device->Telemetry.SensorVersion = info.version;
     Device->Telemetry.PresetCount = info.num_presets;
+
+    /* 7. Cache MLVNR full-resolution sensor config (preset 7) geometry if present. */
+    Device->Direct.MlvnrInputW = 0u;
+    Device->Direct.MlvnrInputH = 0u;
+    if (info.num_presets > NTASI_ISP_T8142_MLVNR_CONFIG_INDEX) {
+        len = ntasi_isp_cmd_ch_camera_config_get_h17(
+            blk, spc, 0u, NTASI_ISP_T8142_MLVNR_CONFIG_INDEX);
+        if (len != 0u &&
+            NT_SUCCESS(AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len))) {
+            struct ntasi_isp_camera_config_result mlCfg;
+            if (ntasi_isp_cmd_ch_camera_config_decode_h17(
+                    blk, len, 0u, NTASI_ISP_T8142_MLVNR_CONFIG_INDEX, &mlCfg)) {
+                Device->Direct.MlvnrInputW = mlCfg.out_width;
+                Device->Direct.MlvnrInputH = mlCfg.out_height;
+                NTASI_ISP_INFO("T8142 MLVNR config %u geometry %ux%u",
+                               NTASI_ISP_T8142_MLVNR_CONFIG_INDEX,
+                               mlCfg.out_width, mlCfg.out_height);
+            }
+        }
+    }
 
     NTASI_ISP_INFO("T8142 sensor version=0x%04lx presets=%lu sn='%s'",
                    info.version, info.num_presets, info.module_sn);
@@ -1037,32 +1071,61 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
      * after any command timeout so repeated open/close cycles never exhaust the
      * pool or hit CImageFlowH17.cpp hithOutputBuffer != 0.
      */
-    if (Device->SharedSurfaceCount > 120u || Device->Telemetry.CommandTimeouts > 0u) {
-        PKSPIN savedPin = Device->CapturePin;
-        KIRQL irql;
-        AppleIspT8142Teardown(Device);
-        KeAcquireSpinLock(&Device->StateLock, &irql);
-        Device->CapturePin = savedPin;
-        KeReleaseSpinLock(&Device->StateLock, irql);
-        Device->Telemetry.Phase = (ULONG)NtasiIspPhaseResourcesMapped;
-        Device->Telemetry.FailureStatus = STATUS_SUCCESS;
-        Device->Telemetry.CommandTimeouts = 0u;
-        st = AppleIspT8142Bring(Device);
+    if (Device->Direct.NeedColdRestart ||
+        Device->SharedSurfaceCount > 180u ||
+        Device->Telemetry.CommandTimeouts > 0u) {
+        st = AppleIspDirectColdRestart(Device);
         if (!NT_SUCCESS(st))
             return st;
+    } else if (!Device->Direct.AneSet && !Device->Direct.AneFailed &&
+               !Device->Direct.MlvnrDisabled && !Device->Direct.ChannelConfigured &&
+               Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive) {
+        /*
+         * Windows PnP may start AppleIsp before AppleAne registers its peer
+         * callback. Retry attaching once before the first channel configure.
+         */
+        AppleIspAneAttach(Device);
     }
 
     blk = Device->CommandBlock;
     spc = (size_t)Device->Layout.cmd_space;
 
-    /* Select IMX958 config 8 (1520x1440) crop matching aspect ratio (t8142-j813-isp.dtsi) */
+    /* Select IMX958 config 8 (1520x1440) or config 7 (MLVNR 3040x2880) crop. */
     ULONG cropX, cropY, cropW, cropH;
+    ULONG cfgIndex = NTASI_ISP_T8142_CONFIG_INDEX;
+    BOOLEAN useMlvnr = AppleIspAneMlvnrUsable(Device);
     if ((ULONGLONG)mode->output_width * 9ULL == (ULONGLONG)mode->output_height * 16ULL) {
         /* 16:9 (1280x720, 1920x1080) -> preset0 / preset3 */
         cropX = 0u;  cropY = 292u; cropW = 1520u; cropH = 856u;
     } else {
         /* 4:3 (1920x1440, 1280x960, 640x480) -> preset1 */
         cropX = 40u; cropY = 180u; cropW = 1440u; cropH = 1080u;
+    }
+    {
+        uint32_t fx = cropX, fy = cropY, fw = cropW, fh = cropH;
+        if (ntasi_isp_crop_fit_circle(NTASI_ISP_T8142_BASE_INPUT_W,
+                                      NTASI_ISP_T8142_BASE_INPUT_H,
+                                      NTASI_ISP_T8142_LENS_CIRCLE,
+                                      &fx, &fy, &fw, &fh)) {
+            cropX = fx; cropY = fy; cropW = fw; cropH = fh;
+        }
+    }
+    if (useMlvnr) {
+        uint32_t mlX = 0u, mlY = 0u, mlW = 0u, mlH = 0u;
+        if (ntasi_isp_mlvnr_scale_crop(NTASI_ISP_T8142_BASE_INPUT_W,
+                                       NTASI_ISP_T8142_BASE_INPUT_H,
+                                       Device->Direct.MlvnrInputW,
+                                       Device->Direct.MlvnrInputH,
+                                       cropX, cropY, cropW, cropH,
+                                       &mlX, &mlY, &mlW, &mlH)) {
+            cfgIndex = NTASI_ISP_T8142_MLVNR_CONFIG_INDEX;
+            cropX = mlX;
+            cropY = mlY;
+            cropW = mlW;
+            cropH = mlH;
+        } else {
+            useMlvnr = FALSE;
+        }
     }
 
     /* 1. FLICKER_SENSOR_SET(0) (INOUT 0xc on H17 NV12) */
@@ -1076,6 +1139,11 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
         ULONG setfileSize = 0u;
         st = AppleIspDirectReadSetfileFromDisk(Device, g_T8142Imx958SetfilePaths, RTL_NUMBER_OF(g_T8142Imx958SetfilePaths), T8142SetfileValidate, T8142SetfileFixup, &setfileSize);
         if (NT_SUCCESS(st) && setfileSize >= NTASI_ISP_SETFILE_MIN_SIZE) {
+            /* Load the section chain, not the page padding after it (as Linux). */
+            uint32_t chainEnd = ntasi_isp_setfile_chain_end(
+                (const uint8_t *)Device->DataSurface.Virtual, setfileSize);
+            if (chainEnd >= NTASI_ISP_SETFILE_MIN_SIZE && chainEnd < setfileSize)
+                setfileSize = chainEnd;
             __dsb(_ARM64_BARRIER_SY);
             RtlZeroMemory(blk, 0x18u);
             AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_SET_FILE_LOAD));
@@ -1113,11 +1181,11 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!NT_SUCCESS(st))
         return st;
 
-    /* 6. CAMERA_CONFIG_SELECT(8) (IMX958 binned 1520x1440) */
+    /* 6. CAMERA_CONFIG_SELECT (config 7 with MLVNR, config 8 without) */
     RtlZeroMemory(blk, 0x10u);
     AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_CAMERA_CONFIG_SELECT));
     AppleIspPut32(blk + 0x08u, 0u);
-    AppleIspPut32(blk + 0x0cu, NTASI_ISP_T8142_CONFIG_INDEX);
+    AppleIspPut32(blk + 0x0cu, cfgIndex);
     st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
     if (!NT_SUCCESS(st))
         return st;
@@ -1295,6 +1363,32 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!NT_SUCCESS(st))
         return st;
 
+    /* 14. MLVNR mode + sharpness (Linux isp_ch_configure_mlvnr) */
+    if (useMlvnr) {
+        len = ntasi_isp_cmd_apple_ch_mlvnr_mode_config_set(
+            blk, spc, 0u, 2u, 0u, 0u, NTASI_ISP_FRAME_RATE_FPS_MAX, 0u);
+        st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
+        if (!NT_SUCCESS(st))
+            return st;
+        len = ntasi_isp_cmd_ch_sharpness_set(blk, spc, 0u, NTASI_ISP_MLVNR_SHARPNESS);
+        st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
+        if (!NT_SUCCESS(st))
+            return st;
+    } else if (AppleIspAneMlvnrUsable(Device)) {
+        len = ntasi_isp_cmd_apple_ch_mlvnr_mode_config_set(
+            blk, spc, 0u, 0u, 0u, 0u, 0u, 0u);
+        st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
+        if (!NT_SUCCESS(st))
+            return st;
+        len = ntasi_isp_cmd_ch_sharpness_set(blk, spc, 0u, NTASI_ISP_DEFAULT_SHARPNESS);
+        st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
+        if (!NT_SUCCESS(st))
+            return st;
+    } else if (Device->Direct.AneFailed) {
+        len = ntasi_isp_cmd_ch_sharpness_set(blk, spc, 0u, NTASI_ISP_DEFAULT_SHARPNESS);
+        (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
+    }
+
     Device->ActiveModeIndex = ModeIndex;
     AppleIspAdvancePhase(Device, NtasiIspPhaseCaptureConfigured);
     return STATUS_SUCCESS;
@@ -1307,11 +1401,18 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
+    if (Device->Telemetry.CommandTimeouts > 0u)
+        AppleIspAneFirmwareFailed(Device);
+
     if (Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive &&
-        Device->CommandBlock && s->Gpio) {
+        Device->Telemetry.CommandTimeouts == 0u &&
+        Device->CommandBlock && s->Gpio && s->PmgrSubUp) {
+        /* Guard #1: unset ISP's ANE endpoint while firmware is still alive. */
+        AppleIspAneUnset(Device);
+
         size_t len = ntasi_isp_cmd_stop(Device->CommandBlock, (size_t)Device->Layout.cmd_space, 0u);
         if (len)
-            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
+            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
 
         /* POWER_DOWN is posted (CISP_POST_INOUT) and answered in GPIO[0] == 0x8042006 */
         AppleIspWr32(s->Gpio, 0u, NTASI_ISP_FW_MAGIC_REQUEST);
@@ -1324,19 +1425,22 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
             AppleIspDirectWriteMsg(Device, mut, mut->cursor, &req);
             AppleIspDirectRingDoorbell(Device, mut);
         }
-        (VOID)AppleIspDirectPollGpio("T8142", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
+        (VOID)AppleIspDirectPollGpio("T8142", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 500u);
     }
 
-    if (s->Mbox) {
+    /*
+     * The mailbox, GPIO and coprocessor sit in the sub-domains.  Bring-up can
+     * stop before it raised them, and then there is no firmware to quiet.
+     */
+    if (s->PmgrSubUp) {
         AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE,  0u);
         AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE1, 0u);
         AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE2, 0u);
         AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ROUTE,   0u);
-    }
-    if (s->Gpio)
         AppleIspWr32(s->Gpio, 4u, NTASI_ISP_FW_MARKER_IRQ_TEARDOWN);
+    }
 
-    if (s->CoprocStarted && s->Coproc) {
+    if (s->CoprocStarted && s->PmgrSubUp) {
         for (ULONG i = 0; i < 200u; ++i) {
             if ((AppleIspRd32(s->Coproc, T8142_COPROC_STATUS) & T8142_COPROC_IN_WFI) != 0u)
                 break;
@@ -1349,14 +1453,18 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
                 break;
             AppleIspDelayMs(1);
         }
-        s->CoprocStarted = FALSE;
     }
+    s->CoprocStarted = FALSE;
 
-    if (s->PmgrSubUp && s->Pmgr) {
-        for (ULONG i = RTL_NUMBER_OF(g_T8142SubDomains); i > 0u; --i)
-            (VOID)AppleIspDirectPmgrSet("T8142", s->Pmgr, g_T8142SubDomains[i - 1u], NTASI_ISP_PMGR_PS_PWRGATE);
-        s->PmgrSubUp = FALSE;
-    }
+    /*
+     * Guard #1: detach ANE peer endpoint after ISP STOP/POWER_DOWN/quiesce and
+     * BEFORE gating ISP power domains or freeing SharedSurface[] so ANE never
+     * rings a gated doorbell and PutSurface drops every refcount before free.
+     */
+    AppleIspAneDetach(Device);
+
+    AppleIspDirectSubDomainsDown(Device, "T8142", s->Pmgr, g_T8142SubDomains,
+                                 RTL_NUMBER_OF(g_T8142SubDomains));
 
     /* Release stream, shared, and boot surfaces while DART/isp_sys still valid */
     AppleIspDirectStreamRelease(Device);
@@ -1391,7 +1499,6 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
     .Name                    = "T8142",
     .ChipId                  = 0x8142u,
-    .AdtMapBytes             = APPLE_ADT_MAP_BYTES_DEFAULT,
     .DefaultPlatformId       = NTASI_ISP_T8142_PLATFORM_ID,
     .FwIovaMask              = NTASI_ISP_T8142_FW_IOVA_MASK,
     .CoprocStatusOff         = T8142_COPROC_STATUS,
@@ -1406,7 +1513,8 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
     .CapMetaStride           = NTASI_ISP_T8142_CAPMETA_STRIDE,
     .HasCapMeta              = TRUE,
     .DeferFramesUntilStart   = TRUE,
-    .RequirePmgrSubUpForMbox = FALSE,
+    .PeerDoorbell            = T8142_PEER_DOORBELL_PA,
+    .PeerDoorbellValue       = T8142_PEER_DOORBELL_VAL,
     .Detect                  = AppleIspT8142Detect,
     .MapResources            = AppleIspT8142MapResources,
     .UnmapResources          = AppleIspT8142UnmapResources,

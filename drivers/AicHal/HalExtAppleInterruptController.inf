@@ -8,7 +8,7 @@ Signature="$WINDOWS NT$"
 Class=Computer
 ClassGuid={4d36e966-e325-11ce-bfc1-08002be10318}
 Provider=%NTASI%
-DriverVer=08/23/2026,1.0.0.7
+DriverVer=12/15/2026,1.0.0.9
 CatalogFile=HalExtAppleInterruptController.cat
 PnpLockdown=1
 

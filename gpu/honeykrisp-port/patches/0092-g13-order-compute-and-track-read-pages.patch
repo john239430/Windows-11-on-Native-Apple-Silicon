@@ -1,0 +1,195 @@
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -68,6 +68,23 @@
+                                  uint32_t *count, uint32_t capacity,
+                                  uint64_t gpu_va, uint64_t length)
+ {
++   return agx_d3dkmt_read_range_add_counted(layout, ranges, count, capacity,
++                                             gpu_va, length, NULL);
++}
++
++static uint64_t
++read_range_pages(uint64_t start, uint64_t end)
++{
++   return ((end - 1u) >> 14) - (start >> 14) + 1u;
++}
++
++int
++agx_d3dkmt_read_range_add_counted(const struct agxw_va_layout *layout,
++                                 struct agxw_submit_read_range *ranges,
++                                 uint32_t *count, uint32_t capacity,
++                                 uint64_t gpu_va, uint64_t length,
++                                  uint64_t *pages)
++{
+    uint64_t new_end;
+    uint32_t first = 0;
+ 
+@@ -77,11 +94,15 @@
+       return AGX_D3DKMT_ERR_INVAL;
+    new_end = gpu_va + length;
+ 
+-   while (first < *count) {
+-      uint64_t end = ranges[first].gpu_va + ranges[first].length;
+-      if (end >= gpu_va)
+-         break;
+-      first++;
++   /* The input is sorted and coalesced. Find the first overlapping or
++    * touching interval by its exclusive end, including left adjacency. */
++   uint32_t high = *count;
++   while (first < high) {
++      uint32_t mid = first + (high - first) / 2u;
++      if (ranges[mid].gpu_va + ranges[mid].length < gpu_va)
++         first = mid + 1u;
++      else
++         high = mid;
+    }
+ 
+    if (first == *count || new_end < ranges[first].gpu_va) {
+@@ -91,6 +112,8 @@
+               (size_t)(*count - first) * sizeof(*ranges));
+       ranges[first] = (struct agxw_submit_read_range){gpu_va, length};
+       (*count)++;
++      if (pages)
++         *pages += read_range_pages(gpu_va, new_end);
+       return AGX_D3DKMT_OK;
+    }
+ 
+@@ -108,6 +131,12 @@
+       if (end > merged_end)
+          merged_end = end;
+       last++;
++   }
++   if (pages) {
++      for (uint32_t i = first; i < last; i++)
++         *pages -= read_range_pages(ranges[i].gpu_va,
++                                    ranges[i].gpu_va + ranges[i].length);
++      *pages += read_range_pages(merged_start, merged_end);
+    }
+    ranges[first].gpu_va = merged_start;
+    ranges[first].length = merged_end - merged_start;
+--- a/src/asahi/lib/agx_d3dkmt_core.h
++++ b/src/asahi/lib/agx_d3dkmt_core.h
+@@ -567,6 +567,15 @@
+                                      struct agxw_submit_read_range *ranges,
+                                      uint32_t *count, uint32_t capacity,
+                                      uint64_t gpu_va, uint64_t length);
++
++/* Optional pages is the exact sum of 16 KiB page spans across the input
++ * ranges. On success it describes the new vector, including merged spans.
++ * Rejected inserts leave both the vector and the sum unchanged. */
++int agx_d3dkmt_read_range_add_counted(const struct agxw_va_layout *layout,
++                                 struct agxw_submit_read_range *ranges,
++                                 uint32_t *count, uint32_t capacity,
++                                 uint64_t gpu_va, uint64_t length,
++                                  uint64_t *pages);
+ 
+ /* Which BOs a submit's read list names. Version 3 (and every kernel without
+  * the primary-write contract): the staging DMA BO, every CPU-mapped BO and
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -2111,6 +2111,7 @@
+ d3dkmt_try_add_nonprimary_read(const struct agxw_va_layout *layout,
+                                struct agxw_submit_read_range *ranges,
+                                uint32_t *count, uint64_t *read_pages,
++                               uint64_t *exact_pages,
+                                uint64_t gpu_va, uint64_t length)
+ {
+    if (length == 0 || gpu_va > UINT64_MAX - length ||
+@@ -2120,14 +2121,14 @@
+       ((gpu_va + length - 1u) >> 14) - (gpu_va >> 14) + 1u;
+    if (*read_pages + rpages > AGXW_MAX_PRIMARY_WRITE_PAGES)
+       return false;
+-   const uint64_t before_pages = *read_pages;
+-   if (agx_d3dkmt_read_range_add_layout(
++   if (agx_d3dkmt_read_range_add_counted(
+           layout, ranges, count, AGXW_MAX_READ_RANGES_PER_SUBMIT,
+-          gpu_va, length) != AGX_D3DKMT_OK)
++          gpu_va, length, exact_pages) != AGX_D3DKMT_OK)
+       return false;
+-   *read_pages = d3dkmt_v6_pages(ranges, *count);
+-   if (*read_pages < before_pages)
+-      *read_pages = before_pages;
++   /* Bridging disjoint spans on one page can shrink the exact sum.
++    * Preserve the existing conservative admission high water. */
++   if (*exact_pages > *read_pages)
++      *read_pages = *exact_pages;
+    return true;
+ }
+ 
+@@ -2544,10 +2545,11 @@
+        * leased for fragmented private/shared BOs without ever failing a submit
+        * due to non-primary ranges. */
+       uint64_t read_pages = d3dkmt_v6_pages(ranges, count);
++      uint64_t exact_pages = read_pages;
+       if (primary_reads && primary_reads->observed) {
+          for (uint32_t i = 0; i < cpu_read_count; i++) {
+             if (d3dkmt_try_add_nonprimary_read(
+-                   &ws->policy.layout, ranges, &count, &read_pages,
++                   &ws->policy.layout, ranges, &count, &read_pages, &exact_pages,
+                    cpu_reads[i].address, cpu_reads[i].size))
+                named++;
+          }
+@@ -2582,7 +2584,7 @@
+                      }
+                   }
+                   if (d3dkmt_try_add_nonprimary_read(
+-                         &ws->policy.layout, ranges, &count, &read_pages,
++                         &ws->policy.layout, ranges, &count, &read_pages, &exact_pages,
+                          rva, rlen)) {
+                      if (tracked && wb_syncs != NULL && wb_sync_count != NULL &&
+                          *wb_sync_count < wb_sync_cap) {
+@@ -2626,7 +2628,7 @@
+                      }
+                   }
+                   if (d3dkmt_try_add_nonprimary_read(
+-                         &ws->policy.layout, ranges, &count, &read_pages,
++                         &ws->policy.layout, ranges, &count, &read_pages, &exact_pages,
+                          rva, rlen)) {
+                      if (wb_tracked && wb_syncs != NULL &&
+                          wb_sync_count != NULL && *wb_sync_count < wb_sync_cap) {
+@@ -2979,13 +2981,13 @@
+    return hw;
+ }
+ 
+-/* G13 can consume both work queues and time out on TA while the previous
+- * fragment stamp is still pending. For an explicit prior-submit dependency,
++/* G13 can stall on a prior fragment or compute stamp while two packets
++ * are outstanding on the same queue. For an explicit prior dependency,
+  * order dispatch at the WDDM scheduler as well. Keep the firmware barrier
+  * intact. The previous staging slot is published only after a successful
+  * signal. fence_next already includes the packet being built here. */
+ static int
+-d3dkmt_order_prior_render(struct agx_device *dev, struct agx_d3dkmt_winsys *ws,
++d3dkmt_order_prior_submit(struct agx_device *dev, struct agx_d3dkmt_winsys *ws,
+                           struct agx_d3dkmt_ctx *ctx, const uint8_t *stream,
+                           uint32_t size)
+ {
+@@ -3003,7 +3005,9 @@
+       if (hdr.size > size - (uint32_t)sizeof(hdr))
+          break; /* malformed streams remain subject to KMD validation */
+       uint32_t bytes = (uint32_t)sizeof(hdr) + hdr.size;
+-      if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER && hdr.vdm_barrier == 0) {
++      if ((hdr.cmd_type == DRM_ASAHI_CMD_RENDER ||
++           hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) &&
++          (hdr.vdm_barrier == 0 || hdr.cdm_barrier == 0)) {
+          struct agx_kmt_waitsyncfromgpu wait = {
+             .hContext = ctx->hContext,
+             .ObjectCount = 1,
+@@ -3199,7 +3203,7 @@
+    if (d3dkmt_wait_pending_va(ws) != 0)
+       goto out;
+ 
+-   if (d3dkmt_order_prior_render(dev, ws, ctx, ctx->defer_cmdbuf,
++   if (d3dkmt_order_prior_submit(dev, ws, ctx, ctx->defer_cmdbuf,
+                                  cmdbuf_size) != 0)
+       goto out;
+ 
+@@ -4215,7 +4219,7 @@
+    if (d3dkmt_wait_pending_va(ws) != 0)
+       goto out;
+ 
+-   if (d3dkmt_order_prior_render(dev, ws, ctx,
++   if (d3dkmt_order_prior_submit(dev, ws, ctx,
+                                  (const uint8_t *)(uintptr_t)submit->cmdbuf,
+                                  submit->cmdbuf_size) != 0)
+       goto out;

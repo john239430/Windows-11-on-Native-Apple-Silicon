@@ -23,7 +23,9 @@ static void seal(struct agxw_backing_pool_v1 *header)
     header->header_crc32 = agxw_backing_pool_crc32(header, sizeof(*header));
 }
 
-static void make_valid(uint8_t page[0x4000])
+static void make_valid_identity(uint8_t page[0x4000], uint32_t chip_id,
+                                uint16_t gpu_generation,
+                                uint8_t gpu_variant)
 {
     struct agxw_backing_pool_v1 *header =
         (struct agxw_backing_pool_v1 *)page;
@@ -46,14 +48,19 @@ static void make_valid(uint8_t page[0x4000])
     header->physical_memory_top = UINT64_C(0x10400000000);
     header->page_shift = AGXW_BACKING_POOL_V1_PAGE_SHIFT;
     header->page_count = AGXW_BACKING_POOL_V1_PAGE_COUNT;
-    header->chip_id = UINT32_C(0x6020);
-    header->gpu_generation = 14u;
-    header->gpu_variant = (uint8_t)'S';
+    header->chip_id = chip_id;
+    header->gpu_generation = gpu_generation;
+    header->gpu_variant = gpu_variant;
     header->gpu_initdata_base = UINT64_C(0x103df800000);
     header->gpu_initdata_size = UINT64_C(0x800000);
     header->wireless_base = UINT64_C(0x103e0000000);
     header->wireless_size = UINT64_C(0x40000);
     seal(header);
+}
+
+static void make_valid(uint8_t page[0x4000])
+{
+    make_valid_identity(page, UINT32_C(0x6020), 14u, (uint8_t)'S');
 }
 
 int main(void)
@@ -80,6 +87,75 @@ int main(void)
     check(output.data_base == header->data_base &&
               output.page_count == 65536u,
           "validated output preserves native geometry");
+    check(agxw_backing_pool_v1_validate_supported(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) == AGXW_BACKING_POOL_OK,
+          "supported-identity entry point accepts J414s");
+
+    make_valid_identity(page, UINT32_C(0x6000), 13u, (uint8_t)'S');
+    header = (struct agxw_backing_pool_v1 *)page;
+    check(agxw_backing_pool_v1_validate_for_identity(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, UINT32_C(0x6000), 13u,
+              (uint8_t)'S', &output) == AGXW_BACKING_POOL_OK,
+          "T6000/G13 sealed v1 handoff accepted for its own identity");
+    check(agxw_backing_pool_v1_validate_supported(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) == AGXW_BACKING_POOL_OK,
+          "supported-identity entry point accepts T6000");
+
+    /* Exact Aura/Mu J316s producer geometry (aura ea1b169, mu c423e52). */
+    make_valid_identity(page, UINT32_C(0x6000), 13u, (uint8_t)'S');
+    header = (struct agxw_backing_pool_v1 *)page;
+    header->flags = UINT32_C(0x3f);
+    header->reservation_base = UINT64_C(0x1038fffc000);
+    header->data_base = header->reservation_base +
+                        AGXW_BACKING_POOL_V1_HEADER_SIZE;
+    header->original_guest_top = header->reservation_base +
+                                 header->reservation_size;
+    header->physical_memory_top = UINT64_C(0x10400000000);
+    header->gpu_initdata_base = UINT64_C(0x103ffbe0000);
+    header->gpu_initdata_size = UINT64_C(0x20000);
+    header->wireless_base = 0u;
+    header->wireless_size = 0u;
+    seal(header);
+    check(agxw_backing_pool_v1_validate_supported(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) == AGXW_BACKING_POOL_OK &&
+              output.chip_id == UINT32_C(0x6000) &&
+              output.gpu_generation == 13u &&
+              output.gpu_variant == (uint8_t)'S' &&
+              output.gpu_initdata_base == UINT64_C(0x103ffbe0000) &&
+              output.gpu_initdata_size == UINT64_C(0x20000),
+          "exact J316s Aura/Mu AGBP header accepted");
+    header->chip_id = UINT32_C(0x6001);
+    seal(header);
+    check(agxw_backing_pool_v1_validate_supported(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) ==
+              AGXW_BACKING_POOL_ERR_IDENTITY,
+          "supported-identity entry point rejects an unlisted SoC");
+    make_valid_identity(page, UINT32_C(0x6000), 13u, (uint8_t)'S');
+    header = (struct agxw_backing_pool_v1 *)page;
+    check(agxw_backing_pool_v1_validate_for_identity(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, UINT32_C(0x6020), 14u,
+              (uint8_t)'S', &output) ==
+              AGXW_BACKING_POOL_ERR_IDENTITY,
+          "T6000 handoff rejected for the J414s identity");
+    check(agxw_backing_pool_v1_validate(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) ==
+              AGXW_BACKING_POOL_ERR_IDENTITY,
+          "compatibility entry point keeps the J414s identity");
+    make_valid(page);
+    header = (struct agxw_backing_pool_v1 *)page;
+    check(agxw_backing_pool_v1_validate_for_identity(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, UINT32_C(0x6000), 13u,
+              (uint8_t)'S', &output) ==
+              AGXW_BACKING_POOL_ERR_IDENTITY,
+          "J414s handoff rejected for the T6000 identity");
 
     page[sizeof(*header)] = 1u;
     check(agxw_backing_pool_v1_validate(

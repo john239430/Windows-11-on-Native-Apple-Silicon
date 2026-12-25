@@ -17,7 +17,7 @@ _Static_assert((NTASI_DART_MSI_WINDOW_BASE >> 25) ==
 
 static int used_get(const uint8_t *used, size_t index)
 {
-    return (used[index / 8u] >> (index % 8u)) & 1u;
+    return (int)(((unsigned)used[index / 8u] >> (index % 8u)) & 1u);
 }
 
 static void used_set(uint8_t *used, size_t index, int value)
@@ -28,6 +28,14 @@ static void used_set(uint8_t *used, size_t index, int value)
         used[index / 8u] |= mask;
     else
         used[index / 8u] &= (uint8_t)~mask;
+}
+
+static int dart_tables_overlap(const uint64_t *a, const uint64_t *b)
+{
+    uintptr_t x = (uintptr_t)a;
+    uintptr_t y = (uintptr_t)b;
+
+    return (x > y ? x - y : y - x) < NTASI_DART_PAGE_SIZE;
 }
 
 int ntasi_dart_runtime_init(struct ntasi_dart_runtime *runtime,
@@ -42,10 +50,14 @@ int ntasi_dart_runtime_init(struct ntasi_dart_runtime *runtime,
 
     if (runtime == NULL || l1 == NULL || l2 == NULL || used == NULL)
         return NTASI_DART_RUNTIME_ERR_ARGUMENT;
-    if (l1 == l2 || l1_physical == l2_physical)
+    if (dart_tables_overlap(l1, l2) || l1_physical == l2_physical)
         return NTASI_DART_RUNTIME_ERR_ARGUMENT;
-    if ((((uintptr_t)l1 | (uintptr_t)l2 | l1_physical | l2_physical |
-          iova_base) &
+    /* Hardware DART tables require 16-KiB physical alignment, whereas Windows
+     * ARM64 uses 4-KiB OS pages so a physically 16-KiB-aligned offset inside a
+     * contiguous allocation can have a 4-KiB-aligned virtual address. */
+    if ((((uintptr_t)l1 | (uintptr_t)l2) & (sizeof(uint64_t) - 1u)) != 0)
+        return NTASI_DART_RUNTIME_ERR_ALIGN;
+    if (((l1_physical | l2_physical | iova_base) &
          (NTASI_DART_PAGE_SIZE - 1u)) != 0)
         return NTASI_DART_RUNTIME_ERR_ALIGN;
     if ((iova_base % NTASI_DART_L2_WINDOW_SIZE) != 0 ||
@@ -177,10 +189,11 @@ int ntasi_dart_runtime_install_msi_doorbell(
     if (runtime->msi_installed != 0 || runtime->msi_l2 != NULL ||
         runtime->l1[NTASI_DART_MSI_L1_INDEX] != 0)
         return NTASI_DART_RUNTIME_ERR_STATE;
-    if (msi_l2 == runtime->l1 || msi_l2 == runtime->l2)
+    if (dart_tables_overlap(msi_l2, runtime->l1) ||
+        dart_tables_overlap(msi_l2, runtime->l2))
         return NTASI_DART_RUNTIME_ERR_ARGUMENT;
-    if ((((uintptr_t)msi_l2 | msi_l2_physical) &
-         (NTASI_DART_PAGE_SIZE - 1u)) != 0)
+    if (((uintptr_t)msi_l2 & (sizeof(uint64_t) - 1u)) != 0 ||
+        (msi_l2_physical & (NTASI_DART_PAGE_SIZE - 1u)) != 0)
         return NTASI_DART_RUNTIME_ERR_ALIGN;
     if (msi_l2_physical == runtime->l1_physical ||
         msi_l2_physical == runtime->l2_physical)

@@ -169,7 +169,8 @@ int ntasi_aop_bootargs_patch(uint8_t *blob, size_t length,
     return NTASI_AOP_OK;
 }
 
-int ntasi_aop_bootargs_t6020_patches(struct ntasi_aop_bootarg_patch *out, size_t capacity)
+static int ntasi_aop_bootargs_soc_patches(struct ntasi_aop_bootarg_patch *out,
+                                         size_t capacity, uint64_t ec0p)
 {
     if (out == NULL)
         return NTASI_AOP_ERR_ARGUMENT;
@@ -177,7 +178,7 @@ int ntasi_aop_bootargs_t6020_patches(struct ntasi_aop_bootarg_patch *out, size_t
         return NTASI_AOP_ERR_CAPACITY;
 
     out[0].key = ntasi_aop_fourcc("EC0p");
-    out[0].value = NTASI_AOP_BOOTARG_EC0P_T6020;
+    out[0].value = ec0p;
     out[1].key = ntasi_aop_fourcc("nCal");
     out[1].value = NTASI_AOP_BOOTARG_NCAL_T6020;
     out[2].key = ntasi_aop_fourcc("alig");
@@ -185,6 +186,16 @@ int ntasi_aop_bootargs_t6020_patches(struct ntasi_aop_bootarg_patch *out, size_t
     out[3].key = ntasi_aop_fourcc("AOPt");
     out[3].value = NTASI_AOP_BOOTARG_AOPT_T6020;
     return NTASI_AOP_OK;
+}
+
+int ntasi_aop_bootargs_t6020_patches(struct ntasi_aop_bootarg_patch *out, size_t capacity)
+{
+    return ntasi_aop_bootargs_soc_patches(out, capacity, NTASI_AOP_BOOTARG_EC0P_T6020);
+}
+
+int ntasi_aop_bootargs_t6000_patches(struct ntasi_aop_bootarg_patch *out, size_t capacity)
+{
+    return ntasi_aop_bootargs_soc_patches(out, capacity, NTASI_AOP_BOOTARG_EC0P_T6000);
 }
 
 /* -- boot decision ------------------------------------------------------- */
@@ -198,6 +209,13 @@ uint32_t ntasi_aop_cpu_run_value(uint32_t cpu_control)
 {
     /* Read-modify-write: every other bit of CPU_CONTROL belongs to someone. */
     return cpu_control | NTASI_AOP_CPU_RUN;
+}
+
+enum ntasi_aop_resume_action ntasi_aop_resume_plan(uint32_t cpu_control, bool hibernated)
+{
+    if (ntasi_aop_cpu_running(cpu_control))
+        return NTASI_AOP_RESUME_LIVE;
+    return hibernated ? NTASI_AOP_RESUME_RESTART : NTASI_AOP_RESUME_LOST;
 }
 
 int ntasi_aop_boot_plan(const struct ntasi_aop_boot_probe *probe,

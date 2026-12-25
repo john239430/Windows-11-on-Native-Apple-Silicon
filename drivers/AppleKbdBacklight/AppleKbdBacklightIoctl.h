@@ -19,6 +19,14 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT,
 #define IOCTL_APPLE_KBL_SET_BRIGHTNESS \
     CTL_CODE(APPLE_KBL_DEVICE_TYPE, 0x801, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+/*
+ * User activity (a key or trackpad report), sent by the keyboard/trackpad
+ * driver at most about once a second.  No buffers.  It ends the idle-off
+ * state and restarts the idle timer (Parameters\IdleOffSeconds).
+ */
+#define IOCTL_APPLE_KBL_ACTIVITY \
+    CTL_CODE(APPLE_KBL_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
 typedef struct _APPLE_KBL_BRIGHTNESS {
     /*
      * 0 (off) .. MaxBrightness (full).  Set requests above max are refused.

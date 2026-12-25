@@ -28,6 +28,9 @@
 
 #define AVD_POOL_TAG                  'dvAA'
 #define AVD_MAX_FABRIC_PARENTS        4u
+#ifndef PO_CB_SYSTEM_STATE_LOCK
+#define PO_CB_SYSTEM_STATE_LOCK       3
+#endif
 
 /* J804 (T8152) Aura EL2 Borealis media handoff + Gen3 DART TLBI HVC contract. */
 #define AVD_J804_MEDIA_CAPS_CALL      0x4A384D4544434150ULL /* "J8MEDCAP" */
@@ -153,6 +156,36 @@ static const AVD_SOC_PROFILE g_AvdProfileT6031 = {
     .MboxBase = 0x2CD0A4000ULL,
     .MboxSize = 0x4000u,
     .CtrlBase = 0x2CD100000ULL,
+    .CtrlSize = 0x10000u,
+    .IovaBase = AVD_IOVA_BASE,
+    .IovaSize = AVD_IOVA_SIZE,
+    .ExpectedAperture = 0x01092000u,
+    .FwWords = g_AppleAvdFwV4T0,
+    .FwWordCount = APPLE_AVD_FW_V4_T0_WORDS,
+    .Quirks = 0u,
+};
+
+/* T6030 (J514s / M3 Pro): v4-t0 CM3 firmware, 2 AV1 VPs, no v5 quirks.
+ * Live ADT (/arm-io/avd @ 0x30A000000, /arm-io/dart-avd @ 0x30B010000,
+ * PMGR 0x350700000 + 0x490 AVD_SYS; IOA2/LS2/LW20 are no_ps in T6030 PMGR). */
+static const AVD_SOC_PROFILE g_AvdProfileT6030 = {
+    .SocId = 0x6030u,
+    .UsePmgr2Psd = FALSE,
+    .UseDirectHost = FALSE,
+    .PmgrBase = 0x350700000ULL,
+    .PmgrSize = 0x1000u,
+    .FabricParentCount = 0u,
+    .FabricParentOff = { 0u, 0u, 0u, 0u },
+    .AvdSysOff = 0x490u,
+    .DartBase = 0x30B010000ULL,
+    .DartSize = 0x4000u,
+    .CodeBase = 0x30B080000ULL,
+    .CodeSize = 0x10000u,
+    .SramBase = 0x30B090000ULL,
+    .SramSize = 0x12000u,
+    .MboxBase = 0x30B0A4000ULL,
+    .MboxSize = 0x4000u,
+    .CtrlBase = 0x30B100000ULL,
     .CtrlSize = 0x10000u,
     .IovaBase = AVD_IOVA_BASE,
     .IovaSize = AVD_IOVA_SIZE,
@@ -425,6 +458,13 @@ typedef struct _AVD_DEVICE_STATE {
     uint64_t FramesDecoded;
     uint64_t FrameErrors;
     uint64_t Resets;
+
+    /* System power-state callback & S4 suspend/resume tracking */
+    PCALLBACK_OBJECT PowerCallbackObj;
+    PVOID PowerCallbackReg;
+    BOOLEAN Powered;
+    BOOLEAN Suspended;
+    BOOLEAN ColdSuspended;
 } AVD_DEVICE_STATE;
 
 static AVD_DEVICE_STATE g_Avd;
@@ -561,6 +601,8 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
     uint32_t chipId = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
     MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
 
+    if (chipId == 0x6030u)
+        return &g_AvdProfileT6030;
     if (chipId == 0x6031u || chipId == 0x6034u)
         return &g_AvdProfileT6031;
     if (chipId == 0x8142u)
@@ -674,6 +716,40 @@ AvdPmgrPowerOn(_Inout_ AVD_DEVICE_STATE *Dev)
     return AvdPmgrEnableOne(Dev, Dev->Profile->AvdSysOff, TRUE);
 }
 
+static void
+AvdPmgrPowerOffLocked(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    if (!Dev->Pmgr || !Dev->Profile)
+        return;
+
+    if (Dev->Profile->UsePmgr2Psd) {
+        /* Respect AVD_QUIRK_NO_RECOVERY_RESET: do not power-cycle PSD #50. */
+        return;
+    }
+
+    /* Power-gate ONLY AVD_SYS; never touch shared FabricParentOff[] domains. */
+    uint32_t sysOff = Dev->Profile->AvdSysOff;
+    uint32_t reg = AvdRead32(Dev->Pmgr, sysOff);
+    reg &= ~(APPLE_PMGR_WAS_CLKGATED | APPLE_PMGR_WAS_PWRGATED | AVD_PMGR_BUSY);
+
+    AvdWrite32(Dev->Pmgr, sysOff, reg | APPLE_PMGR_DEV_DISABLE);
+    for (uint32_t i = 0; i < APPLE_PMGR_POLL_TIMEOUT; ++i) {
+        if ((AvdRead32(Dev->Pmgr, sysOff) & AVD_PMGR_BUSY) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+
+    uint32_t off = (reg & ~(APPLE_PMGR_PS_TARGET_MASK | APPLE_PMGR_DEV_DISABLE | AVD_PMGR_PS_RESET)) |
+                   APPLE_PMGR_PS_PWRGATE;
+    AvdWrite32(Dev->Pmgr, sysOff, off);
+    for (uint32_t i = 0; i < 2000u; ++i) {
+        if (apple_pmgr_ps_actual(AvdRead32(Dev->Pmgr, sysOff)) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    KeStallExecutionProcessor(100);
+}
+
 /* --------------------------------------------------------- IOVA allocator */
 
 static void
@@ -756,6 +832,9 @@ AvdDartTableDesc(_In_ uint64_t Phys)
 static void
 AvdDartFlushTlbLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
+    if (!Dev->Powered || !Dev->Dart)
+        return;
+
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
 
@@ -786,7 +865,7 @@ AvdDartCaptureFault(_Inout_ AVD_DEVICE_STATE *Dev, _Out_ uint32_t *OutErr, _Out_
 {
     *OutErr = 0;
     *OutAddr = 0;
-    if (!Dev->Dart)
+    if (!Dev->Dart || !Dev->Powered)
         return;
 
     uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
@@ -1079,7 +1158,7 @@ AvdDartProgramStreamsLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 static void
 AvdDartParkLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    if (!Dev->Dart || !Dev->DartEmptyRootPhys)
+    if (!Dev->Dart || !Dev->DartEmptyRootPhys || !Dev->Powered)
         return;
     /*
      * Switch SIDs 0..2 to the empty fault-only root table without disabling
@@ -1155,7 +1234,7 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
 static void
 AvdDartTeardown(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    if (Dev->Dart) {
+    if (Dev->Dart && Dev->Powered) {
         AvdWrite32(Dev->Dart, AVD_DART_STREAM_DISABLE, 0x7u);
         for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
             AvdWrite32(Dev->Dart, AVD_DART_TCR_BASE + sid * 4u, 0u);
@@ -1770,6 +1849,109 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
         Dev->LastError = (uint32_t)st;
     }
     return st;
+}
+
+/* Caller holds Dev->HwLock. Re-powers AVD, restores DART streams, and cold-boots FW after S4. */
+static NTSTATUS
+AvdEnsureResumedLocked(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    if (Dev->Suspended)
+        return STATUS_DEVICE_NOT_READY;
+    if (!Dev->ColdSuspended)
+        return STATUS_SUCCESS;
+
+    NTSTATUS st = AvdPmgrPowerOn(Dev);
+    if (!NT_SUCCESS(st)) {
+        Dev->LastError = (uint32_t)st;
+        return st;
+    }
+
+    ExAcquireFastMutex(&Dev->DartLock);
+    Dev->Powered = TRUE;
+    Dev->DartParked = FALSE;
+    AvdDartProgramStreamsLocked(Dev);
+    ExReleaseFastMutex(&Dev->DartLock);
+
+    /* Clear any stale DART fault latches from cold power-on. */
+    uint32_t dErr = 0u;
+    uint64_t dAddr = 0ULL;
+    AvdDartCaptureFault(Dev, &dErr, &dAddr);
+
+    if (Dev->Profile && Dev->Profile->UseDirectHost) {
+        /* Guard ZwCreateFile against APC_LEVEL if tunable blob was not loaded at DriverEntry. */
+        if (!Dev->TunableLoaded && KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            st = STATUS_DEVICE_NOT_READY;
+        } else {
+            st = AvdKopsiaBootLocked(Dev);
+        }
+    } else {
+        st = AvdFirmwareBootLocked(Dev);
+        if (!NT_SUCCESS(st)) {
+            st = AvdResetAndRebootLocked(Dev);
+        }
+    }
+
+    if (!NT_SUCCESS(st)) {
+        Dev->Ready = FALSE;
+        Dev->LastError = (uint32_t)st;
+        return st;
+    }
+
+    Dev->ColdSuspended = FALSE;
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AvdPowerStateCallback(_In_opt_ PVOID CallbackContext,
+                      _In_opt_ PVOID Argument1,
+                      _In_opt_ PVOID Argument2)
+{
+    AVD_DEVICE_STATE *dev = (AVD_DEVICE_STATE *)CallbackContext;
+    if (!dev || (ULONG_PTR)Argument1 != PO_CB_SYSTEM_STATE_LOCK)
+        return;
+
+    if (Argument2 == NULL) {
+        /* Leaving S0 (hibernate/Fast Startup/sleep): quiesce FW, park/disable DART, power-gate AVD. */
+        ExAcquireFastMutex(&dev->HwLock);
+        dev->Suspended = TRUE;
+        dev->ColdSuspended = TRUE;
+        dev->Ready = FALSE;
+        dev->QfwActive = 0u;
+        if (dev->Powered) {
+            AvdFirmwareShutdownLocked(dev);
+            KeStallExecutionProcessor(1000);
+
+            ExAcquireFastMutex(&dev->DartLock);
+            AvdDartParkLocked(dev);
+            ExReleaseFastMutex(&dev->DartLock);
+
+            AvdDelayMs(5u);
+
+            ExAcquireFastMutex(&dev->DartLock);
+            if (dev->Dart && dev->Powered) {
+                AvdWrite32(dev->Dart, AVD_DART_STREAM_DISABLE, 0x7u);
+                for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
+                    AvdWrite32(dev->Dart, AVD_DART_TCR_BASE + sid * 4u, 0u);
+                    AvdWrite32(dev->Dart, AVD_DART_TTBR_BASE + sid * 4u, 0u);
+                }
+                AvdDartFlushTlbLocked(dev);
+            }
+            dev->Powered = FALSE;
+            ExReleaseFastMutex(&dev->DartLock);
+
+            AvdPmgrPowerOffLocked(dev);
+        }
+        ExReleaseFastMutex(&dev->HwLock);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleAvd: quiesced and powered off for system suspend\n");
+    } else {
+        /* Returning to S0: clear Suspended; next IOCTL lazily re-powers and reboots AVD. */
+        ExAcquireFastMutex(&dev->HwLock);
+        dev->Suspended = FALSE;
+        ExReleaseFastMutex(&dev->HwLock);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleAvd: system resumed to S0 (lazy re-init armed)\n");
+    }
 }
 
 /* --------------------------------------------------------- AVD Submit */
@@ -2511,6 +2693,7 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         AVD_CAPS_OUT *out = (AVD_CAPS_OUT *)buf;
         RtlZeroMemory(out, sizeof(*out));
         ExAcquireFastMutex(&g_Avd.HwLock);
+        (void)AvdEnsureResumedLocked(&g_Avd);
         out->AbiVersion = 1u;
         out->HwVersion = g_Avd.HwVersion;
         out->Capabilities = g_Avd.Capabilities;
@@ -2544,7 +2727,12 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         }
         AVD_ALLOC_BUF_IN req = *(const AVD_ALLOC_BUF_IN *)buf;
         AVD_ALLOC_BUF_OUT res;
-        status = AvdAllocUserBuf(&g_Avd, ctx, req.Size, &res);
+        ExAcquireFastMutex(&g_Avd.HwLock);
+        status = AvdEnsureResumedLocked(&g_Avd);
+        ExReleaseFastMutex(&g_Avd.HwLock);
+        if (NT_SUCCESS(status)) {
+            status = AvdAllocUserBuf(&g_Avd, ctx, req.Size, &res);
+        }
         if (NT_SUCCESS(status)) {
             *(AVD_ALLOC_BUF_OUT *)buf = res;
             info = sizeof(AVD_ALLOC_BUF_OUT);
@@ -2598,7 +2786,10 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 
         AVD_SUBMIT_OUT res;
         ExAcquireFastMutex(&g_Avd.HwLock);
-        status = AvdSubmitLocked(&g_Avd, inCopy, &res);
+        status = AvdEnsureResumedLocked(&g_Avd);
+        if (NT_SUCCESS(status)) {
+            status = AvdSubmitLocked(&g_Avd, inCopy, &res);
+        }
         ExReleaseFastMutex(&g_Avd.HwLock);
 
         ExFreePoolWithTag(inCopy, AVD_POOL_TAG);
@@ -2612,7 +2803,13 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 
     case IOCTL_AVD_RESET: {
         ExAcquireFastMutex(&g_Avd.HwLock);
-        status = AvdResetAndRebootLocked(&g_Avd);
+        if (g_Avd.Suspended) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else if (g_Avd.ColdSuspended) {
+            status = AvdEnsureResumedLocked(&g_Avd);
+        } else {
+            status = AvdResetAndRebootLocked(&g_Avd);
+        }
         ExReleaseFastMutex(&g_Avd.HwLock);
         break;
     }
@@ -2659,9 +2856,20 @@ AvdUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
+    if (g_Avd.PowerCallbackReg) {
+        ExUnregisterCallback(g_Avd.PowerCallbackReg);
+        g_Avd.PowerCallbackReg = NULL;
+    }
+    if (g_Avd.PowerCallbackObj) {
+        ObDereferenceObject(g_Avd.PowerCallbackObj);
+        g_Avd.PowerCallbackObj = NULL;
+    }
+
     ExAcquireFastMutex(&g_Avd.HwLock);
     g_Avd.Ready = FALSE;
-    AvdFirmwareShutdownLocked(&g_Avd);
+    if (g_Avd.Powered) {
+        AvdFirmwareShutdownLocked(&g_Avd);
+    }
     AvdFreeTunableBlob(&g_Avd);
     ExReleaseFastMutex(&g_Avd.HwLock);
 
@@ -2680,6 +2888,94 @@ AvdUnload(_In_ PDRIVER_OBJECT DriverObject)
         IoDeleteDevice(g_Avd.DeviceObject);
         g_Avd.DeviceObject = NULL;
     }
+}
+
+static VOID AvdApplyLpacDeviceDacl(PDEVICE_OBJECT DevObj)
+{
+    /* Apply a protected DACL granting SY/BA full access and AU/AC/LPAC
+     * (S-1-15-2-2, ALL RESTRICTED APPLICATION PACKAGES) RW access so Chromium
+     * and Edge LPAC GPU sandboxes can open \\.\AppleAvd directly without
+     * relying on the limited WDM SDDL subset in IoCreateDeviceSecure. */
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    SID_IDENTIFIER_AUTHORITY appPkgAuth = { { 0, 0, 0, 0, 0, 15 } };
+    UCHAR sidSy[SECURITY_MAX_SID_SIZE];
+    UCHAR sidBa[SECURITY_MAX_SID_SIZE];
+    UCHAR sidAu[SECURITY_MAX_SID_SIZE];
+    UCHAR sidAc[SECURITY_MAX_SID_SIZE];
+    UCHAR sidLpac[SECURITY_MAX_SID_SIZE];
+    PSID sids[5] = {
+        (PSID)sidSy, (PSID)sidBa, (PSID)sidAu, (PSID)sidAc, (PSID)sidLpac
+    };
+    ACCESS_MASK masks[5] = {
+        FILE_ALL_ACCESS,
+        FILE_ALL_ACCESS,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE
+    };
+
+    RtlZeroMemory(sidSy, sizeof(sidSy));
+    RtlZeroMemory(sidBa, sizeof(sidBa));
+    RtlZeroMemory(sidAu, sizeof(sidAu));
+    RtlZeroMemory(sidAc, sizeof(sidAc));
+    RtlZeroMemory(sidLpac, sizeof(sidLpac));
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidSy, &ntAuth, 1))) return;
+    *RtlSubAuthoritySid((PSID)sidSy, 0) = SECURITY_LOCAL_SYSTEM_RID;
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidBa, &ntAuth, 2))) return;
+    *RtlSubAuthoritySid((PSID)sidBa, 0) = SECURITY_BUILTIN_DOMAIN_RID;
+    *RtlSubAuthoritySid((PSID)sidBa, 1) = DOMAIN_ALIAS_RID_ADMINS;
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidAu, &ntAuth, 1))) return;
+    *RtlSubAuthoritySid((PSID)sidAu, 0) = SECURITY_AUTHENTICATED_USER_RID;
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidAc, &appPkgAuth, 2))) return;
+    *RtlSubAuthoritySid((PSID)sidAc, 0) = 2u; /* SECURITY_APP_PACKAGE_BASE_RID */
+    *RtlSubAuthoritySid((PSID)sidAc, 1) = 1u; /* S-1-15-2-1 (AC) */
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidLpac, &appPkgAuth, 2))) return;
+    *RtlSubAuthoritySid((PSID)sidLpac, 0) = 2u; /* SECURITY_APP_PACKAGE_BASE_RID */
+    *RtlSubAuthoritySid((PSID)sidLpac, 1) = 2u; /* S-1-15-2-2 (LPAC) */
+
+    ULONG aclLen = (ULONG)sizeof(ACL);
+    for (ULONG i = 0u; i < 5u; ++i) {
+        aclLen += (ULONG)sizeof(ACCESS_ALLOWED_ACE) - (ULONG)sizeof(ULONG) +
+                  RtlLengthSid(sids[i]);
+    }
+    aclLen = (aclLen + 3u) & ~3u;
+
+    PACL dacl = (PACL)ExAllocatePool2(POOL_FLAG_PAGED, aclLen, AVD_POOL_TAG);
+    if (!dacl) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAvd: LPAC DACL allocation failed (aclLen=%lu)\n", aclLen);
+        return;
+    }
+
+    SECURITY_DESCRIPTOR sd;
+    NTSTATUS st = RtlCreateAcl(dacl, aclLen, ACL_REVISION);
+    for (ULONG i = 0u; NT_SUCCESS(st) && i < 5u; ++i) {
+        st = RtlAddAccessAllowedAce(dacl, ACL_REVISION, masks[i], sids[i]);
+    }
+    if (NT_SUCCESS(st))
+        st = RtlCreateSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    if (NT_SUCCESS(st))
+        st = RtlSetDaclSecurityDescriptor(&sd, TRUE, dacl, FALSE);
+    if (NT_SUCCESS(st)) {
+        sd.Control |= SE_DACL_PROTECTED;
+        HANDLE hDev = NULL;
+        st = ObOpenObjectByPointer(
+            DevObj, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC, NULL, KernelMode, &hDev);
+        if (NT_SUCCESS(st)) {
+            st = ZwSetSecurityObject(hDev, DACL_SECURITY_INFORMATION, &sd);
+            ZwClose(hDev);
+        }
+    }
+    if (!NT_SUCCESS(st)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAvd: failed to apply LPAC device DACL (st=0x%08x)\n", (unsigned)st);
+    }
+    ExFreePoolWithTag(dacl, AVD_POOL_TAG);
 }
 
 NTSTATUS
@@ -2722,6 +3018,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         AvdUnmapAllMmio(&g_Avd);
         return status;
     }
+    g_Avd.Powered = TRUE;
 
     /* Initialize dart-avd and internal 12 MiB instruction FIFO. */
     status = AvdDartInit(&g_Avd);
@@ -2758,8 +3055,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     UNICODE_STRING devName, symLink, sddl;
     RtlInitUnicodeString(&devName, APPLE_AVD_DEVICE_NAME);
     RtlInitUnicodeString(&symLink, APPLE_AVD_SYMLINK_NAME);
-    /* Allow Authenticated Users RW access so standard media apps can hardware-decode. */
-    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+    /* Allow Authenticated Users and AppContainer (UWP/Store/sandboxed media apps) RW access. */
+    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)");
     static const GUID devClassGuid = {
         0x4c9e7a21, 0x3b18, 0x4e64, { 0xa5, 0x19, 0x62, 0x84, 0x1f, 0xd0, 0x2c, 0x73 }
     };
@@ -2782,6 +3079,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         AvdUnmapAllMmio(&g_Avd);
         return status;
     }
+    AvdApplyLpacDeviceDacl(g_Avd.DeviceObject);
 
     status = IoCreateSymbolicLink(&symLink, &devName);
     if (!NT_SUCCESS(status)) {
@@ -2800,6 +3098,27 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_CLOSE]          = AvdDispatchClose;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AvdDispatchDeviceControl;
     DriverObject->DriverUnload                         = AvdUnload;
+
+    /* Register \Callback\PowerState so AVD quiesces cleanly before S4/Fast Startup. */
+    {
+        UNICODE_STRING cbName;
+        OBJECT_ATTRIBUTES cbOa;
+        RtlInitUnicodeString(&cbName, L"\\Callback\\PowerState");
+        InitializeObjectAttributes(&cbOa, &cbName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        NTSTATUS cbSt = ExCreateCallback(&g_Avd.PowerCallbackObj, &cbOa, FALSE, TRUE);
+        if (NT_SUCCESS(cbSt) && g_Avd.PowerCallbackObj) {
+            g_Avd.PowerCallbackReg = ExRegisterCallback(
+                g_Avd.PowerCallbackObj, AvdPowerStateCallback, &g_Avd);
+            if (!g_Avd.PowerCallbackReg) {
+                ObDereferenceObject(g_Avd.PowerCallbackObj);
+                g_Avd.PowerCallbackObj = NULL;
+            }
+        } else {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleAvd: \\Callback\\PowerState unavailable (st=0x%08x)\n",
+                       (unsigned)cbSt);
+        }
+    }
 
     g_Avd.DeviceObject->Flags |= DO_BUFFERED_IO;
     g_Avd.DeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;

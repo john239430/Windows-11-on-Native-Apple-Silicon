@@ -151,6 +151,15 @@ int ntasi_smc_session_service(struct ntasi_smc_session *session);
 int ntasi_smc_session_write_u32(struct ntasi_smc_session *session,
                                 uint32_t key, uint32_t value);
 
+/* smc_write_u64: 8-byte write through shared memory (pKW8 SMC power keys). */
+int ntasi_smc_session_write_u64(struct ntasi_smc_session *session,
+                                uint32_t key, uint64_t value);
+
+/* smc_rw_u32: write 4 bytes through shared memory and read 4 bytes back inline
+ * (used on SMC GPIO keys with CMD_OUTPUT to query the pin's output latch). */
+int ntasi_smc_session_rw_u32(struct ntasi_smc_session *session,
+                             uint32_t key, uint32_t wvalue, uint32_t *out);
+
 /*
  * WRITE_KEY with the key's own width, 1..4 bytes -- the same shared-memory
  * shape as write_u32 but sized to the firmware's declared key width (fan

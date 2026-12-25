@@ -42,6 +42,23 @@
 #define NTASI_DART_T8110_TLB_COMMAND_BUSY 0x80000000u
 #define NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1 0x00000101u
 
+/* T8020 DART register offsets & bitfields (for resume restore dispatch). */
+#define NTASI_DART_T8020_STREAM_COMMAND_OFFSET 0x0020u
+#define NTASI_DART_T8020_STREAM_COMMAND_BUSY (1u << 2)
+#define NTASI_DART_T8020_STREAM_COMMAND_INVALIDATE (1u << 20)
+#define NTASI_DART_T8020_STREAM_SELECT_OFFSET 0x0034u
+#define NTASI_DART_T8020_TCR_BASE_OFFSET 0x0100u
+#define NTASI_DART_T8020_TCR_TRANSLATE_ENABLE 0x00000080u
+#define NTASI_DART_T8020_TTBR_BASE_OFFSET 0x0200u
+#define NTASI_DART_T8020_TTBR_VALID 0x80000000u
+
+enum ntasi_dart_variant {
+    NTASI_DART_VARIANT_T8110 = 0,
+    NTASI_DART_VARIANT_T8020 = 1,
+};
+
+typedef int (*ntasi_dart_write_permitted_fn)(uint32_t offset, uint32_t value);
+
 /*
  * Fault status.  On a translation miss the DART latches the offending stream
  * and fault code in ERROR (bit31 = a fault is present) and the faulting DVA in
@@ -171,5 +188,29 @@ int ntasi_dart_t8110_domain_install(
     const struct ntasi_dart_t8110_bus_master_gate *bus_master_gate,
     uint64_t l1_physical,
     uint32_t poll_attempts);
+
+/*
+ * D0Entry resume restore for both T8110 and T8020 DART variants.
+ *
+ * - Warm S0ix: checks the variant-specific TRANSLATE_ENABLE bit
+ *   (T8110: BIT(0) == 0x1; T8020: BIT(7) == 0x80). When already set, performs
+ *   zero writes, sets *out_restored = 0, and returns OK.
+ * - Cold S4 (power lost, TRANSLATE_ENABLE == 0):
+ *   * T8110: checks PROTECT (never writes PROTECT, returns ERR_PROTECTED if
+ *     locked), encodes TTBR with 0x3ffffffcu | 1u, enables stream, programs
+ *     TTBR and TCR=0x1, issues TLB flush (0x100 | sid; 0x101 for SID 1), and
+ *     polls BUSY clear. Every write is gated by write_permitted if provided.
+ *   * T8020: encodes TTBR with (l1 >> 12) | 0x80000000u, programs TCR=0x80,
+ *     selects stream bit (1u << sid), issues INVALIDATE (BIT(20)), and polls
+ *     BUSY (BIT(2)) clear.
+ */
+int ntasi_dart_resume_restore(
+    enum ntasi_dart_variant variant,
+    const struct ntasi_dart_t8110_io *io,
+    uint32_t sid,
+    uint64_t l1_physical,
+    uint32_t poll_attempts,
+    ntasi_dart_write_permitted_fn write_permitted,
+    int *out_restored);
 
 #endif

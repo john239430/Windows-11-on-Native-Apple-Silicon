@@ -144,3 +144,20 @@ W7. (group 3) The KMD's stop/teardown drains lost from the evidence:
     trace version 3 appends kmd_waits (struct agxw_kmd_wait_record), filled
     by the driver at every unified stop attempt; decode-trace-v3.c reads
     versions 1-3 (run.py decodes v3, a v2-shaped and a v1-shaped prefix).
+
+## Cold restart after a power loss
+
+`agxw_g17_boot_power_lost()` and `agxw_g17_boot_run_cold()` bring the GPU back
+after hibernation: the driver's own memory is restored, the hardware and the
+boot loader's pages are those of a new boot. Failure modes the replay covers:
+
+R1. Firmware that still runs is started a second time: a kept session answers
+    KEPT and the cold start is refused before any MMIO write.
+R2. The loss is missed because only part of the state changed: each sign on
+    its own (handoff page, TTBAT roots, GFX domain, coprocessor control).
+R3. The probe itself does harm: it never writes, and reads no coprocessor
+    register while GFX is unpowered (an abort on hardware).
+R4. The second start depends on what the first left in the boot record: from
+    the same cold hardware it ends in RUNNING with the same messages.
+R5. A cold start that fails, or a faulted session, is taken for running or
+    tried again: it stays closed.

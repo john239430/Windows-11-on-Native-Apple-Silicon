@@ -42,8 +42,8 @@ static void test_field_extract(void)
     check(ntasi_smcbtn_event_button(e) == 0x06u, "button extract");
     check(ntasi_smcbtn_event_state(e) == 0x01u, "state extract");
     /* lid packs its state in bits 15:8, not 7:0. */
-    check(ntasi_smcbtn_event_lid_state(lid_event(1)) == 1u, "lid open state");
-    check(ntasi_smcbtn_event_lid_state(lid_event(0)) == 0u, "lid closed state");
+    check(ntasi_smcbtn_event_lid_state(lid_event(1)) == 1u, "lid closed state");
+    check(ntasi_smcbtn_event_lid_state(lid_event(0)) == 0u, "lid open state");
 }
 
 static void test_classify_power(void)
@@ -89,12 +89,13 @@ static void test_classify_hold(void)
 
 static void test_classify_lid_and_foreign(void)
 {
+    /* macsmc-input.c: SW_LID = the byte, non-zero == closed. */
     check(ntasi_smcbtn_classify_event(lid_event(1)) ==
-              NTASI_SMCBTN_ACTION_LID_OPEN,
-          "lid open");
-    check(ntasi_smcbtn_classify_event(lid_event(0)) ==
               NTASI_SMCBTN_ACTION_LID_CLOSE,
           "lid close");
+    check(ntasi_smcbtn_classify_event(lid_event(0)) ==
+              NTASI_SMCBTN_ACTION_LID_OPEN,
+          "lid open");
     /* An unmodelled button subcode inside a real button event. */
     check(ntasi_smcbtn_classify_event(btn_event(0x42u, 1)) ==
               NTASI_SMCBTN_ACTION_UNKNOWN,
@@ -130,6 +131,40 @@ static void test_bhld_and_edges(void)
           "press edge");
 }
 
+static void test_lid_switch(void)
+{
+    struct ntasi_smcbtn_lid l;
+    const uint32_t lid = NTASI_SMCBTN_SYS_BUTTON_LID;
+    const uint32_t open = NTASI_SMCBTN_SYS_BUTTON_LID_OPEN;
+    const uint32_t shut = NTASI_SMCBTN_SYS_BUTTON_LID_CLOSED;
+    const uint32_t first = NTASI_SMCBTN_SYS_BUTTON_LID_INITIAL;
+    const uint32_t changed = NTASI_SMCBTN_SYS_BUTTON_LID_CHANGED;
+
+    /* Boot with the lid shut: nothing is reported, the query says open. */
+    ntasi_smcbtn_lid_init(&l);
+    check(ntasi_smcbtn_lid_reported_open(&l), "unreported lid reads open");
+    check(ntasi_smcbtn_lid_update(&l, true) == 0u, "closed at boot: held");
+    check(ntasi_smcbtn_lid_update(&l, true) == 0u, "closed at boot: still held");
+    check(ntasi_smcbtn_lid_update(&l, true) == 0u, "closed at boot: never armed");
+    check(ntasi_smcbtn_lid_reported_open(&l), "closed at boot: query open");
+    /* First open arms it and is the initial report. */
+    check(ntasi_smcbtn_lid_update(&l, false) == (lid | open | first), "initial open");
+    check(ntasi_smcbtn_lid_update(&l, false) == 0u, "open steady");
+    /* One closed read is a glitch, two are a close. */
+    check(ntasi_smcbtn_lid_update(&l, true) == 0u, "single closed read held");
+    check(ntasi_smcbtn_lid_update(&l, false) == 0u, "glitch cleared");
+    check(ntasi_smcbtn_lid_update(&l, true) == 0u, "first closed read");
+    check(ntasi_smcbtn_lid_update(&l, true) == (lid | shut | changed), "close reported");
+    check(!ntasi_smcbtn_lid_reported_open(&l), "query closed");
+    check(ntasi_smcbtn_lid_update(&l, true) == 0u, "closed steady");
+    check(ntasi_smcbtn_lid_update(&l, false) == (lid | open | changed), "reopen reported");
+    check(ntasi_smcbtn_lid_reported_open(&l), "query open again");
+    /* poclass.h values. */
+    check(lid == 0x4u && open == 0x10000u && shut == 0x20000u &&
+              first == 0x40000u && changed == 0x80000u,
+          "poclass SYS_BUTTON values");
+}
+
 int main(void)
 {
     test_constants();
@@ -138,6 +173,7 @@ int main(void)
     test_classify_hold();
     test_classify_lid_and_foreign();
     test_bhld_and_edges();
+    test_lid_switch();
     printf("apple-smc-buttons: all core tests passed\n");
     return 0;
 }

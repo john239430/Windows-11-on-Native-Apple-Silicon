@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 #include "../AppleCentauriCommon/Centauri.h"
+#include "../AppleWifiCommon/WifiCountry.h"
 #include <netadaptercx.h>
 #include <net/virtualaddress.h>
 #include "CentauriWifiIoctl.h"
@@ -43,6 +44,7 @@ typedef struct _CEN_WIFI_JOIN {
 } CEN_WIFI_JOIN;
 #define CEN_JOIN_AKM_PSK 0u   /* 00-0f-ac:2, firmware AKM 4 (measured) */
 #define CEN_JOIN_AKM_8021X 1u /* 00-0f-ac:1, firmware AKM WIFI_TUNE.EnterpriseFwAkm */
+#define CEN_JOIN_AKM_OPEN 2u  /* 802.11 open system: no AKM, no cipher, no key */
 
 /* Registry tunables (REG_DWORD under the device's hardware key, the same
  * "Device Parameters" key that holds WifiAddress/WifiCountry), read once in
@@ -153,7 +155,7 @@ typedef struct _WIFI_CX {
      * PhyExtended: WiFiCx accepted the HE/EHT PHY and 160 MHz capabilities.
      * AuthAlgorithm: WDI_AUTH_ALGORITHM of the current association. */
     BOOLEAN LinkStatsDue, PhyExtended;
-    ULONG AuthAlgorithm;
+    ULONG AuthAlgorithm, ActivePhy;
     ULONG IndicatedTxKbps, IndicatedRxKbps, IndicatedBandwidth;
     UINT64 LinkRecordTime;
     ULONG BusyScansDeferred;
@@ -192,10 +194,21 @@ typedef struct _WIFI_DEVICE {
     CEN_PACKET Scratch;
     CEN_WIFI_SCAN_RESULT Scan;
     CEN_SCAN_STATE ScanState;
+    /* SSIDs the next scan probes for by name (TLV 258) and whether it must not
+     * transmit at all. WifiScanConfigure sets them, WifiScanFinish clears them. */
+    CEN_SCAN_SSID Directed[CEN_SCAN_SSID_MAX];
+    UCHAR DirectedCount;
+    BOOLEAN ScanPassive;
     CEN_WIFI_BSS Known[CEN_BSS_LIMIT];
     ULONG KnownCount;
     USHORT AssociationStatus;
     ULONG AssociationEvents, DisconnectEvents;
+    /* Event 0x80000003: the peer's 802.11 reason code, or 0 when the firmware
+     * itself ended the link (DisconnectLocal) or gave none. */
+    USHORT DisconnectReason;
+    BOOLEAN DisconnectLocal;
+    ULONG TxBadSkipped; /* malformed TX completions stepped over */
+    CHAR FirmwareVersion[40]; /* printable text of the command 0 reply, or empty */
     ULONGLONG AssociationTime;
     /* Port gate. Port (CEN_WIFI_PORT) and RxHold are read by the packet queue
      * callbacks without Bus.Lock; every write holds Bus.Lock. RxHold is set with
@@ -219,12 +232,23 @@ typedef struct _WIFI_DEVICE {
     BOOLEAN Tr25Tried;
     UCHAR Address[6];
     UCHAR Country[3];
+    BOOLEAN CountryValid, CountryPinned;
+    enum apple_wifi_country_source CountrySource;
     /* BAR window taken from the bus's resource requirement (WifiFilterResources). */
     PHYSICAL_ADDRESS BarStart;
     SIZE_T BarLength;
     BOOLEAN BarFromBus;
     NTSTATUS CountryStatus; /* setCountryCode (9) result; non-fatal. */
     NTSTATUS CountryStatus2; /* setCountryCode (9) resent after association; non-fatal. */
+    NTSTATUS CountryGetStatus; /* getCountryCode (10) probe result; non-fatal. */
+    NTSTATUS ChannelListStatus; /* getChannelList (19) probe result; non-fatal. */
+    /* Active regulatory scan channel list (from firmware command 19 when
+     * supported, otherwise country-aware fallback band plan) and per-scan
+     * 802.11d Country IE consensus tracker (Bus.Lock). */
+    struct apple_wifi_reg_channel ScanChannels[APPLE_WIFI_MAX_SCAN_CHANNELS];
+    ULONG ScanChannelCount;
+    BOOLEAN ScanChannelsFromFw;
+    struct apple_wifi_country_votes CountryVotes;
     ULONG StartStep; /* Diagnostics: last WifiRadioStart step (see AppleCentauriWifiD0V1). */
     /* Linux-matched setup command results (non-fatal) and connect/data-path
      * diagnostics for AppleCentauriWifiConnectV1/FaultV1/FaultLateV1. */
@@ -243,8 +267,10 @@ typedef struct _WIFI_DEVICE {
     USHORT TxLength[WIFI_TX_SLOTS];
     BOOLEAN TxBusy[WIFI_TX_SLOTS];
     BOOLEAN Ready, Connected, ConnectDone, DisconnectDone, DataReady;
-    BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession;
+    BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession, WarmSuspended;
     volatile LONG Stopping, TxNotify, RxNotify, TxActive, RxActive;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
     /* Teardown trail (AppleCentauriWifiStopV1): step codes in order, plus WiFiCx
      * activity seen after Stopping was set. Updated at any IRQL; flushed to the
      * registry only from passive teardown callbacks. */
@@ -285,6 +311,12 @@ typedef struct _WIFI_DEVICE {
     NTSTATUS LinkStatusStatus, LinkRateStatus;
     UCHAR LinkChannel, LinkBand;
     CHAR LinkRssi;
+    /* Negotiated TX rate (0xb0001 bit 29, TLV 0xf920): mode 3 HT, 4 VHT, 5 HE,
+     * 6 EHT; valid only while LinkTxMode is nonzero. LinkTxRateOff latches when
+     * the firmware fetches the query and never answers it. */
+    UCHAR LinkTxMode, LinkTxMcs, LinkTxNss;
+    CHAR LinkTxPowerDbm;
+    BOOLEAN LinkTxRateOff;
     UINT64 LinkStatsNext, PerfRecordNext;
     /* Busy-link detector (WIFI_TUNE.BusyScanDeferMs), Bus.Lock: BusyTime is the
      * last 500 ms window that carried at least WIFI_BUSY_FRAMES data frames. */
@@ -295,6 +327,10 @@ typedef struct _WIFI_DEVICE {
 
 NTSTATUS WifiRadioStart(WIFI_DEVICE *W);
 NTSTATUS WifiPoll(WIFI_DEVICE *W);
+/* Regulatory country & channel-list helpers (CentauriWifiRadio.c, Bus.Lock). */
+VOID WifiScanRefreshChannels(WIFI_DEVICE *W);
+NTSTATUS WifiCountryApply(WIFI_DEVICE *W, const char Alpha2[2],
+                          enum apple_wifi_country_source Source);
 /* DISPATCH_LEVEL-safe data-ring fast-path helpers (CentauriWifiRadio.c / AppleCentauriWifi.c). */
 VOID WifiDataLockAcquire(WIFI_DEVICE *W, PKIRQL Irql);
 VOID WifiDataLockRelease(WIFI_DEVICE *W, KIRQL Irql);
@@ -332,7 +368,8 @@ NTSTATUS WifiDisconnect(WIFI_DEVICE *W);
  * gate to Closed, clears RxHold and both FIFOs and marks the port record dirty
  * when the gate was not already Closed. WifiPortOpen is the only writer of
  * CenPortOpen: it opens TR25 and then opens the gate, and fails (gate stays
- * EapolOnly) unless this association's pairwise key was installed. */
+ * EapolOnly) unless this association's pairwise key was installed or the join
+ * itself was an explicit open-system one (CEN_JOIN_AKM_OPEN), which has none. */
 VOID WifiPortClose(WIFI_DEVICE *W);
 NTSTATUS WifiPortOpen(WIFI_DEVICE *W);
 /* Key install (CentauriWifiRadio.c), Bus.Lock held. WifiKeyInstall sends

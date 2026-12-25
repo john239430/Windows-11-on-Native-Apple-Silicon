@@ -95,6 +95,52 @@ AppleTrackpadMouseReset(
 }
 
 APPLE_TRACKPAD_MOUSE_STATUS
+AppleTrackpadMouseFromContacts(
+    APPLE_TRACKPAD_MOUSE_STATE *State,
+    const uint8_t *Slots,
+    const int16_t *X,
+    const int16_t *Y,
+    size_t Count,
+    int ButtonDown,
+    uint8_t MouseReport[APPLE_TRACKPAD_MOUSE_REPORT_LENGTH]
+    )
+{
+    size_t index;
+    int8_t deltaX = 0;
+    int8_t deltaY = 0;
+
+    if (State == NULL || MouseReport == NULL ||
+        (Count != 0U && (Slots == NULL || X == NULL || Y == NULL)))
+        return AppleTrackpadMouseInvalidArgument;
+
+    for (index = 0U; index < Count; index++) {
+        if (State->Active && Slots[index] == State->Slot)
+            break;
+    }
+    if (index < Count) {
+        deltaX = AppleTrackpadScaleMotion(
+            (int32_t)X[index] - State->LastX, &State->RemainderX);
+        deltaY = AppleTrackpadScaleMotion(
+            (int32_t)State->LastY - Y[index], &State->RemainderY);
+    } else {
+        AppleTrackpadMouseReset(State);
+        index = 0U;
+    }
+    if (Count != 0U) {
+        State->Active = 1;
+        State->Slot = Slots[index];
+        State->LastX = X[index];
+        State->LastY = Y[index];
+    }
+
+    MouseReport[0] = APPLE_TRACKPAD_MOUSE_REPORT_ID;
+    MouseReport[1] = ButtonDown ? 1U : 0U;
+    MouseReport[2] = (uint8_t)deltaX;
+    MouseReport[3] = (uint8_t)deltaY;
+    return AppleTrackpadMouseSuccess;
+}
+
+APPLE_TRACKPAD_MOUSE_STATUS
 AppleTrackpadMouseTranslate(
     APPLE_TRACKPAD_MOUSE_STATE *State,
     const uint8_t *AppleReport,

@@ -38,4 +38,11 @@ NTSTATUS AppleDisplayDirectPlatformProbeInventoryStart(
     PDEVICE_OBJECT PhysicalDeviceObject, const struct asi_direct_range *Memory,
     SIZE_T Count, PBOOLEAN Handled);
 
+/* The read-only probe again, without an arm and without a record, for the
+ * panel owner's resume after a cold boot (S4). PASSIVE_LEVEL. Success only
+ * on a clean probe; Result is filled either way. */
+NTSTATUS AppleDisplayDirectPlatformProbeCollect(
+    _In_ const struct asi_dcp_board_config *Board,
+    _Out_ struct asi_direct_probe_result *Result);
+
 #endif

@@ -689,7 +689,8 @@ TestSignedFirmwareRequirementByChip(void)
     CHECK(AppleBcmWifiChipRequiresSignedFirmware(0x10044388u),
           "BCM4388 (full chipid word) requires signed firmware");
     CHECK(AppleBcmWifiChipRequiresSignedFirmware(0x00004388u), "4388");
-    CHECK(AppleBcmWifiChipRequiresSignedFirmware(0x00074387u), "4387");
+    CHECK(!AppleBcmWifiChipRequiresSignedFirmware(0x00074387u),
+          "4387 C2 boots unsigned; macOS ships no .sig for it");
     CHECK(!AppleBcmWifiChipRequiresSignedFirmware(0x00004378u),
           "4378 is not required to be signed here");
     CHECK(!AppleBcmWifiChipRequiresSignedFirmware(0x00004355u), "4355");

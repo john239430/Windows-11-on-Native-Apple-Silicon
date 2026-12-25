@@ -59,8 +59,8 @@ AppleAgxWddm.sys
 [AppleAgxWddm_T8142Probe_Settings]
 HKR,, AgxwStartMode, %REG_DWORD%, 0x47313742
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 1
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 GPU (firmware boot probe)"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 (G17G)"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 G17G"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 G17G"
 
 [AppleAgxWddm_Service_Inst]
 DisplayName   = %AppleAgxWddm.SVCDESC%
@@ -76,7 +76,7 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
 ProviderString              = "Aurora Silicon"
 StdMfg                      = "Aurora Silicon"
 DiskName                    = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.T8142ProbeDesc = "Apple M5 GPU (firmware boot probe)"
+AppleAgxWddm.T8142ProbeDesc = "Apple M5 G17G (firmware boot probe)"
 AppleAgxWddm.SVCDESC        = "Apple AGX/DCP Full WDDM Miniport"
 
 REG_DWORD = 0x00010001

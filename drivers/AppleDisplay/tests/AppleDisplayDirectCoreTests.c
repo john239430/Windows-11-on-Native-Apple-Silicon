@@ -34,6 +34,7 @@ struct reg {
 };
 
 struct fake {
+    const struct asi_dcp_board_config *board;
     struct reg regs[32];
     size_t reg_count;
     uint64_t tables[MAX_TABLES][ENTRIES];
@@ -68,7 +69,7 @@ static int fake_read32(void *ctx, enum asi_direct_role role, uint32_t offset,
 {
     struct fake *f = ctx;
     f->reads++;
-    if (!asi_direct_probe_offset_allowed(role, offset))
+    if (!asi_direct_probe_offset_allowed_ex(f->board, role, offset))
         f->foreign_reads++;
     if (f->fail_read && role == f->fail_role && offset == f->fail_offset)
         return -1;
@@ -577,9 +578,259 @@ int main(void)
         CHECK(asi_dcp_board_refine_from_fb_length(&asi_dcp_board_j813,
                                                   UINT64_C(21479424)) ==
               &asi_dcp_board_j815);
+        CHECK(asi_dcp_board_refine_from_fb_length(&asi_dcp_board_j813,
+                                                  UINT64_C(0x03f70000)) ==
+              &asi_dcp_board_j813);
+        CHECK(asi_dcp_board_refine_from_fb_length(&asi_dcp_board_j813,
+                                                  UINT64_C(0x04fa8000)) ==
+              &asi_dcp_board_j815);
         CHECK(asi_dcp_board_refine_from_fb_length(&asi_dcp_board_j516c,
                                                   UINT64_C(32000000)) ==
               &asi_dcp_board_j516c);
+    }
+    /* J313 (MacBookAir10,1, T8103, macOS 27.2.1 26B131) + T8020 DART contract */
+    {
+        const struct asi_dcp_board_config *j313 =
+            asi_dcp_board_lookup(ASI_DCP_BOARD_J313);
+        const struct asi_direct_range j313_in[ASI_DIRECT_RESOURCE_COUNT] = {
+            {ASI_J313_DISP_4_BASE, ASI_J313_DISP_4_LENGTH},
+            {ASI_J313_DISP_0_BASE, ASI_J313_DISP_0_LENGTH},
+            {ASI_J313_DCP_DART_BASE, ASI_J313_DCP_DART_LENGTH},
+            {ASI_J313_DISP_1_BASE, ASI_J313_DISP_1_LENGTH},
+            {ASI_J313_DISP0_DART_BASE, ASI_J313_DISP0_DART_LENGTH},
+            {ASI_J313_DISP_3_BASE, ASI_J313_DISP_3_LENGTH},
+            {ASI_J313_DISP_2_BASE, ASI_J313_DISP_2_LENGTH},
+        };
+        struct asi_direct_range j313_out[ASI_DIRECT_RESOURCE_COUNT];
+        static uint64_t j313_root[ASI_DIRECT_ROOT_ENTRIES];
+        uint32_t busy = 0u;
+
+        CHECK(j313 == &asi_dcp_board_j313);
+        CHECK(j313->board_id == ASI_DCP_BOARD_J313 &&
+              j313->proto == ASI_DCP_PROTO_V27_2 && j313->dart_t8020 == 1u &&
+              j313->require_range_inv == 0u);
+        CHECK(j313->sid_dcp == 0u && j313->sid_piodma == 4u &&
+              j313->sid_scanout == 0u);
+        CHECK(j313->dva_base == 0u && j313->arena_base == UINT64_C(0xc0000000) &&
+              j313->arena_length == UINT64_C(0x10000000));
+        CHECK(j313->d411_reg_count == 7u &&
+              j313->d411_regs[0].start == UINT64_C(0x230000000) &&
+              j313->d411_regs[0].length == UINT64_C(0x3e8000) &&
+              j313->d411_regs[5].start == UINT64_C(0x23b738000) &&
+              j313->d411_regs[5].length == UINT64_C(0x1000) &&
+              j313->d411_regs[6].start == UINT64_C(0x23bc3c000) &&
+              j313->d411_regs[6].length == UINT64_C(0x1000));
+        CHECK(j313->bw_scratch_addr == UINT64_C(0x23b738014) &&
+              j313->bw_doorbell_addr == 0u);
+        CHECK(j313->clock_count == 2u &&
+              j313->clocks_hz[0] == UINT64_C(533333328) &&
+              j313->clocks_hz[1] == 0u);
+        CHECK(j313->primary_slot == 0u && j313->cursor_slot == 1u);
+        CHECK(j313->panel_width == 2560u && j313->panel_height == 1600u &&
+              j313->panel_stride == 10240u && j313->panel_width_mm == 286u &&
+              j313->panel_height_mm == 179u && j313->panel_max_nits == 420u &&
+              j313->panel_peak_nits == 420u &&
+              j313->preferred_refresh_hz == 60u);
+        CHECK(asi_dcp_board_detect_from_windows(j313_in,
+                                                ASI_DIRECT_RESOURCE_COUNT) ==
+              &asi_dcp_board_j313);
+        CHECK(asi_direct_resources_validate_ex(j313, j313_in,
+                                               ASI_DIRECT_RESOURCE_COUNT, 0,
+                                               j313_out) == ASI_DIRECT_OK);
+        CHECK(j313_out[ASI_DIRECT_DISP_3].start == ASI_J313_DISP_3_BASE &&
+              j313_out[ASI_DIRECT_DISP0_DART].start ==
+                  ASI_J313_DISP0_DART_BASE &&
+              j313_out[ASI_DIRECT_DCP_DART].start == ASI_J313_DCP_DART_BASE);
+        CHECK(asi_dcp_board_refine_from_fb_length(j313, UINT64_C(16384000)) ==
+              j313);
+
+        /* T8020 probe offset allow-list rejects T8110 registers and accepts T8020 */
+        CHECK(asi_direct_probe_offset_allowed_ex(j313, ASI_DIRECT_DISP_3,
+                                                 0x400044u));
+        CHECK(asi_direct_probe_offset_allowed_ex(j313, ASI_DIRECT_DISP_3,
+                                                 0x408114u));
+        CHECK(!asi_direct_probe_offset_allowed_ex(j313, ASI_DIRECT_DISP_3,
+                                                  0x600044u));
+        CHECK(asi_direct_probe_offset_allowed_ex(
+            j313, ASI_DIRECT_DISP0_DART,
+            NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET));
+        CHECK(asi_direct_probe_offset_allowed_ex(
+            j313, ASI_DIRECT_DISP0_DART,
+            NTASI_DART_T8020_HANDOFF_PARAMS2_OFFSET));
+        CHECK(asi_direct_probe_offset_allowed_ex(
+            j313, ASI_DIRECT_DISP0_DART,
+            NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET));
+        CHECK(asi_direct_probe_offset_allowed_ex(
+            j313, ASI_DIRECT_DISP0_DART,
+            NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET + 4u * 4u));
+        CHECK(asi_direct_probe_offset_allowed_ex(
+            j313, ASI_DIRECT_DISP0_DART,
+            NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET + 16u * 4u));
+        CHECK(!asi_direct_probe_offset_allowed_ex(
+            j313, ASI_DIRECT_DISP0_DART,
+            NTASI_DART_T8110_HANDOFF_PARAMS3_OFFSET));
+        CHECK(!asi_direct_probe_offset_allowed_ex(
+            j313, ASI_DIRECT_DISP0_DART,
+            NTASI_DART_T8110_HANDOFF_TCR_BASE_OFFSET));
+        CHECK(!asi_direct_probe_offset_allowed_ex(
+            j313, ASI_DIRECT_DISP0_DART,
+            NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET + 4u * 1u));
+
+        /* 32-bit T8020 root slot & arena checks */
+        CHECK(asi_direct_root_slot_ex(j313, UINT64_C(0xc0000000)) == 96u);
+        CHECK(asi_direct_root_slot_ex(j313, UINT64_C(0xcfffffff)) == 103u);
+        CHECK(asi_direct_root_slot_ex(j313, UINT64_C(0x100000000)) ==
+              UINT32_MAX);
+        memset(j313_root, 0, sizeof(j313_root));
+        j313_root[0] = 1u;
+        j313_root[15] = 1u;
+        CHECK(asi_direct_arena_check_ex(j313, j313_root, &busy) ==
+              ASI_DIRECT_OK);
+        j313_root[96] = 1u;
+        CHECK(asi_direct_arena_check_ex(j313, j313_root, &busy) ==
+                  ASI_DIRECT_ERR_AMBIGUOUS &&
+              busy == 96u);
+        j313_root[96] = 0u;
+        j313_root[103] = 1u;
+        CHECK(asi_direct_arena_check_ex(j313, j313_root, &busy) ==
+                  ASI_DIRECT_ERR_AMBIGUOUS &&
+              busy == 103u);
+
+        /* Synthetic T8020 probe replay: sid_dcp==0 and sid_scanout==0 on separate
+         * DARTs, T8020 PTE format (PA in bits 39:14, 36-bit PA), garbage past
+         * entry 127 ignored. */
+        {
+            uint64_t r0_pa, r4_pa, rd_pa, l0_pa, l4_pa, ld_pa;
+            uint64_t *r0, *r4, *rd, *l0, *l4, *ld;
+            uint64_t t8020_pte = 0;
+            const uint64_t j313_fb_pa = UINT64_C(0x880000000);
+            const uint32_t j313_fb_pages = 1000u; /* 2560x1600x4 = 0xfa0000 */
+            struct asi_direct_probe_io io;
+
+            memset(g, 0, sizeof(*g));
+            g->board = j313;
+            g->fail_map_pa = UINT64_MAX;
+            g->ram_error_pa = UINT64_MAX;
+            set_reg(g, ASI_DIRECT_DISP_3, j313->asc_offset + 0x44u, 0x10u);
+            set_reg(g, ASI_DIRECT_DISP_3, j313->asc_offset + 0x48u, 0x1u);
+            set_reg(g, ASI_DIRECT_DISP_3, j313->mailbox_offset + 0x110u,
+                    1u << 17);
+            set_reg(g, ASI_DIRECT_DISP_3, j313->mailbox_offset + 0x114u,
+                    1u << 17);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET, 14u << 24);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS2_OFFSET, 1u);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_LOCK);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET, 14u << 24);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS2_OFFSET, 1u);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_LOCK);
+
+            r0 = new_table(g, &r0_pa);
+            l0 = new_table(g, &l0_pa);
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t8020, l0_pa, 0,
+                                        &t8020_pte) == NTASI_DART_OK);
+            r0[1] = (t8020_pte & ntasi_dart_params_t8020.offset_mask) |
+                    NTASI_DART_PTE_VALID;
+            /* Non-zero garbage past 4 GiB (entry 128) must be ignored by T8020 walk */
+            r0[128] = UINT64_C(0xdeadbeef00000001);
+            for (uint32_t i = 0; i < j313_fb_pages; ++i) {
+                CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t8020,
+                                            j313_fb_pa + i * PAGE, 0,
+                                            &l0[i]) == NTASI_DART_OK);
+            }
+
+            r4 = new_table(g, &r4_pa);
+            l4 = new_table(g, &l4_pa);
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t8020, l4_pa, 0,
+                                        &t8020_pte) == NTASI_DART_OK);
+            r4[2] = (t8020_pte & ntasi_dart_params_t8020.offset_mask) |
+                    NTASI_DART_PTE_VALID;
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t8020,
+                                        UINT64_C(0x890000000), 0, &l4[0]) ==
+                  NTASI_DART_OK);
+
+            rd = new_table(g, &rd_pa);
+            ld = new_table(g, &ld_pa);
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t8020, ld_pa, 0,
+                                        &t8020_pte) == NTASI_DART_OK);
+            rd[1] = (t8020_pte & ntasi_dart_params_t8020.offset_mask) |
+                    NTASI_DART_PTE_VALID;
+            for (uint32_t i = 0; i < j313_fb_pages; ++i) {
+                CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t8020,
+                                            j313_fb_pa + i * PAGE, 0,
+                                            &ld[i]) == NTASI_DART_OK);
+            }
+
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(r0_pa >> 12));
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET + 4u * 4u,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET + 16u * 4u,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(r4_pa >> 12));
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE |
+                        NTASI_DART_T8020_HANDOFF_TCR_BYPASS_DAPF);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(rd_pa >> 12));
+
+            io = io_for(g);
+            CHECK(asi_direct_probe_collect_ex(j313, &io, &result) ==
+                  ASI_DIRECT_OK);
+            CHECK(g->foreign_reads == 0 && g->maps == g->unmaps);
+            CHECK(result.streams[0].dart_role == ASI_DIRECT_DISP0_DART &&
+                  result.streams[0].sid == 0u &&
+                  result.streams[0].attach_status == 0 &&
+                  result.streams[0].walked == 1u &&
+                  result.streams[0].pa_width == 36u &&
+                  result.streams[0].root_physical == r0_pa);
+            CHECK(result.streams[1].dart_role == ASI_DIRECT_DISP0_DART &&
+                  result.streams[1].sid == 4u &&
+                  result.streams[1].attach_status == 0 &&
+                  result.streams[1].walked == 1u &&
+                  result.streams[1].root_physical == r4_pa);
+            CHECK(result.streams[2].dart_role == ASI_DIRECT_DCP_DART &&
+                  result.streams[2].sid == 0u &&
+                  result.streams[2].attach_status == 0 &&
+                  result.streams[2].walked == 1u &&
+                  result.streams[2].root_physical == rd_pa);
+            CHECK(result.fb_status == ASI_DIRECT_OK &&
+                  result.fb_iova == UINT64_C(0x2000000) &&
+                  result.fb_physical_address == j313_fb_pa &&
+                  result.fb_length == (uint64_t)j313_fb_pages * PAGE);
+
+            /* T8020 attach negative gates: BYPASS_DART, unaligned TTBR, busy */
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET + 4u * 4u,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE |
+                        NTASI_DART_T8020_HANDOFF_TCR_BYPASS_DART);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID | 0x1u); /* 4 KiB only */
+            CHECK(asi_direct_probe_collect_ex(j313, &io, &result) ==
+                  ASI_DIRECT_OK);
+            CHECK(result.streams[1].attach_status ==
+                  NTASI_DART_T8110_HANDOFF_MMIO_ERR_TCR);
+            CHECK(result.streams[2].attach_status ==
+                  NTASI_DART_T8110_HANDOFF_MMIO_ERR_RANGE);
+        }
     }
     puts("apple-display-j813: resource contract and read-only probe replay "
          "passed");

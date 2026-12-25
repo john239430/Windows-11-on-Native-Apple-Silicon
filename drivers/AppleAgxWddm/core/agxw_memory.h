@@ -70,6 +70,11 @@ struct agxw_allocation_plan {
      * pages. Until G17 has a complete shadow write/retirement contract, an
      * unrepresentable leaf must fail during pure paging preflight. */
     uint8_t require_direct_aperture;
+    /* AGXW_ALLOC_EXPLICIT_CPU_SYNC: UMD declares active CPU-written ranges in
+     * v6 read_ranges (or sets AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS on
+     * overflow), so per-submit CpuAuthShadow sweeps skip this allocation by
+     * default. */
+    uint8_t explicit_cpu_sync;
 };
 
 /* Resolve an allocation wholly contained in one backing block to the exact

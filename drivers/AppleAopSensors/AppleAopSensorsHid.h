@@ -138,6 +138,7 @@ typedef struct _AOP_HID_INPUT_TEMP {
 #pragma pack(pop)
 
 size_t AppleAopSensorsBuildHidDescriptor(uint8_t *OutBuf, size_t Capacity);
+size_t AppleAopSensorsBuildHidDescriptorEx(uint8_t *OutBuf, size_t Capacity, int IncludeMotionSensors);
 void   AppleAopSensorsFillUtf16(uint16_t *Dst, size_t DstChars, const char *Ascii);
 
 #endif /* APPLE_AOP_SENSORS_HID_H_ */

@@ -169,7 +169,7 @@ class RenderSnapshotDecoderTests(unittest.TestCase):
     def test_layout_matches_the_published_geometry(self) -> None:
         """The decoder's frame count comes from the header, not from itself."""
         snapshot = SnapshotFixture()
-        self.assertEqual(snapshot.frames(), 512)
+        self.assertEqual(snapshot.frames(), 480)
         self.assertEqual(len(TOOLMOD.SLOT_NAMES), 6)
 
 

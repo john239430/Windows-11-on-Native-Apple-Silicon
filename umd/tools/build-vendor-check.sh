@@ -14,7 +14,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 umd=$(dirname "$here")
 project=$(dirname "$umd")
 staged=${AURORA_WINDDK_DIR:-$umd/../build/aurora-umd/winddk}
-cc=${CC:-$HOME/Toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang}
+mingw=${TOOLCHAINS:-$project/toolchains}/llvm-mingw/bin/aarch64-w64-mingw32-clang
+[ -x "$mingw" ] || mingw=$HOME/Toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang
+cc=${AURORA_UMD_CC:-${CC:-$mingw}}
 nm=${LLVM_NM:-/opt/homebrew/opt/llvm/bin/llvm-nm}
 gpu_diag=${AGX_GPU_DIAG:-0}
 
@@ -30,7 +32,10 @@ trap 'rm -rf "$out"' EXIT HUP INT TERM
 
 fail=0
 for f in tritonDDI tritonVideo tritonState tritonView tritonQuery tritonShader tritonDxbc; do
-    if "$cc" -std=c11 -O2 -c "$umd/vendor/triton/$f.c" -o "$out/$f.o" \
+    src="$umd/vendor/triton/$f.c"
+    # Compatibility wrappers include the pinned vendored units.
+    if [ "$f" = tritonQuery ] || [ "$f" = tritonDDI ]; then src="$umd/compat/$f.c"; fi
+    if "$cc" -std=c11 -D_WIN32_WINNT=0x0A00 -O2 -c "$src" -o "$out/$f.o" \
         -I"$staged" -I"$umd/compat" -I"$umd/vendor/triton" \
         -Wno-unknown-pragmas -DAGX_GPU_DIAG="$gpu_diag" \
         2>"$out/$f.err"; then
@@ -57,11 +62,14 @@ for source_path in \
     "$umd/compat/tritonDxgi.c" \
     "$umd/compat/tritonPresent.c" \
     "$umd/compat/tritonBridge.c" \
+    "$umd/compat/tritonDdiGuard.c" \
+    "$umd/compat/tritonFirstDraw.c" \
+    "$umd/compat/tritonFdGate.c" \
     "$umd/compat/tritonKif.c" \
     "$umd/compat/aurora_d3d11_factory.c" \
     "$umd/compat/npt_log.c"; do
     f=$(basename "$source_path" .c)
-    "$cc" -std=c11 -O2 -c "$source_path" -o "$out/compat_$f.o" \
+    "$cc" -std=c11 -D_WIN32_WINNT=0x0A00 -O2 -c "$source_path" -o "$out/compat_$f.o" \
         -I"$staged" -I"$umd/compat" -I"$umd/vendor/triton" \
         -I"$project/drivers/AppleAgxWddm/core" \
         -DAGX_GPU_DIAG="$gpu_diag" \
@@ -71,13 +79,13 @@ done
 # code -- kernel32/CRT imports that only resolve when linked for Windows.
 # Acquire/ReleaseSRWLock{Exclusive,Shared} come from the runtime-device
 # bridge's provider registry (compat/tritonBridge.c) and scanout transaction;
-# snprintf comes from its diagnostics. This host check compiles for macOS, so
-# they are undefined here by construction. Anything NOT on this list that
+# The first-draw diagnostics also use Windows TLS, stdio, and string routines.
+# Object files leave those unresolved until the final PE link. Anything NOT on this list that
 # shows up is real missing code.
 "$nm" --defined-only "$out"/*.o 2>/dev/null | awk 'NF==3{print $3}' | sort -u > "$out/all-def"
 "$nm" --undefined-only "$out"/*.o 2>/dev/null | awk 'NF==2{print $2}' | sort -u > "$out/all-und"
 comm -23 "$out/all-und" "$out/all-def" | grep -vE \
-    '^(D3DKMTShareObjects$|__|_?imp_|IID_ID3D11Device[123]$|IID_ID3D11DeviceContext[123]$|IID_ID3D11Texture2D$|memcpy$|memset$|strcat$|strcmp$|strlen$|strrchr$|vsnprintf$|snprintf$|_exit$|getenv$|signal$|AcquireSRWLockExclusive$|ReleaseSRWLockExclusive$|AcquireSRWLockShared$|ReleaseSRWLockShared$)' \
+    '^(D3DKMTShareObjects$|_assert$|_tls_index$|fflush$|fprintf$|setvbuf$|strncmp$|strstr$|strtoul$|wcscat$|wcschr$|wcscpy$|wcslen$|wcsrchr$|__|_?imp_|IID_ID3D11Device[123]$|IID_ID3D11DeviceContext[123]$|IID_ID3D11Texture2D$|memcpy$|memset$|strcat$|strcmp$|strlen$|strrchr$|vsnprintf$|snprintf$|_exit$|getenv$|signal$|AcquireSRWLockExclusive$|ReleaseSRWLockExclusive$|AcquireSRWLockShared$|ReleaseSRWLockShared$)' \
     > "$out/project-und" || true
 if [ -s "$out/project-und" ]; then
     echo "Aurora Triton seam still has unresolved project symbols:" >&2

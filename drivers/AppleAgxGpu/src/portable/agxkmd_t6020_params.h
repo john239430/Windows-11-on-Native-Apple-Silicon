@@ -94,4 +94,42 @@ int agxkmd_t6020_params_publish(
     const struct ntasi_kmd_uapi_params_global *measured,
     struct ntasi_kmd_uapi_params_global *out);
 
+/* T6000/G13S (M1 Pro/Max). G13 reports a different ID_VERSION generation
+ * code (4, not G14X's 6) and keeps its two 32-bit core-mask words at
+ * 0xd01500/0xd01514 instead of G14X's packed 0xe01500 array. Cluster count
+ * comes from ID_CLUSTERS[19:12], not ID_COUNTS_1. Sources: drm/asahi
+ * regs.rs get_gpu_id() G13 branch and hw/t600x.rs max_num_cores=8. */
+struct agxkmd_t6000_id_registers {
+    uint32_t id_version;
+    uint32_t id_counts_1;
+    uint32_t id_counts_2;
+    uint32_t id_clusters;
+    uint32_t core_masks[2];
+};
+
+struct agxkmd_t6000_identity {
+    uint32_t gpu_revision;
+    uint32_t num_clusters;
+    uint32_t num_cores;
+    uint32_t num_gps;
+    uint32_t total_active_cores;
+    uint64_t core_masks[2];
+};
+
+void agxkmd_t6000_params_provisional(struct ntasi_kmd_uapi_params_global *out);
+
+int agxkmd_t6000_identity_decode(
+    const struct agxkmd_t6000_id_registers *registers,
+    struct agxkmd_t6000_identity *out);
+
+int agxkmd_t6000_params_measured(
+    const struct agxkmd_t6000_id_registers *registers,
+    uint32_t max_frequency_khz, bool soft_faults,
+    struct ntasi_kmd_uapi_params_global *out);
+
+int agxkmd_t6000_params_publish(
+    bool measured_valid,
+    const struct ntasi_kmd_uapi_params_global *measured,
+    struct ntasi_kmd_uapi_params_global *out);
+
 #endif /* AGXKMD_T6020_PARAMS_H */

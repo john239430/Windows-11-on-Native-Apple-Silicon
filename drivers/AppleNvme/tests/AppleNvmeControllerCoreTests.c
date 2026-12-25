@@ -764,6 +764,36 @@ static void test_start_fault_injection(void)
     }
 }
 
+static void test_hibernate_quiesce_and_restart(void)
+{
+    struct fixture *fixture = &g_fixture;
+
+    fixture_reset(fixture);
+    check(start_fixture(fixture) == NTASI_ANS_CONTROLLER_OK,
+          "start before hibernate quiesce");
+    check(ntasi_ans_controller_quiesce(&fixture->controller) ==
+              NTASI_ANS_CONTROLLER_OK,
+          "hibernate quiesce succeeds");
+    check(!fixture->controller.enabled, "quiesce marks controller disabled");
+    check(!fixture->controller.io_queues_created, "quiesce marks I/O queues deleted");
+    check(fixture->submitted_count == 4, "quiesce deletes SQ and CQ");
+    check(fixture->submitted_opcodes[2] == NTASI_ANS_ADMIN_CMD_DELETE_SQ &&
+              fixture->submitted_opcodes[3] == NTASI_ANS_ADMIN_CMD_DELETE_CQ,
+          "quiesce deletes I/O queues in SQ then CQ order");
+    check((fixture->mmio[NTASI_ANS_REG_CC / 4u] &
+           (NTASI_ANS_CC_EN | NTASI_ANS_CC_SHN_MASK)) == 0,
+          "quiesce clears CC.EN and leaves CC.SHN clear");
+    check((fixture->mmio[NTASI_ANS_REG_CSTS / 4u] &
+           (NTASI_ANS_CSTS_RDY | NTASI_ANS_CSTS_SHST_MASK)) == 0,
+          "quiesce leaves CSTS.RDY and CSTS.SHST clear");
+
+    /* Immediate warm restart (as hiber_AppleNvme does) must succeed cleanly. */
+    check(start_fixture(fixture) == NTASI_ANS_CONTROLLER_OK,
+          "controller restarts cleanly right after hibernate quiesce");
+    check(fixture->controller.enabled && fixture->controller.io_queues_created,
+          "restarted controller has active I/O queues");
+}
+
 static void test_clean_stop(void)
 {
     struct fixture *fixture = &g_fixture;
@@ -876,7 +906,7 @@ static void test_async_multi_tag_batch_drain(void)
     check(drained == 4, "batch drain consumes all 4 ready CQEs");
     for (size_t i = 0; i < 4; ++i) {
         check(out[i].tag == order[i], "drained CQE preserves tag order");
-        check(out[i].result == 0x1000 + order[i], "drained CQE preserves result");
+        check(out[i].result == UINT64_C(0x1000) + order[i], "drained CQE preserves result");
         if (i == 2)
             check(ntasi_ans_cqe_code(out[i].status) == 0x04u,
                   "drained CQE preserves non-zero status code");
@@ -925,6 +955,7 @@ int main(void)
     test_interrupt_handoff_exactly_once();
     test_failure_paths();
     test_start_fault_injection();
+    test_hibernate_quiesce_and_restart();
     test_clean_stop();
     puts("apple-nvme-controller: start/queue/read/error/stop contract passed");
     return 0;

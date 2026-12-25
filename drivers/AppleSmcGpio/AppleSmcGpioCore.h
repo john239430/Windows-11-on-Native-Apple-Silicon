@@ -15,10 +15,11 @@
  *    (:92-95) is `base_key | hex_asc_hi(offset) << 8 | hex_asc_lo(offset)`
  *    with lowercase hex digits, and the base key for "apple,smc-gpio"
  *    (:296) is _SMC_KEY("gP\0\0") (:254, :287) -- so pin 25 = "gP19" and
- *    pin 26 = "gP1a". (An "apple,smc-low-gpio" variant with base "gp"
- *    exists at :291/:300; the J414s smc_gpio node is plain apple,smc-gpio,
- *    t602x-die0.dtsi:337-341, so this core implements only the "gP" base
- *    and any other namespace must be refused, not remapped.);
+ *    pin 26 = "gP1a".  The "apple,smc-low-gpio" variant (:291/:300) uses
+ *    base "gp" instead; T603x boards (J514s, J516c) wire their MTP resets
+ *    there.  The base is never guessed: it is the board's own SMCG _DSD
+ *    "ntasp,smc-gpio-key-format" ("gP%02x" or "gp%02x"), "gP" when the
+ *    property is absent, and any other text is refused;
  *  - an output write is smc_write_u32(key, CMD_OUTPUT | value) with
  *    CMD_OUTPUT = 1 << 24 and value 0/1 (macsmc_gpio_set, :187-198;
  *    CMD_OUTPUT, :30).
@@ -54,11 +55,15 @@
 #define NTASI_SMCGPIO_PIN_AFE_RESET 25u
 #define NTASI_SMCGPIO_PIN_STM_RESET 26u
 #define NTASI_SMCGPIO_PIN_T8142_AFE_RESET 28u
+/* J613 ADT: function-afe-reset = pKW4('gP08', 0x10000).  Its stm-reset
+ * (gP18) has no consumer and stays refused. */
+#define NTASI_SMCGPIO_PIN_J613_AFE_RESET 8u
 
 #define NTASI_SMCGPIO_ALLOWED_MASK \
     ((UINT64_C(1) << NTASI_SMCGPIO_PIN_AFE_RESET) | \
      (UINT64_C(1) << NTASI_SMCGPIO_PIN_STM_RESET) | \
-     (UINT64_C(1) << NTASI_SMCGPIO_PIN_T8142_AFE_RESET))
+     (UINT64_C(1) << NTASI_SMCGPIO_PIN_T8142_AFE_RESET) | \
+     (UINT64_C(1) << NTASI_SMCGPIO_PIN_J613_AFE_RESET))
 
 enum ntasi_smcgpio_result {
     NTASI_SMCGPIO_OK = 0,
@@ -69,7 +74,7 @@ enum ntasi_smcgpio_result {
 /* pin < NTASI_SMCGPIO_TOTAL_PINS. */
 bool ntasi_smcgpio_pin_valid(uint32_t pin);
 
-/* pin is one of the two published reset pins. */
+/* pin is one of the published reset pins. */
 bool ntasi_smcgpio_pin_allowed(uint32_t pin);
 
 /*
@@ -82,12 +87,32 @@ int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key);
 /*
  * The multitouch reset mask for SET_MTP_RESET, from the board's own data:
  * the SMCG device's _DSD property "ntasp,smc-gpio-pin-afe-reset" (Mu
- * publishes it per board: 25 on J414s, 28 on J815).  OK only for an
+ * publishes it per board: 25 on J414s, 28 on J815, 8 on J613).  OK only for an
  * allow-listed pin below 32 (the mask is a u32); anything else is
  * ERR_REFUSED and leaves *mask 0, so a wrong or absent property never names
  * a pin.
  */
 int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask);
+
+/*
+ * The key family of a board's SMC GPIO pins: apple,smc-gpio ("gP%02x", the
+ * default) or apple,smc-low-gpio ("gp%02x").
+ */
+enum ntasi_smcgpio_key_format {
+    NTASI_SMCGPIO_KEY_FORMAT_GPIO = 0,
+    NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO = 1,
+};
+
+/*
+ * The SMCG _DSD "ntasp,smc-gpio-key-format" text to a key format: exactly
+ * "gP%02x" or "gp%02x".  Anything else is ERR_REFUSED and leaves *format at
+ * the default, so a garbled property never selects the other controller.
+ */
+int ntasi_smcgpio_key_format_parse(const char *text, uint32_t *format);
+
+/* As ntasi_smcgpio_key_for_pin, in the given key format. */
+int ntasi_smcgpio_key_for_pin_format(uint32_t pin, uint32_t format,
+                                     uint32_t *key);
 
 /* CMD_OUTPUT | value (macsmc_gpio_set, gpio-macsmc.c:187-198). */
 uint32_t ntasi_smcgpio_output_command(bool level);
@@ -248,5 +273,67 @@ int ntasi_smc_plan_charge_limit(uint32_t percent,
                                 bool chwa_present, uint8_t chwa_size,
                                 bool chls_present, uint8_t chls_size,
                                 struct ntasi_smc_charge_plan *out);
+
+/* -- autonomous kernel thermal fan curve (pure integer, host-testable) ---- *
+ *
+ * Calibrated for active-cooled Apple Silicon MacBook Pros (especially dual-fan
+ * M3 Max J516c where SMC firmware keeps fc0T at Mn=1350 RPM without macOS
+ * thermalmonitord, and Tf*6 keys are boot-latched peak holds).
+ *
+ * Every temperature is in tenths of a degree Celsius (deci-C: 720 = 72.0 C)
+ * and every fan command is normalized to permille [0..1000] of each fan's live
+ * [F<n>Mn, F<n>Mx] envelope so single-fan (J804) and dual-fan (J414s, J516c)
+ * boards scale identically with zero floating-point arithmetic in kernel mode.
+ */
+#define NTASI_SMC_FAN_START_DECIC           680
+#define NTASI_SMC_FAN_RELEASE_DECIC         620
+#define NTASI_SMC_FAN_EMERGENCY_DECIC       950
+#define NTASI_SMC_FAN_FULL_DECIC            980
+#define NTASI_SMC_FAN_OVERRIDE_DECIC        980
+#define NTASI_SMC_FAN_OVERRIDE_SMOOTH_DECIC 960
+#define NTASI_SMC_FAN_SHUTDOWN_DECIC       1100
+#define NTASI_SMC_FAN_RELEASE_HOLD_MS    20000u
+#define NTASI_SMC_FAN_SLEW_UP_RPM_PER_SEC       200u
+#define NTASI_SMC_FAN_SLEW_UP_EMERG_RPM_PER_SEC 1000u
+#define NTASI_SMC_FAN_SLEW_DOWN_RPM_PER_SEC     100u
+#define NTASI_SMC_FAN_DEADBAND_RPM              75u
+
+struct ntasi_smc_fan_curve_state {
+    bool initialized;
+    bool active;
+    int32_t smoothed_decic;
+    uint32_t cool_hold_ms;
+};
+
+struct ntasi_smc_fan_curve_output {
+    bool active;
+    bool emergency;
+    bool override_user;
+    int32_t smoothed_decic;
+    uint32_t permille; /* 0..1000 of [Mn, Mx] when active; 0 when inactive */
+};
+
+/* Reject negative, +Inf, and NaN IEEE-754 binary32 bit patterns. */
+bool ntasi_smc_fan_target_bits_valid(uint32_t bits);
+
+/* Reset the fan curve filter and hysteresis state. */
+void ntasi_smc_fan_curve_init(struct ntasi_smc_fan_curve_state *state);
+
+/* Evaluate the piecewise temperature-to-permille curve (0..1000). */
+uint32_t ntasi_smc_fan_curve_permille(int32_t temp_decic);
+
+/* Advance the asymmetric EMA filter, hysteresis, and release-hold timer. */
+void ntasi_smc_fan_curve_update(struct ntasi_smc_fan_curve_state *state,
+                                int32_t raw_decic,
+                                uint32_t dt_ms,
+                                struct ntasi_smc_fan_curve_output *out);
+
+/* Slew-rate limit a fan RPM transition within [min_rpm, max_rpm]. */
+uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
+                                uint32_t target_rpm,
+                                uint32_t min_rpm,
+                                uint32_t max_rpm,
+                                uint32_t dt_ms,
+                                bool emergency);
 
 #endif

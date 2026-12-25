@@ -44,7 +44,7 @@ done
 
 mkdir -p "$out" "$shim"
 cp "$wdk_include/km/wdm.h" "$shim/wdm.h"
-sed -i '' 's/\&##_variable/\&_variable/' "$shim/wdm.h"
+sed 's/\&##_variable/\&_variable/' "$shim/wdm.h" > "$shim/wdm.h.tmp" && mv "$shim/wdm.h.tmp" "$shim/wdm.h"
 
 typeset -a km_includes km_flags
 km_includes=(

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * AppleAopAudio -- J414s (M2 Pro / T6020) internal PDM microphone array.
+ * AppleAopAudio -- internal PDM microphone array.
  *
  * KMDF + ACX driver for ACPI\NTAS0081.  See AppleAopAudio.h for the posture and
  * README.md for what is verified, what is assumed, and what has never run.
@@ -10,6 +10,7 @@
 
 #include "AppleAopAudio.h"
 #include "AppleAopT8152.h"
+#include "AppleAopT6030.h"
 
 DRIVER_INITIALIZE DriverEntry;
 
@@ -90,13 +91,31 @@ static VOID AppleAopFillPdmReport(PNTASI_AOP_ADAPTER Adapter,
 
 /* ------------------------------------------------------------ resources -- */
 
+/* J316s IODeviceMemory ranges, ordered as in J316sBoardPkg/AcpiTables/AOPA.asl.
+ * The Asahi T6000 AOP and ADMAC bindings use only the primary DART bank.
+ * Validate the auxiliary bank's reservation without mapping its registers.
+ */
+static const struct {
+    ULONGLONG Base;
+    ULONG Length;
+} AppleAopJ316sResources[] = {
+    { 0x293400000ull, 0x6c000u },
+    { 0x493c00000ull, 0x250000u },
+    { 0x293808000ull, 0x4000u },
+    { 0x293980000ull, 0x34000u },
+    { 0x29380c000ull, 0x4000u } /* NTASI_AOP_RES_DART_AUX */
+};
+C_ASSERT(RTL_NUMBER_OF(AppleAopJ316sResources) == NTASI_AOP_RES_MAX);
+
 static NTSTATUS AppleAopMapResources(PNTASI_AOP_ADAPTER Adapter,
                                      WDFCMRESLIST ResourcesTranslated)
 {
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR memory[NTASI_AOP_RES_MAX];
     ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
     ULONG memIndex = 0;
     ULONG i;
 
+    Adapter->IsT6000 = FALSE;
     for (i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
             WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
@@ -106,40 +125,55 @@ static NTSTATUS AppleAopMapResources(PNTASI_AOP_ADAPTER Adapter,
         if (desc->Type != CmResourceTypeMemory && desc->Type != CmResourceTypeMemoryLarge)
             continue;
         if (memIndex >= NTASI_AOP_RES_MAX)
-            break;
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-        Adapter->Mapped[memIndex] =
-            MmMapIoSpaceEx(desc->u.Memory.Start, desc->u.Memory.Length,
-                           PAGE_NOCACHE | PAGE_READWRITE);
-        if (Adapter->Mapped[memIndex] == NULL)
-            return STATUS_INSUFFICIENT_RESOURCES;
-
-        Adapter->MappedLength[memIndex] = desc->u.Memory.Length;
-        memIndex++;
+        memory[memIndex++] = desc;
     }
 
-    Adapter->ResourceCount = memIndex;
-
-    /*
-     * The _CRS order is a contract with
-     * integration/hardware/m2-pro/aop-audio/AOPA.asl.  A short list means the
-     * SSDT and the driver disagree; guessing which window is missing would be
-     * worse than refusing to start.
-     */
+    /* Select the J316s MMIO layout by its ASC base. Validate the whole
+     * ordered resource set before touching any of its registers. */
     if (memIndex < NTASI_AOP_RES_REQUIRED)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    /*
-     * The SRAM window must be big enough for the bootargs pointer pair to mean
-     * anything.  A truncated window is a mis-sized _CRS, not a hardware fault,
-     * and writing into it would be writing somewhere unknown.
-     */
-    if (Adapter->MappedLength[NTASI_AOP_RES_SRAM] <= NTASI_AOP_BOOTARGS_PTR_SIZE)
+    Adapter->IsT6000 =
+        (ULONGLONG)memory[NTASI_AOP_RES_ASC]->u.Memory.Start.QuadPart ==
+        AppleAopJ316sResources[NTASI_AOP_RES_ASC].Base;
+    if (Adapter->IsT6000) {
+        if (memIndex != RTL_NUMBER_OF(AppleAopJ316sResources))
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (i = 0; i < memIndex; i++) {
+            if (memory[i]->Type != CmResourceTypeMemory ||
+                (ULONGLONG)memory[i]->u.Memory.Start.QuadPart !=
+                    AppleAopJ316sResources[i].Base ||
+                memory[i]->u.Memory.Length != AppleAopJ316sResources[i].Length)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    } else if (memIndex != NTASI_AOP_RES_REQUIRED ||
+               memory[NTASI_AOP_RES_ASC]->u.Memory.Start.QuadPart != 0x2a6400000ll) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (Adapter->MappedLength[NTASI_AOP_RES_ASC] <
-        NTASI_AOP_MBOX_OFFSET + NTASI_AOP_ASC_MMIO_SIZE)
+    }
+
+    if (memory[NTASI_AOP_RES_SRAM]->u.Memory.Length <
+            NTASI_AOP_BOOTARGS_PTR_SIZE + sizeof(ULONG) ||
+        memory[NTASI_AOP_RES_ASC]->u.Memory.Length <
+            NTASI_AOP_MBOX_OFFSET + NTASI_AOP_ASC_MMIO_SIZE ||
+        memory[NTASI_AOP_RES_DART]->u.Memory.Length < 0x4000u ||
+        memory[NTASI_AOP_RES_ADMAC]->u.Memory.Length < 0x34000u)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
+    for (i = 0; i < NTASI_AOP_RES_REQUIRED; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = memory[i];
+
+        Adapter->Mapped[i] =
+            MmMapIoSpaceEx(desc->u.Memory.Start, desc->u.Memory.Length,
+                           PAGE_NOCACHE | PAGE_READWRITE);
+        if (Adapter->Mapped[i] == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        Adapter->MappedLength[i] = desc->u.Memory.Length;
+    }
+
+    Adapter->ResourceCount = memIndex;
     return STATUS_SUCCESS;
 }
 
@@ -159,44 +193,30 @@ static VOID AppleAopUnmapResources(PNTASI_AOP_ADAPTER Adapter)
 }
 
 /*
- * The boot policy.  AUTO is the default and is what the shipped INF writes.
- * The other three exist so a hardware session can pin the behaviour without a
- * rebuild:
- *   1 FORCE_ATTACH  never write CPU_CONTROL or the bootargs
- *   2 FORCE_COLD    always patch and start, even if CPU_RUN is already set
- *   3 PROBE_ONLY    take the five measurements and stop
+ * J316s defaults to AUTO after the distinct _CRS profile is validated.
+ * Its override is independent of the INF's legacy J414s probe policy.
  */
 static VOID AppleAopReadBootPolicy(PNTASI_AOP_ADAPTER Adapter, WDFDEVICE Device)
 {
     WDFKEY key = NULL;
     ULONG value = 0;
     DECLARE_CONST_UNICODE_STRING(name, L"BootPolicy");
+    DECLARE_CONST_UNICODE_STRING(j316sName, L"J316sBootPolicy");
     NTSTATUS status;
 
     Adapter->BootPolicy = NTASI_AOP_BOOT_POLICY_AUTO;
 
     status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
                                       WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (!NT_SUCCESS(status))
-        return;
+    if (NT_SUCCESS(status)) {
+        status = WdfRegistryQueryULong(key, Adapter->IsT6000 ? &j316sName : &name, &value);
+        if (NT_SUCCESS(status) && value <= (ULONG)NTASI_AOP_BOOT_POLICY_PROBE_ONLY)
+            Adapter->BootPolicy = (enum ntasi_aop_boot_policy)value;
+        WdfRegistryClose(key);
+    }
 
-    status = WdfRegistryQueryULong(key, &name, &value);
-    if (NT_SUCCESS(status) && value <= (ULONG)NTASI_AOP_BOOT_POLICY_PROBE_ONLY)
-        Adapter->BootPolicy = (enum ntasi_aop_boot_policy)value;
-
-    /*
-     * Mirror the effective policy into the telemetry block HERE, next to the
-     * bit that vouches for it.  AppleAopProbeBoot also writes this field, but
-     * it does not run on every path (a boot that dies in MAP_RESOURCES never
-     * reaches it) -- so setting the sampled bit here while leaving the value to
-     * ProbeBoot would vouch for a zero that means AUTO by default rather than
-     * by measurement.  A missing registry value legitimately means AUTO, and
-     * that is what is recorded.
-     */
     Adapter->Telemetry.BootPolicy = (ULONG)Adapter->BootPolicy;
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_BOOT_POLICY;
-
-    WdfRegistryClose(key);
 }
 
 /* --------------------------------------------- persistent start evidence -- */
@@ -268,6 +288,7 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
                                     WDFCMRESLIST ResourcesTranslated)
 {
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
+    NTSTATUS dartStatus;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
@@ -295,6 +316,20 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
         return status;
     }
 
+    /* Detect T6030 / J514s (M3 Pro) by its ASC physical base 0x374400000ULL. */
+    if (AppleAopT6030DetectResources(ResourcesTranslated)) {
+        AppleAopSetStage(adapter, NTASI_AOP_STAGE_BRINGUP);
+        status = AppleAopT6030PrepareHardware(adapter, ResourcesTranslated);
+        adapter->Telemetry.LastError = (LONG)status;
+        adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_LAST_ERROR;
+        if (NT_SUCCESS(status)) {
+            AppleAopSetStage(adapter, NTASI_AOP_STAGE_COMPLETE);
+        } else {
+            AppleAopPublishTelemetry(adapter, TRUE);
+        }
+        return status;
+    }
+
     AppleAopSetStage(adapter, NTASI_AOP_STAGE_MAP_RESOURCES);
     status = AppleAopMapResources(adapter, ResourcesTranslated);
     if (!NT_SUCCESS(status)) {
@@ -305,17 +340,17 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     }
 
     adapter->Mailbox = (PUCHAR)adapter->Mapped[NTASI_AOP_RES_ASC] + NTASI_AOP_MBOX_OFFSET;
+    AppleAopReadBootPolicy(adapter, Device);
 
     /*
-     * Inspect aop_dart FIRST and unconditionally, because its answer is worth a
-     * boot on its own and does not depend on the coprocessor coming up.  A
-     * translating DART is not fatal here: the AOP still gets brought up, the
-     * capture path just never arms.
+     * AFK begins DMA during its own handshake, before ADMAC starts. Keep
+     * the devnode available for boot telemetry if either DART stream lacks
+     * the physical addressing required by this driver.
      */
     AppleAopSetStage(adapter, NTASI_AOP_STAGE_DART_INSPECT);
-    (VOID)AppleAopDartInspect(adapter);
+    dartStatus = AppleAopDartInspect(adapter);
 
-    if (adapter->BootPolicy == NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {
+    if (adapter->BootPolicy == NTASI_AOP_BOOT_POLICY_PROBE_ONLY || !NT_SUCCESS(dartStatus)) {
         /*
          * Measure and stop.  This is the mode that answers "was the AOP already
          * running?" with certainty and without writing a single register.
@@ -387,7 +422,14 @@ NTSTATUS AppleAopEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
         return STATUS_SUCCESS;
     }
 
-    if (adapter->HardwareReady) {
+    if (adapter->IsT6030) {
+        AppleAopT6030ReleaseHardware(adapter);
+        adapter->Telemetry.Stage = (UCHAR)NTASI_AOP_STAGE_RELEASED;
+        AppleAopPublishTelemetry(adapter, TRUE);
+        return STATUS_SUCCESS;
+    }
+
+    if (adapter->AscReady) {
         AppleAopTearDown(adapter);
         adapter->HardwareReady = FALSE;
     }
@@ -408,31 +450,84 @@ NTSTATUS AppleAopEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
 
 NTSTATUS AppleAopEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
-    UNREFERENCED_PARAMETER(Device);
-    UNREFERENCED_PARAMETER(PreviousState);
-    /*
-     * All bring-up happens in PrepareHardware.  There is nothing to resume:
-     * no stream is running at D0 entry, and the AOP is never stopped on the way
-     * down, so its firmware state survives.
-     */
+    PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
+
+    if (adapter->IsT8152) {
+        AppleAopT8152D0Entry(adapter, PreviousState);
+    } else if (adapter->IsT6030) {
+        AppleAopT6030D0Entry(adapter);
+    } else if (PreviousState == WdfPowerDeviceD3 &&
+               adapter->HardwareReady &&
+               adapter->BootPolicy != NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {
+        WdfWaitLockAcquire(adapter->TransportLock, NULL);
+        AppleAopResume(adapter, adapter->HibernateExit);
+        WdfWaitLockRelease(adapter->TransportLock);
+    }
     return STATUS_SUCCESS;
 }
 
 NTSTATUS AppleAopEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
-
-    UNREFERENCED_PARAMETER(TargetState);
+    BOOLEAN hibernating =
+        (TargetState == WdfPowerDeviceD3 &&
+         (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate ||
+          WdfDeviceGetSystemPowerAction(Device) == PowerActionShutdownOff)) ? TRUE : FALSE;
 
     if (adapter->IsT8152) {
-        AppleAopT8152D0Exit(adapter);
+        AppleAopT8152D0Exit(adapter, hibernating);
+        return STATUS_SUCCESS;
+    }
+
+    if (adapter->IsT6030) {
+        AppleAopT6030D0Exit(adapter);
         return STATUS_SUCCESS;
     }
 
     WdfWaitLockAcquire(adapter->TransportLock, NULL);
     AppleAopCaptureStop(adapter);
+    adapter->HibernateExit = hibernating;
     WdfWaitLockRelease(adapter->TransportLock);
     return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------ speakerguardd v2 ownership -- */
+
+static uintptr_t AppleAopRequestOwnerToken(WDFREQUEST Request)
+{
+    PIRP irp = WdfRequestWdmGetIrp(Request);
+
+    if (irp != NULL) {
+        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(irp);
+
+        if (irpSp != NULL && irpSp->FileObject != NULL) {
+            return (uintptr_t)irpSp->FileObject;
+        }
+    }
+    return (uintptr_t)WdfRequestGetFileObject(Request);
+}
+
+static NTSTATUS AppleAopWdmFileCleanupOrClose(WDFDEVICE Device, PIRP Irp)
+{
+    PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT wdmFile = (irpSp != NULL) ? irpSp->FileObject : NULL;
+
+    if (adapter != NULL && adapter->IsT8152 && wdmFile != NULL &&
+        ExAcquireRundownProtection(&adapter->T8152Rundown)) {
+        PNTASI_AOP_T8152_STATE t8152 = adapter->T8152;
+
+        if (t8152 != NULL) {
+            AppleAopT8152Sgv2OnFileClose(t8152, (uintptr_t)wdmFile);
+        }
+        ExReleaseRundownProtection(&adapter->T8152Rundown);
+    }
+    /*
+     * Required by KMDF before WdfDeviceWdmDispatchPreprocessedIrp when no
+     * completion routine is installed so ACX receives an intact stack location.
+     */
+    IoSkipCurrentIrpStackLocation(Irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
 }
 
 /* ---------------------------------------------------------------- IOCTL -- */
@@ -499,17 +594,16 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
             status = STATUS_NOT_SUPPORTED;
             break;
         }
-        if (OutputLength < sizeof(*report)) {
+        if (OutputLength < NTASI_AOP_T8152_STATUS_V1_SIZE) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*report),
+        status = WdfRequestRetrieveOutputBuffer(Request, NTASI_AOP_T8152_STATUS_V1_SIZE,
                                                 (PVOID *)&report, NULL);
         if (!NT_SUCCESS(status))
             break;
 
-        AppleAopT8152FillStatusReport(adapter->T8152, report);
-        written = sizeof(*report);
+        written = AppleAopT8152CopyStatusReport(adapter->T8152, report, OutputLength);
         status = STATUS_SUCCESS;
         break;
     }
@@ -517,7 +611,8 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
     case IOCTL_NTASI_AOP_SENSOR_GET_INFO: {
         PNTASI_AOP_SENSOR_BROKER_INFO info = NULL;
 
-        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+        if ((!adapter->IsT8152 || adapter->T8152 == NULL) &&
+            (!adapter->IsT6030 || adapter->T6030 == NULL)) {
             status = STATUS_NOT_SUPPORTED;
             break;
         }
@@ -530,7 +625,9 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         if (!NT_SUCCESS(status))
             break;
 
-        status = AppleAopT8152SensorGetInfo(adapter->T8152, info);
+        status = adapter->IsT6030
+                     ? AppleAopT6030SensorGetInfo(adapter->T6030, info)
+                     : AppleAopT8152SensorGetInfo(adapter->T8152, info);
         if (NT_SUCCESS(status))
             written = sizeof(*info);
         break;
@@ -542,7 +639,8 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         NTASI_AOP_SENSOR_EPIC_REQ reqCopy;
         NTASI_AOP_SENSOR_EPIC_RESP respCopy;
 
-        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+        if ((!adapter->IsT8152 || adapter->T8152 == NULL) &&
+            (!adapter->IsT6030 || adapter->T6030 == NULL)) {
             status = STATUS_NOT_SUPPORTED;
             break;
         }
@@ -561,7 +659,9 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
 
         reqCopy = *req;
         RtlZeroMemory(&respCopy, sizeof(respCopy));
-        status = AppleAopT8152SensorEpicCall(adapter->T8152, &reqCopy, &respCopy);
+        status = adapter->IsT6030
+                     ? AppleAopT6030SensorEpicCall(adapter->T6030, &reqCopy, &respCopy)
+                     : AppleAopT8152SensorEpicCall(adapter->T8152, &reqCopy, &respCopy);
         if (NT_SUCCESS(status)) {
             *resp = respCopy;
             written = sizeof(*resp);
@@ -572,7 +672,8 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
     case IOCTL_NTASI_AOP_SENSOR_POLL_REPORTS: {
         PNTASI_AOP_SENSOR_POLL_OUT out = NULL;
 
-        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+        if ((!adapter->IsT8152 || adapter->T8152 == NULL) &&
+            (!adapter->IsT6030 || adapter->T6030 == NULL)) {
             status = STATUS_NOT_SUPPORTED;
             break;
         }
@@ -585,9 +686,133 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         if (!NT_SUCCESS(status))
             break;
 
-        status = AppleAopT8152SensorPollReports(adapter->T8152, out);
+        status = adapter->IsT6030
+                     ? AppleAopT6030SensorPollReports(adapter->T6030, out)
+                     : AppleAopT8152SensorPollReports(adapter->T8152, out);
         if (NT_SUCCESS(status))
             written = sizeof(*out);
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_SGV2_GET_INFO: {
+        PNTASI_MCA_SGV2_INFO info = NULL;
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        if (OutputLength < sizeof(*info)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*info),
+                                                (PVOID *)&info, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        status = AppleAopT8152Sgv2GetInfo(adapter->T8152, info);
+        if (NT_SUCCESS(status))
+            written = sizeof(*info);
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_SGV2_ACQUIRE: {
+        uintptr_t ownerToken = AppleAopRequestOwnerToken(Request);
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        status = AppleAopT8152Sgv2Acquire(adapter->T8152, ownerToken);
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_SGV2_PROVISION_PROFILE: {
+        PNTASI_MCA_SGV2_PROFILE_PROVISION prov = NULL;
+        NTASI_MCA_SGV2_PROFILE_PROVISION provCopy;
+        uintptr_t ownerToken = AppleAopRequestOwnerToken(Request);
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        if (InputLength < sizeof(*prov)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*prov),
+                                               (PVOID *)&prov, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        provCopy = *prov;
+        status = AppleAopT8152Sgv2ProvisionProfile(adapter->T8152, ownerToken, &provCopy);
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_SGV2_SET_CROSSOVER: {
+        PNTASI_MCA_SGV2_CROSSOVER_REQ req = NULL;
+        NTASI_MCA_SGV2_CROSSOVER_REQ reqCopy;
+        uintptr_t ownerToken = AppleAopRequestOwnerToken(Request);
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        if (InputLength < sizeof(*req)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req),
+                                               (PVOID *)&req, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        reqCopy = *req;
+        status = AppleAopT8152Sgv2SetCrossover(adapter->T8152, ownerToken, &reqCopy);
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_SGV2_RENEW_LEASE: {
+        PNTASI_MCA_SGV2_LEASE_REQ req = NULL;
+        PNTASI_MCA_SGV2_LEASE_RESP resp = NULL;
+        NTASI_MCA_SGV2_LEASE_REQ reqCopy;
+        NTASI_MCA_SGV2_LEASE_RESP respCopy;
+        uintptr_t ownerToken = AppleAopRequestOwnerToken(Request);
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        if (InputLength < sizeof(*req) || OutputLength < sizeof(*resp)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req),
+                                               (PVOID *)&req, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*resp),
+                                                (PVOID *)&resp, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        /* METHOD_BUFFERED aliases input and output buffers; copy req first. */
+        reqCopy = *req;
+        RtlZeroMemory(&respCopy, sizeof(respCopy));
+        status = AppleAopT8152Sgv2RenewLease(adapter->T8152, ownerToken, &reqCopy, &respCopy);
+        if (NT_SUCCESS(status)) {
+            *resp = respCopy;
+            written = sizeof(*resp);
+        }
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_SGV2_RELEASE_LEASE: {
+        uintptr_t ownerToken = AppleAopRequestOwnerToken(Request);
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        status = AppleAopT8152Sgv2ReleaseLease(adapter->T8152, ownerToken);
         break;
     }
 
@@ -634,6 +859,22 @@ NTSTATUS AppleAopEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
 
+    /*
+     * Hook IRP_MJ_CLEANUP / IRP_MJ_CLOSE via WDM preprocess callbacks rather
+     * than WdfDeviceInitSetFileObjectConfig so we never collide with ACX's
+     * class-extension file-object management, while guaranteeing immediate
+     * owner-token revocation and amp mute whenever speakerguardd closes or
+     * crashes.
+     */
+    status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
+        DeviceInit, AppleAopWdmFileCleanupOrClose, IRP_MJ_CLEANUP, NULL, 0);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
+        DeviceInit, AppleAopWdmFileCleanupOrClose, IRP_MJ_CLOSE, NULL, 0);
+    if (!NT_SUCCESS(status))
+        return status;
+
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, NTASI_AOP_ADAPTER);
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status))
@@ -642,6 +883,15 @@ NTSTATUS AppleAopEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     adapter = AppleAopGetContext(device);
     RtlZeroMemory(adapter, sizeof(*adapter));
     adapter->Device = device;
+    /*
+     * Keep T8152Rundown closed until AppleAopT8152PrepareHardware finishes
+     * initializing locks/MMIO and re-opens it, so WDM IRP_MJ_CLEANUP/CLOSE
+     * callbacks can never race half-initialized or torn-down T8152 state.
+     */
+    ExInitializeRundownProtection(&adapter->T8152Rundown);
+    ExWaitForRundownProtectionRelease(&adapter->T8152Rundown);
+    ExRundownCompleted(&adapter->T8152Rundown);
+    adapter->T8152RundownActive = FALSE;
     adapter->Telemetry.Version = NTASI_AOP_TELEMETRY_VERSION;
     adapter->Telemetry.Size = sizeof(adapter->Telemetry);
     adapter->Telemetry.AdmacChannel = NTASI_AOP_MIC_ADMAC_CHANNEL;

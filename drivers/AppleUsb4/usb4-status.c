@@ -86,19 +86,35 @@ static const char *IommuModeName(uint8_t m)
     }
 }
 
+static const char *TbIpStateName(uint32_t s)
+{
+    switch (s) {
+    case APPLE_USB4_TBIP_OFF:         return "OFF";
+    case APPLE_USB4_TBIP_DISCOVERING: return "DISCOVERING";
+    case APPLE_USB4_TBIP_LOGGING_IN:  return "LOGGING_IN";
+    case APPLE_USB4_TBIP_CONNECTED:   return "CONNECTED";
+    default: return "?";
+    }
+}
+
 static void PrintStatus(HANDLE h)
 {
     APPLE_USB4_STATUS_RESPONSE resp;
-    DWORD ret = 0;
+    APPLE_USB4_NET_STATUS_RESPONSE netResp;
+    DWORD ret = 0, netRet = 0;
     mem_zero(&resp, sizeof(resp));
+    mem_zero(&netResp, sizeof(netResp));
     if (!DeviceIoControl(h, IOCTL_APPLE_USB4_GET_STATUS, NULL, 0,
                          &resp, sizeof(resp), &ret, NULL)) {
         print_fmt("GET_STATUS failed: err=%lu\n", GetLastError());
         return;
     }
+    int haveNet = DeviceIoControl(h, IOCTL_APPLE_USB4_GET_NET_STATUS, NULL, 0,
+                                  &netResp, sizeof(netResp), &netRet, NULL) ? 1 : 0;
 
-    print_fmt("AppleUsb4 v%u chip=0x%x board=0x%x guest_mask=0x%x handoff=%u(%u secs) polls=%u\n",
+    print_fmt("AppleUsb4 v%u chip=0x%x board=0x%x guest_mask=0x%x proxy_usb4=0x%x handoff=%u(%u secs) polls=%u\n",
               resp.Version, resp.ChipId, resp.BoardId, resp.GuestPortMask,
+              haveNet ? netResp.ProxyUsb4PortMask : 0u,
               resp.HandoffValid, resp.HandoffSections, resp.PollTicks);
     print_fmt("  Policy: source=%s tbt_iommu=%s pcie_rebar=%s dram=0x%llx+%lluMiB\n",
               resp.PolicyFromHandoff ? "UEFI-AUCT" : "default",
@@ -113,8 +129,9 @@ static void PrintStatus(HANDLE h)
             print_fmt("  Port %u: [not guest-owned / proxy-reserved]\n", i);
             continue;
         }
-        print_fmt("  Port %u: state=%s starts=%u last_err=0x%08x fail_stage=%u cable=0x%x drom=%uB\n",
-                  p->PortIndex, StateName(p->State), p->StartCount, p->LastError,
+        print_fmt("  Port %u%s: state=%s starts=%u last_err=0x%08x fail_stage=%u cable=0x%x drom=%uB\n",
+                  p->PortIndex, (p->Present == 2u) ? " [PROXY-SHARED USB4-ONLY]" : "",
+                  StateName(p->State), p->StartCount, p->LastError,
                   p->FailStage, p->CableInfo, p->DromLength);
         print_fmt("    ACIO : RTKit=v%u M3_STAT=0x%08x hops=%u DART=(0x%08x,0x%08x,0x%08x) faults=%u\n",
                   p->RtkitVersion, p->M3Stat, p->HopCount,
@@ -153,6 +170,24 @@ static void PrintStatus(HANDLE h)
                   (unsigned long long)p->EgpuVramBarBase,
                   (unsigned long long)p->PortMmio64Base,
                   (unsigned long long)(p->PortMmio64Size / (1024ULL * 1024ULL)));
+        if (haveNet && netResp.Ports[i].Present) {
+            const APPLE_USB4_PORT_NET_STATUS *n = &netResp.Ports[i];
+            print_fmt("    TBIP : state=%s nhiAdp=%u txHop=%u rxHop=%u e2e=%u peerNet=%u(stns=0x%x) login=(%u/%u) ring1=%u\n",
+                      TbIpStateName(n->TbIpState), n->HostNhiPort, n->LocalTxHop, n->RemoteTxHop,
+                      n->UseE2e, n->PeerHasNetwork, n->PeerPrtcstns, n->LoginSent, n->LoginReceived, n->Ring1Active);
+            print_fmt("           mac=%02x:%02x:%02x:%02x:%02x:%02x peer=%02x:%02x:%02x:%02x:%02x:%02x ethTx=%llu(%lluB) ethRx=%llu(%lluB) drops=%llu\n",
+                      n->LocalMac[0], n->LocalMac[1], n->LocalMac[2], n->LocalMac[3], n->LocalMac[4], n->LocalMac[5],
+                      n->PeerMac[0], n->PeerMac[1], n->PeerMac[2], n->PeerMac[3], n->PeerMac[4], n->PeerMac[5],
+                      (unsigned long long)n->EthTxPackets, (unsigned long long)n->EthTxBytes,
+                      (unsigned long long)n->EthRxPackets, (unsigned long long)n->EthRxBytes,
+                      (unsigned long long)n->RxDrops);
+            print_fmt("           diag props=%u(%u dw) rx=(login:%u resp:%u logout:%u st:%u) loginRx=[%u r=0x%x s=0x%x hop=%u] respRx=[%u st=%u m0=0x%08x m1=0x%08x mlen=%u]\n",
+                      n->PropsQueried, n->PropsLen,
+                      n->LoginRxCount, n->LoginRespRxCount, n->LogoutRxCount, n->StatusRxCount,
+                      n->DiagLoginRx[0], n->DiagLoginRx[1], n->DiagLoginRx[2], n->DiagLoginRx[3],
+                      n->DiagLoginRespRx[0], n->DiagLoginRespRx[1], n->DiagLoginRespRx[2], n->DiagLoginRespRx[3],
+                      n->DiagLoginRespMacLen);
+        }
     }
 }
 

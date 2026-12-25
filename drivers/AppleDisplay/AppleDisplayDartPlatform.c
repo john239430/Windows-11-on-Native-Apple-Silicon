@@ -92,14 +92,39 @@ static VOID AppleDisplayDartPublishBarrier(void *Opaque)
     KeMemoryBarrier();
 }
 
-static int AppleDisplayDartInvalidate(void *Opaque)
+int AppleDisplayDartPlatformInvalidate(
+    _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Platform)
 {
-    PAPPLE_DISPLAY_DART_PLATFORM Platform = Opaque;
     uint32_t PollReads;
 
+    if (Platform == NULL)
+        return -1;
+    if (Platform->IsT6000) {
+        uint32_t Command = 0;
+        uint32_t Poll;
+
+        if (Platform->Sid > 31u)
+            return -1;
+        KeMemoryBarrier();
+        if (AppleDisplayDartWrite32(Platform, 0x0034u, 1u << Platform->Sid) != 0 ||
+            AppleDisplayDartWrite32(Platform, 0x0020u, 0x00100000u) != 0)
+            return -1;
+        for (Poll = 0u; Poll < 4096u; Poll++) {
+            if (AppleDisplayDartRead32(Platform, 0x0020u, &Command) != 0)
+                return -1;
+            if ((Command & 0x00000004u) == 0u)
+                return 0;
+        }
+        return -1;
+    }
     return ntasi_dart_t8110_handoff_invalidate(
         &Platform->Io, Platform->Sid,
         NTASI_DART_T8110_HANDOFF_MAX_POLLS, &PollReads);
+}
+
+static int AppleDisplayDartInvalidate(void *Opaque)
+{
+    return AppleDisplayDartPlatformInvalidate(Opaque);
 }
 
 static const struct ntasi_dart_handoff_ops AppleDisplayDartOps = {
@@ -206,6 +231,88 @@ NTSTATUS AppleDisplayDartPlatformAttach(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     Platform->Attached = TRUE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayDartPlatformAttachT6000Mmio(
+    _Out_ PAPPLE_DISPLAY_DART_PLATFORM Platform,
+    _In_reads_bytes_(RegisterLength) PUCHAR Registers,
+    _In_ SIZE_T RegisterLength, _In_ ULONG Sid)
+{
+    uint32_t Config = 0;
+    uint32_t Enabled = 0;
+    uint32_t Tcr = 0;
+    uint32_t Ttbr0 = 0;
+    uint64_t RootPhysical;
+
+    if (Platform == NULL || Registers == NULL || Sid > 31u ||
+        RegisterLength < 0x0200u + (SIZE_T)(Sid + 1u) * 0x10u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(Platform, sizeof(*Platform));
+    Platform->Registers = Registers;
+    Platform->RegisterLength = RegisterLength;
+    Platform->Sid = Sid;
+    Platform->IsT6000 = TRUE;
+    Platform->Io.context = Platform;
+    Platform->Io.read32 = AppleDisplayDartRead32;
+    Platform->Io.write32 = AppleDisplayDartWrite32;
+    Platform->Io.barrier = AppleDisplayDartBarrier;
+
+    if (AppleDisplayDartRead32(Platform, 0x0060u, &Config) != 0 ||
+        AppleDisplayDartRead32(Platform, 0x00fcu, &Enabled) != 0 ||
+        AppleDisplayDartRead32(Platform, 0x0100u + 4u * Sid, &Tcr) != 0 ||
+        AppleDisplayDartRead32(Platform, 0x0200u + 0x10u * Sid, &Ttbr0) != 0) {
+        RtlZeroMemory(Platform, sizeof(*Platform));
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if ((Tcr & 0x00000080u) == 0u || (Tcr & 0x00000100u) != 0u ||
+        (Ttbr0 & 0x80000000u) == 0u) {
+        RtlZeroMemory(Platform, sizeof(*Platform));
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    RootPhysical = (uint64_t)(Ttbr0 & 0x7fffffffu) << 12u;
+    if (RootPhysical == 0u ||
+        (RootPhysical & (NTASI_DART_PAGE_SIZE - 1u)) != 0u ||
+        (RootPhysical >> 42u) != 0u) {
+        RtlZeroMemory(Platform, sizeof(*Platform));
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Platform->Snapshot.protect = Config;
+    Platform->Snapshot.tcr = Tcr;
+    Platform->Snapshot.ttbr = Ttbr0;
+    Platform->Snapshot.root_physical = RootPhysical;
+    Platform->Snapshot.sid_count = 32u;
+    Platform->Snapshot.sid = (uint8_t)Sid;
+    Platform->Snapshot.pa_width = 42u;
+    Platform->Snapshot.valid = 1u;
+    Platform->RootPhysical.QuadPart = (LONGLONG)RootPhysical;
+    Platform->RootVa = MmMapIoSpaceEx(
+        Platform->RootPhysical, NTASI_DART_PAGE_SIZE,
+        PAGE_READWRITE | PAGE_NOCACHE);
+    if (Platform->RootVa == NULL) {
+        RtlZeroMemory(Platform, sizeof(*Platform));
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    Platform->Attached = TRUE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayDartPlatformInitHandoff(
+    _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Platform,
+    _In_ uint64_t IovaBase, _In_ uint64_t IovaLength)
+{
+    uint64_t *Roots[NTASI_DART_HANDOFF_ROOT_COUNT];
+    int CoreStatus;
+
+    if (Platform == NULL || !Platform->Attached || Platform->RootVa == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Roots[0] = Platform->RootVa;
+    CoreStatus = ntasi_dart_handoff_init(
+        &Platform->Runtime, Roots, IovaBase, IovaLength,
+        &AppleDisplayDartOps, Platform);
+    if (CoreStatus != NTASI_DART_HANDOFF_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     return STATUS_SUCCESS;
 }
 

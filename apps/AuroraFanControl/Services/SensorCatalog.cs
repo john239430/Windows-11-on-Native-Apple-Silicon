@@ -36,7 +36,7 @@ public static class SensorCatalog
     // Order here is the order of the cards.
     public static readonly (string Name, string[] Prefixes)[] Subsystems =
     {
-        ("CPU",     new[] { "Tp", "Te", "Tc" }),
+        ("CPU",     new[] { "Tp", "Te", "Tc", "TV", "Tf" }),
         ("GPU",     new[] { "Tg", "TG" }),
         ("Battery", new[] { "TB" }),
         ("SSD",     new[] { "TH", "Th" }),
@@ -64,7 +64,7 @@ public static class SensorCatalog
         if (key.Length < 2) return Category.Other;
         return key[1] switch
         {
-            'p' or 'c' or 'C' => Category.Cpu,
+            'p' or 'c' or 'C' or 'V' or 'f' => Category.Cpu,
             'g' or 'G' => Category.Gpu,
             'H' or 'h' => Category.Storage,
             'B' => Category.Battery,
@@ -76,7 +76,7 @@ public static class SensorCatalog
 
     private static string PrefixName(string key) => key[..2] switch
     {
-        "Tp" => $"CPU ({key})",
+        "Tp" or "TV" or "Tf" => $"CPU ({key})",
         "Tg" or "TG" => $"GPU ({key})",
         "TH" => $"Storage ({key})",
         "TB" => $"Battery ({key})",

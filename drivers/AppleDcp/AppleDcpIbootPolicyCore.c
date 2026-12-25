@@ -5,7 +5,8 @@
 
 uint32_t asi_dcp_target_fps_16_16(uint32_t width, uint32_t height)
 {
-    if (width == ASI_DCP_J414S_WIDTH && height == ASI_DCP_J414S_HEIGHT)
+    if ((width == ASI_DCP_J414S_WIDTH && height == ASI_DCP_J414S_HEIGHT) ||
+        (width == 3456u && height == 2234u))
         return ASI_DCP_J414S_TARGET_FPS;
     return 60u << 16;
 }

@@ -29,6 +29,8 @@ struct agxw_tdr_idle_snapshot {
     uint32_t scheduler_notify_acknowledged;
     uint32_t preempt_transaction_busy;
     uint32_t producer_poisoned;
+    uint32_t firmware_halted;
+    uint32_t devctrl_in_flight;
 };
 
 enum agxw_tdr_idle_blocker {
@@ -46,6 +48,8 @@ enum agxw_tdr_idle_blocker {
     AGXW_TDR_IDLE_BLOCK_DPC = 1u << 11,
     AGXW_TDR_IDLE_BLOCK_NOTIFY = 1u << 12,
     AGXW_TDR_IDLE_BLOCK_POISON = 1u << 13,
+    AGXW_TDR_IDLE_BLOCK_FIRMWARE_HALTED = 1u << 14,
+    AGXW_TDR_IDLE_BLOCK_DEVCTRL = 1u << 15,
 };
 
 uint32_t agxw_tdr_idle_blocker_mask(
@@ -97,5 +101,9 @@ uint32_t agxw_tdr_transient_owner_mask_make(
     uint32_t application_completion,
     uint32_t legacy_scheduler,
     uint32_t preempt_notification);
+
+uint8_t agxw_pmgr_gfx_is_clocked_active(uint32_t pmgr_reg);
+
+uint8_t agxw_pmgr_gfx_restart_ready(uint32_t reg);
 
 #endif /* AGXW_TDR_POLICY_H */

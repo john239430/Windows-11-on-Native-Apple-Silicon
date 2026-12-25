@@ -129,53 +129,125 @@ NTSTATUS AppleDisplayDcpPlatformPrepareInventory(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
-    if (!NT_SUCCESS(AppleDisplayDartPlatformAttach(
-            &Platform->DcpDart,
-            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DCP_DART].Base,
-            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DCP_DART].Length,
-            APPLE_DISPLAY_DCP_DART_SID)) ||
-        !NT_SUCCESS(AppleDisplayDartPlatformAttach(
-            &Platform->ScanoutDart,
-            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Base,
-            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Length,
-            APPLE_DISPLAY_SCANOUT_DART_SID))) {
-        (void)AppleDisplayDartPlatformRelease(&Platform->ScanoutDart);
-        (void)AppleDisplayDartPlatformRelease(&Platform->DcpDart);
-        AppleDisplayDcpUnmapAll(Platform);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    if (!NT_SUCCESS(AppleDisplayRtkitPlatformPrepare(
-            &Platform->Rtkit,
-            Platform->Mmio[ASI_DISP_DCP_RESOURCE_REG3].Base,
-            Platform->Mmio[ASI_DISP_DCP_RESOURCE_REG3].Length,
-            &Platform->DcpDart))) {
-        (void)AppleDisplayDartPlatformRelease(&Platform->ScanoutDart);
-        (void)AppleDisplayDartPlatformRelease(&Platform->DcpDart);
-        AppleDisplayDcpUnmapAll(Platform);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    /*
-     * OPTIONAL piodma adoption (disp0_dart stream 4) for the IOMFB D201
-     * map_piodma callback.  Strictly best-effort: failure leaves both
-     * pointers NULL and D201 keeps its safe reject path -- the proven IBOOT
-     * boot never touches any of this.  Root aliasing decides the write
-     * path: if iBoot pointed stream 4 at the same root table stream 0 uses,
-     * a second handoff runtime over that root would double-claim L1 slots
-     * against the scanout runtime's bookkeeping, so mappings are routed
-     * through the scanout runtime and only the TLB maintenance uses the
-     * stream-4 attach (see the header note in AppleDisplayRtkitPlatform.h).
-     */
-    if (NT_SUCCESS(AppleDisplayDartPlatformAttach(
-            &Platform->PiodmaDart,
-            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Base,
-            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Length,
-            APPLE_DISPLAY_PIODMA_DART_SID))) {
-        Platform->Rtkit.PiodmaMapDart =
-            Platform->PiodmaDart.Snapshot.root_physical ==
-                    Platform->ScanoutDart.Snapshot.root_physical
-                ? &Platform->ScanoutDart
-                : &Platform->PiodmaDart;
-        Platform->Rtkit.PiodmaSidDart = &Platform->PiodmaDart;
+    {
+        BOOLEAN IsT6000 =
+            Platform->Inventory.memory[ASI_DISP_DCP_RESOURCE_REG0].start ==
+            ASI_DISP_T6000_DCP_REG0_BASE;
+        BOOLEAN PiodmaAttached = FALSE;
+
+        if (IsT6000) {
+            uint64_t ChosenIovaBase = 0;
+            uint32_t Slot;
+            const uint64_t *DcpRoot;
+            const uint64_t *DispRoot;
+            const uint64_t *PiodmaRoot = NULL;
+
+            if (!NT_SUCCESS(AppleDisplayDartPlatformAttachT6000Mmio(
+                    &Platform->DcpDart,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DCP_DART].Base,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DCP_DART].Length,
+                    APPLE_DISPLAY_T6000_DCP_DART_SID)) ||
+                !NT_SUCCESS(AppleDisplayDartPlatformAttachT6000Mmio(
+                    &Platform->ScanoutDart,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Base,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Length,
+                    APPLE_DISPLAY_SCANOUT_DART_SID))) {
+                (void)AppleDisplayDartPlatformRelease(&Platform->ScanoutDart);
+                (void)AppleDisplayDartPlatformRelease(&Platform->DcpDart);
+                AppleDisplayDcpUnmapAll(Platform);
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            if (NT_SUCCESS(AppleDisplayDartPlatformAttachT6000Mmio(
+                    &Platform->PiodmaDart,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Base,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Length,
+                    APPLE_DISPLAY_PIODMA_DART_SID))) {
+                PiodmaAttached = TRUE;
+                if (Platform->PiodmaDart.Snapshot.root_physical !=
+                    Platform->ScanoutDart.Snapshot.root_physical) {
+                    PiodmaRoot = (const uint64_t *)Platform->PiodmaDart.RootVa;
+                }
+            }
+            DcpRoot = (const uint64_t *)Platform->DcpDart.RootVa;
+            DispRoot = (const uint64_t *)Platform->ScanoutDart.RootVa;
+            for (Slot = 8u; Slot <= 118u; Slot++) {
+                uint32_t Run;
+                BOOLEAN FreeRun = TRUE;
+
+                for (Run = 0u; Run < NTASI_DART_HANDOFF_MAX_WINDOWS; Run++) {
+                    if (DcpRoot[Slot + Run] != 0u ||
+                        DispRoot[Slot + Run] != 0u ||
+                        (PiodmaRoot != NULL && PiodmaRoot[Slot + Run] != 0u)) {
+                        FreeRun = FALSE;
+                        break;
+                    }
+                }
+                if (FreeRun) {
+                    ChosenIovaBase =
+                        (uint64_t)Slot * NTASI_DART_HANDOFF_WINDOW_SIZE;
+                    break;
+                }
+            }
+            if (ChosenIovaBase == 0u ||
+                !NT_SUCCESS(AppleDisplayDartPlatformInitHandoff(
+                    &Platform->DcpDart, ChosenIovaBase,
+                    APPLE_DISPLAY_DART_IOVA_LENGTH)) ||
+                !NT_SUCCESS(AppleDisplayDartPlatformInitHandoff(
+                    &Platform->ScanoutDart, ChosenIovaBase,
+                    APPLE_DISPLAY_DART_IOVA_LENGTH)) ||
+                (PiodmaAttached && PiodmaRoot != NULL &&
+                 !NT_SUCCESS(AppleDisplayDartPlatformInitHandoff(
+                     &Platform->PiodmaDart, ChosenIovaBase,
+                     APPLE_DISPLAY_DART_IOVA_LENGTH)))) {
+                (void)AppleDisplayDartPlatformRelease(&Platform->PiodmaDart);
+                (void)AppleDisplayDartPlatformRelease(&Platform->ScanoutDart);
+                (void)AppleDisplayDartPlatformRelease(&Platform->DcpDart);
+                AppleDisplayDcpUnmapAll(Platform);
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+        } else {
+            if (!NT_SUCCESS(AppleDisplayDartPlatformAttach(
+                    &Platform->DcpDart,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DCP_DART].Base,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DCP_DART].Length,
+                    APPLE_DISPLAY_DCP_DART_SID)) ||
+                !NT_SUCCESS(AppleDisplayDartPlatformAttach(
+                    &Platform->ScanoutDart,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Base,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Length,
+                    APPLE_DISPLAY_SCANOUT_DART_SID))) {
+                (void)AppleDisplayDartPlatformRelease(&Platform->ScanoutDart);
+                (void)AppleDisplayDartPlatformRelease(&Platform->DcpDart);
+                AppleDisplayDcpUnmapAll(Platform);
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            if (NT_SUCCESS(AppleDisplayDartPlatformAttach(
+                    &Platform->PiodmaDart,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Base,
+                    Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Length,
+                    APPLE_DISPLAY_PIODMA_DART_SID))) {
+                PiodmaAttached = TRUE;
+            }
+        }
+        if (!NT_SUCCESS(AppleDisplayRtkitPlatformPrepare(
+                &Platform->Rtkit,
+                Platform->Mmio[ASI_DISP_DCP_RESOURCE_REG3].Base,
+                Platform->Mmio[ASI_DISP_DCP_RESOURCE_REG3].Length,
+                &Platform->DcpDart))) {
+            (void)AppleDisplayDartPlatformRelease(&Platform->PiodmaDart);
+            (void)AppleDisplayDartPlatformRelease(&Platform->ScanoutDart);
+            (void)AppleDisplayDartPlatformRelease(&Platform->DcpDart);
+            AppleDisplayDcpUnmapAll(Platform);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        if (PiodmaAttached) {
+            Platform->Rtkit.PiodmaMapDart =
+                Platform->PiodmaDart.Snapshot.root_physical ==
+                        Platform->ScanoutDart.Snapshot.root_physical
+                    ? &Platform->ScanoutDart
+                    : &Platform->PiodmaDart;
+            Platform->Rtkit.PiodmaSidDart = &Platform->PiodmaDart;
+        }
     }
     Platform->PollingOnly = Platform->Inventory.polling_only ? TRUE : FALSE;
     Platform->InterruptsReady =
@@ -218,12 +290,17 @@ NTSTATUS AppleDisplayDcpPlatformRelease(
 NTSTATUS AppleDisplayDcpPlatformAdoptInheritedFramebuffer(
     _Inout_ PAPPLE_DISPLAY_DCP_PLATFORM Platform,
     _In_ PHYSICAL_ADDRESS PhysicalAddress, _In_ SIZE_T Length,
-    _In_ uint32_t Stride, _In_ uint32_t Width, _In_ uint32_t Height)
+    _In_ uint32_t Stride, _In_ uint32_t Width, _In_ uint32_t Height,
+    _Out_opt_ PHYSICAL_ADDRESS *OutResolvedPhysicalAddress)
 {
     uint64_t DcpDva;
     uint64_t ScanoutDva;
+    PHYSICAL_ADDRESS ResolvedPhysical = PhysicalAddress;
     NTSTATUS Status;
 
+    if (OutResolvedPhysicalAddress != NULL) {
+        OutResolvedPhysicalAddress->QuadPart = 0;
+    }
     if (Platform == NULL || !Platform->Present ||
         PhysicalAddress.QuadPart <= 0 || Length == 0) {
         return STATUS_INVALID_PARAMETER;
@@ -234,17 +311,30 @@ NTSTATUS AppleDisplayDcpPlatformAdoptInheritedFramebuffer(
     Status = AppleDisplayDartPlatformFindInheritedMapping(
         &Platform->DcpDart, (uint64_t)PhysicalAddress.QuadPart,
         (uint64_t)Length, &DcpDva);
-    if (!NT_SUCCESS(Status)) {
+    if (NT_SUCCESS(Status)) {
+        Status = AppleDisplayDartPlatformFindInheritedMapping(
+            &Platform->ScanoutDart, (uint64_t)PhysicalAddress.QuadPart,
+            (uint64_t)Length, &ScanoutDva);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+        if (DcpDva != ScanoutDva) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    } else if (Status == STATUS_NOT_FOUND && Platform->DcpDart.IsT6000) {
+        PHYSICAL_ADDRESS DiscoveredPa;
+        uint64_t DiscoveredLength = 0;
+
+        DiscoveredPa.QuadPart = 0;
+        Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
+            Platform, (uint64_t)Length, &DiscoveredPa, &DcpDva,
+            &DiscoveredLength);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+        ResolvedPhysical = DiscoveredPa;
+    } else {
         return Status;
-    }
-    Status = AppleDisplayDartPlatformFindInheritedMapping(
-        &Platform->ScanoutDart, (uint64_t)PhysicalAddress.QuadPart,
-        (uint64_t)Length, &ScanoutDva);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    if (DcpDva != ScanoutDva) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     Platform->InheritedFramebufferDva = DcpDva;
     Platform->InheritedFramebufferLength = Length;
@@ -256,6 +346,9 @@ NTSTATUS AppleDisplayDcpPlatformAdoptInheritedFramebuffer(
         return Status;
     }
     Platform->InheritedFramebufferReady = TRUE;
+    if (OutResolvedPhysicalAddress != NULL) {
+        *OutResolvedPhysicalAddress = ResolvedPhysical;
+    }
     return STATUS_SUCCESS;
 }
 

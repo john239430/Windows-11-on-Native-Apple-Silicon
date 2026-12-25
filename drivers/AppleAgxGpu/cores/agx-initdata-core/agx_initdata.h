@@ -1174,6 +1174,159 @@ int ntasi_agx_initdata_g14x_v13_5_plan_addresses(
     struct ntasi_agx_initdata_g14x_v13_5_addresses *addresses);
 
 /* --------------------------------------------------------------------
+ * Exact G13 (T6000, M1 Pro/Max) + firmware 13.5 root/runtime construction.
+ *
+ * G13 shares the UAT PTE format and the channel tables with G14/G14X
+ * (ntasi_agx_uat_params_g13g14), but its initdata graph is the non-G14X
+ * shape: 39-bit VA with the same 36/8, 25/2048, 14/2048 level table,
+ * InitData_RegionB (0x6bc0, not 0xb3b0), four per-pipe statistics queues,
+ * and the G13 power/calibration payload sizes. Every value below is taken
+ * from the m1n1 builder in aura/proxyclient/aura/agx/initdata.py and the
+ * G13-selected construct sizes of aura/proxyclient/aura/fw/agx/initdata.py,
+ * cross-checked against drivers/gpu/drm/asahi/fw/initdata.rs:
+ *
+ *   HwDataA           0x421c   (G13 HwDataA::ver, V13_5)
+ *   HwDataB           0x1884
+ *   Globals           0x12394  (InitData_RegionC, G < G14X)
+ *   pending_submissions 0x8974 (Globals::pending_submissions, G < G14X)
+ *   stats_vtx         0x3004   (GpuGlobalStatsVtx)
+ *   stats_frag        0x1124   (GpuGlobalStatsFrag without the 0x910 G14X
+ *                               prefix; cur_stamp_id @0x108, unk_id @0x120)
+ *   stats_comp        0x3000   (GpuStatsComp)
+ *
+ * The G14X builder and every G14X constant above stay untouched.
+ * -------------------------------------------------------------------- */
+
+#define NTASI_AGX_INITDATA_G13_V13_5_UAT_OAS 42u
+#define NTASI_AGX_INITDATA_G13_V13_5_UAT_PHYS_MASK UINT64_C(0x3ffffffc000)
+#define NTASI_AGX_INITDATA_G13_V13_5_STATS_VTX_SIZE 0x3004u
+#define NTASI_AGX_INITDATA_G13_V13_5_STATS_FRAG_SIZE 0x1124u
+#define NTASI_AGX_INITDATA_G13_V13_5_STATS_COMP_SIZE 0x3000u
+#define NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_SIZE 0x421cu
+#define NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_SIZE 0x1884u
+#define NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE 0x12394u
+#define NTASI_AGX_INITDATA_G13_V13_5_PENDING_SUBMISSIONS_OFFSET 0x8974u
+#define NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET 0x111a8u
+#define NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET 0x159f0u
+#define NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES 0x800u
+_Static_assert(NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET +
+                       NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES <=
+                   NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE,
+               "G13 pending_stamps must fit in Globals");
+_Static_assert(NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET +
+                       NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES <=
+                   NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE,
+               "G14X pending_stamps must fit in Globals");
+#define NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_MAP_SIZE 0x8000u
+#define NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_MAP_SIZE 0x4000u
+#define NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_MAP_SIZE 0x14000u
+#define NTASI_AGX_INITDATA_G13_V13_5_FRAG_CUR_STAMP_OFFSET 0x108u
+#define NTASI_AGX_INITDATA_G13_V13_5_FRAG_UNK_ID_OFFSET 0x120u
+/* G13's RuntimePointers carries two extra opaque blocks that G14X dropped:
+ * unkptr_1c0 (0x300 bytes) and unkptr_1c8 (0x1000 bytes), both allocated by
+ * m1n1 (aura/proxyclient/aura/agx/initdata.py:582,585) and present in
+ * drm/asahi's non-G14X RuntimePointers. They are carved from the HwDataA
+ * aperture's post-payload slack (map 0x8000, payload 0x421c, stamp at
+ * 0x7f60) so the fixed 17-allocation plan shared with G14X does not grow.
+ * Callers must zero the whole HwDataA mapping before copying the payload. */
+#define NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C0_OFFSET 0x5000u
+#define NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C0_SIZE 0x300u
+#define NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C8_OFFSET 0x6000u
+#define NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C8_SIZE 0x1000u
+_Static_assert(NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C0_OFFSET +
+                       NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C0_SIZE <=
+                   NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_MAP_SIZE,
+               "G13 unkptr_1c0 must fit in the HwDataA mapping");
+_Static_assert(NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C8_OFFSET +
+                       NTASI_AGX_INITDATA_G13_V13_5_UNKPTR_1C8_SIZE <=
+                   NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_MAP_SIZE,
+               "G13 unkptr_1c8 must fit in the HwDataA mapping");
+#define NTASI_AGX_INITDATA_G13_V13_5_WORK_STATS_VTX_OFFSET 0x04u
+#define NTASI_AGX_INITDATA_G13_V13_5_WORK_STATS_FRAG_OFFSET 0x08u
+#define NTASI_AGX_INITDATA_G13_V13_5_WORK_STATS_COMP_OFFSET 0x00u
+
+enum ntasi_agx_initdata_g13_v13_5_result {
+    NTASI_AGX_INITDATA_G13_V13_5_OK = 0,
+    NTASI_AGX_INITDATA_G13_V13_5_ERR_ARGUMENT = -1,
+    NTASI_AGX_INITDATA_G13_V13_5_ERR_ADDRESS = -2,
+    NTASI_AGX_INITDATA_G13_V13_5_ERR_SIZE = -3,
+};
+
+struct ntasi_agx_initdata_g13_v13_5_addresses {
+    uint64_t region_a;
+    uint64_t runtime_pointers;
+    uint64_t globals;
+    uint64_t fw_status;
+    uint64_t stats_vtx;
+    uint64_t stats_frag;
+    uint64_t stats_comp;
+    uint64_t hwdata_a;
+    uint64_t unkptr_190;
+    uint64_t unkptr_198;
+    uint64_t hwdata_b;
+    uint64_t fwlog_buf;
+    uint64_t unkptr_1b8;
+    uint64_t buffer_mgr_ctl_gpu;
+    uint64_t buffer_mgr_ctl_fw;
+};
+
+/* Zero and populate the G13 V13.5 root and non-G14X RuntimePointers.
+ * ver_info is the G != G14X tuple (0x6ba0,0x1f28,0x601,0xb0). All required
+ * GPU addresses must be nonzero and 8-byte aligned. */
+int ntasi_agx_initdata_g13_v13_5_build(
+    struct ntasi_agx_initdata_root_verstamped *root,
+    struct ntasi_agx_initdata_region_b *runtime_pointers,
+    const struct ntasi_agx_initdata_g13_v13_5_addresses *addresses);
+
+int ntasi_agx_initdata_g13_v13_5_pending_submissions(
+    void *globals, size_t globals_size, uint32_t **pending_submissions);
+
+int ntasi_agx_initdata_g13_v13_5_stats_frag_init(void *buffer,
+                                                 size_t buffer_size);
+
+int ntasi_agx_initdata_g13_v13_5_work_stats_addresses(
+    const struct ntasi_agx_initdata_g13_v13_5_addresses *addresses,
+    uint64_t work_stats[3]);
+
+int ntasi_agx_initdata_g13_v13_5_calibration_sizes_validate(
+    size_t hwdata_a_size, size_t hwdata_b_size, size_t globals_size);
+
+int ntasi_agx_initdata_g13_v13_5_calibration_blobs_validate(
+    const void *hwdata_a, size_t hwdata_a_size,
+    const void *hwdata_b, size_t hwdata_b_size,
+    const void *globals, size_t globals_size);
+
+int ntasi_agx_initdata_g13_v13_5_handoff_validate(
+    const void *hwdata_a, size_t hwdata_a_map_size,
+    const void *hwdata_b, size_t hwdata_b_map_size,
+    const void *globals, size_t globals_map_size,
+    struct ntasi_agx_handoff_stamp_v1 *stamp_out);
+
+/* The channel layout is generation-independent within V13.5 (RunCmdQueue
+ * and DeviceControl 0x30-byte messages, Event/FWLog/KTrace 0x38, Stats
+ * 0x40, FWCtl 0x14), so the G13 publisher uses the same calculated layout
+ * as G14X but writes the non-G14X RuntimePointers object. */
+int ntasi_agx_initdata_g13_v13_5_channel_layout_make(
+    struct ntasi_agx_initdata_g14x_v13_5_channel_layout *layout);
+
+int ntasi_agx_initdata_g13_v13_5_channels_publish(
+    struct ntasi_agx_initdata_region_b *runtime_pointers,
+    struct ntasi_agx_initdata_fw_status *fw_status,
+    uint64_t private_dva, size_t private_size,
+    uint64_t shared_dva, size_t shared_size);
+
+/* Same 16-KiB allocation-plan shape as G14X, with the G13 payload sizes.
+ * The plan type is shared because its only contents are role/access/DVA/
+ * size tuples; ntasi_agx_initdata_g13_v13_5_plan_addresses() validates every
+ * tuple against the G13 plan before producing pointers. */
+int ntasi_agx_initdata_g13_v13_5_plan_make(
+    struct ntasi_agx_initdata_g14x_v13_5_plan *plan);
+
+int ntasi_agx_initdata_g13_v13_5_plan_addresses(
+    const struct ntasi_agx_initdata_g14x_v13_5_plan *plan,
+    struct ntasi_agx_initdata_g13_v13_5_addresses *addresses);
+
+/* --------------------------------------------------------------------
  * R_FAULT_INFO -- the SGX MMIO fault register (hw/agx.py:7-24), decoded
  * alongside AGXFaultInfo/InitData_FaultInfo since both describe the same GPU
  * fault event (AGXFaultInfo is what the firmware reports back into initdata;
@@ -1209,5 +1362,10 @@ struct ntasi_agx_fault_info_reg {
 };
 
 void ntasi_agx_fault_info_decode(uint64_t reg, struct ntasi_agx_fault_info_reg *out);
+
+/* Zero InitData Globals.pending_stamps[0..255] while firmware is halted
+ * (matching Linux Asahi GpuManager::mark_pending_events before recover). */
+int ntasi_agx_initdata_clear_pending_stamps(
+    bool g13, void *globals, size_t globals_size);
 
 #endif

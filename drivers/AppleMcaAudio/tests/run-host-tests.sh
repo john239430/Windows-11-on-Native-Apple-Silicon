@@ -60,7 +60,7 @@ build_and_run_multi() {
     [ $# -gt 0 ] && shift
 
     # shellcheck disable=SC2086
-    "$compiler" $CFLAGS "$@" $sources -o "$out/$name"
+    "$compiler" $CFLAGS $sources "$@" -o "$out/$name"
     "$out/$name"
 }
 
@@ -69,8 +69,12 @@ build_and_run "$compiler" mca      AppleMcaCore.c      AppleMcaCoreTests.c
 build_and_run "$compiler" admac    AppleAdmacCore.c    AppleAdmacCoreTests.c
 build_and_run "$compiler" nco      AppleNcoCore.c      AppleNcoCoreTests.c
 build_and_run "$compiler" tas2764  AppleTas2764Core.c  AppleTas2764CoreTests.c
+build_and_run "$compiler" tas5770  AppleTas5770Core.c  AppleTas5770CoreTests.c
 build_and_run "$compiler" cs42l84  AppleCs42l84Core.c  AppleCs42l84CoreTests.c
+build_and_run "$compiler" sgv2     AppleMcaSgv2Core.c AppleMcaSgv2CoreTests.c
 build_and_run_spksafe "$compiler" spksafe
+build_and_run_multi "$compiler" atsp \
+    AppleAtspCore.c AppleSpeakerSafetyCore.c tests/AppleAtspCoreTests.c -- -lm
 build_and_run_multi "$compiler" mcadma \
     AppleMcaDmaCore.c AppleAdmacCore.c tests/AppleMcaDmaCoreTests.c
 build_and_run_multi "$compiler" mcacapture \
@@ -94,8 +98,12 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang admac-sanitize   AppleAdmacCore.c   AppleAdmacCoreTests.c   $san
     build_and_run clang nco-sanitize     AppleNcoCore.c     AppleNcoCoreTests.c     $san
     build_and_run clang tas2764-sanitize AppleTas2764Core.c AppleTas2764CoreTests.c $san
+    build_and_run clang tas5770-sanitize AppleTas5770Core.c AppleTas5770CoreTests.c $san
     build_and_run clang cs42l84-sanitize AppleCs42l84Core.c AppleCs42l84CoreTests.c $san
+    build_and_run clang sgv2-sanitize    AppleMcaSgv2Core.c AppleMcaSgv2CoreTests.c $san
     build_and_run_spksafe clang spksafe-sanitize $san
+    build_and_run_multi clang atsp-sanitize \
+        AppleAtspCore.c AppleSpeakerSafetyCore.c tests/AppleAtspCoreTests.c -- $san -lm
     build_and_run_multi clang mcadma-sanitize \
         AppleMcaDmaCore.c AppleAdmacCore.c tests/AppleMcaDmaCoreTests.c -- $san
     build_and_run_multi clang mcacapture-sanitize \

@@ -1493,8 +1493,8 @@ TestSecurityClassification(void)
                   "an RSN IE behind a vendor IE is still found");
 
     CheckSecurity(rsn8021x, sizeof(rsn8021x), APPLE_BCM_WIFI_CAPABILITY_PRIVACY,
-                  APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN,
-                  "an 802.1X-only RSN IE is UNKNOWN, not OPEN and not PSK");
+                  APPLE_BCM_WIFI_BSS_SECURITY_WPA2_ENTERPRISE,
+                  "an 802.1X RSN IE (00-0F-AC:1) classifies as WPA2-Enterprise");
     CheckSecurity(rsnBadVersion, sizeof(rsnBadVersion),
                   APPLE_BCM_WIFI_CAPABILITY_PRIVACY,
                   APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN,

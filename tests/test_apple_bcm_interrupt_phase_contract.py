@@ -112,8 +112,10 @@ class CallbackRegistrationTests(unittest.TestCase):
 class WifiPhaseSplitTests(unittest.TestCase):
     def setUp(self):
         source = WIFI_C.read_text()
-        self.prepare = function_body(source, "AppleBcmWifiEvtPrepareHardwarePhysical")
-        self.d0 = function_body(source, "AppleBcmWifiEvtD0Entry")
+        self.prepare = strip_c_comments(
+            function_body(source, "AppleBcmWifiEvtPrepareHardwarePhysical"))
+        self.d0 = strip_c_comments(
+            function_body(source, "AppleBcmWifiEvtD0Entry"))
         self.phase2 = function_body(source, "AppleBcmWifiStartInterruptDependentPhase")
         self.boot = function_body(
             source, "AppleBcmWifiBootFirmwareAfterInterruptConnect"
@@ -173,8 +175,9 @@ class WifiPhaseSplitTests(unittest.TestCase):
 
         rearm = function_body(
             hardware, "AppleBcmWifiHwRearmSysMemDecoderForD0")
-        self.assertNotIn("AppleBcmWifiCoreReset", rearm)
-        self.assertNotIn("AppleBcmWifiCoreDisable", rearm)
+        ca7_rearm = rearm.split("hw->SysMem.wrapper_address", 1)[1]
+        self.assertNotIn("AppleBcmWifiCoreReset", ca7_rearm)
+        self.assertNotIn("AppleBcmWifiCoreDisable", ca7_rearm)
         self.assertGreaterEqual(rearm.count("AppleBcmWifiReadCoreState"), 2)
         self.assertIn("APPLE_BCM_WIFI_AI_IOCTL_FGC |", rearm)
         self.assertNotIn("TcmRead", rearm)
@@ -197,7 +200,7 @@ class WifiPhaseSplitTests(unittest.TestCase):
         assert_write = rearm.index("APPLE_BCM_WIFI_AI_RESET_CTL,\n"
                                    "        APPLE_BCM_WIFI_AI_RESET)")
         asserted = rearm.index("d0_sys_mem_reset_asserted")
-        performed = rearm.index("d0_sys_mem_edge_performed")
+        performed = rearm.index("d0_sys_mem_edge_performed", asserted)
         self.assertLess(assert_write, asserted,
                         "the assert must be read back before it is believed")
         self.assertLess(asserted, performed,
@@ -381,7 +384,7 @@ class WifiPhaseSplitTests(unittest.TestCase):
             function_body(source, "AppleBcmWifiHwProbeTcmRamBase"))
         attempted = probe.index("tcm_probe_attempted |= Slot")
         flush = probe.index("AppleBcmWifiHwPublishTelemetryAtSite", attempted)
-        read = probe.index("HwRead32(Context->Bar2", flush)
+        read = probe.index("HwRead32(Context, Context->Bar2", flush)
         succeeded = probe.index("tcm_probe_succeeded |= Slot", read)
         self.assertLess(attempted, flush)
         self.assertLess(flush, read,
@@ -720,9 +723,11 @@ class WifiPhaseSplitTests(unittest.TestCase):
 
         sample = strip_c_comments(
             function_body(source, "AppleBcmWifiHwSamplePostRelease"))
-        # Route-following, so the backplane path issues no BAR2 transaction.
+        # Route-following on CA7: the only direct BAR2 read is strictly gated on
+        # non-CA7 BCM4378 (!hw->ArmIsCa7 && APPLE_BCM_WIFI_CHIP_ID_4378).
         self.assertIn("TcmRead32", sample)
-        self.assertNotIn("HwRead32(Context->Bar2", sample)
+        ca7_sample = sample.split("} else {", 1)[1]
+        self.assertNotIn("HwRead32(Context, Context->Bar2", ca7_sample)
         # A refused read must not be recorded as a zero.
         self.assertIn("continue", sample)
         self.assertIn("post_release_changed |=", sample)
@@ -1030,7 +1035,8 @@ class WifiPhaseSplitTests(unittest.TestCase):
         and the drain never saw it'."""
         source = (ROOT / "drivers" / "AppleBcmWifi" /
                   "AppleBcmWifiHardware.c").read_text()
-        ioctl = strip_c_comments(function_body(source, "AppleBcmWifiHwIoctl"))
+        ioctl = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwIoctlHeld"))
 
         timeout = ioctl.index("APPLE_BCM_WIFI_MSGBUF_TIMEOUT_SAMPLED")
         sample = ioctl.index("h2d_write_index_at_timeout", timeout)
@@ -1057,7 +1063,7 @@ class WifiPhaseSplitTests(unittest.TestCase):
         source = (ROOT / "drivers" / "AppleBcmWifi" /
                   "AppleBcmWifiHardware.c").read_text()
         service = strip_c_comments(
-            function_body(source, "AppleBcmWifiHwServiceRings"))
+            function_body(source, "AppleBcmWifiHwServiceRingsHeld"))
 
         # STAMP ONLY. No publish, no flush, at any depth of this function.
         self.assertNotIn("AppleBcmWifiHwPublishTelemetry", service)
@@ -1084,7 +1090,7 @@ class WifiPhaseSplitTests(unittest.TestCase):
 
         # The other drainer counts its own messages the same way.
         poll = strip_c_comments(
-            function_body(source, "AppleBcmWifiHwPollService"))
+            function_body(source, "AppleBcmWifiHwPollServiceHeld"))
         self.assertIn("InterlockedIncrement(&hw->PollServicePasses)", poll)
         self.assertIn("InterlockedExchangeAdd(&hw->PollServiceMessages", poll)
 

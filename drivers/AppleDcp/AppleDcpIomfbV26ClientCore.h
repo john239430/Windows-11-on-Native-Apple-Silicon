@@ -120,6 +120,11 @@ struct asi_dcp_h17g_client_ops {
     void (*note)(void *opaque, uint32_t chain, uint32_t step);
     /* Optional exact validated D590 / diagnostic D593 notification. */
     void (*swap_event)(void *opaque, uint32_t swap_id, int completed);
+    /* Optional out-of-band DCPEP call (OOBCMD) for S2R wake set_power_state(1). */
+    int (*call_oob)(void *opaque, const char wire_tag[4], const void *input,
+                    uint32_t in_len, uint32_t out_len, uint8_t *output);
+    /* Optional D572 (powerUpDART) notification during S2R stop/wake. */
+    void (*dart_power)(void *opaque, uint32_t on);
 };
 
 #define ASI_DCP_H17G_NOTE_START 0u /* steps: 1 A401, 2 A427, 3..23 open, 24 A412 */
@@ -149,7 +154,8 @@ struct asi_dcp_h17g_client {
     uint64_t clock_hz;
     uint64_t clocks_hz[2];
     uint32_t clock_count;
-    uint8_t proto_v27_2; /* 0 = H17G (26.x), 1 = V27.2 (27.2) */
+    uint8_t proto_v27_2; /* 0 = H17G (26.x), 1 = V27.2/V27.3 (27.x) */
+    uint8_t proto_v27_3; /* 1 = V27.3 (26C60/26C62: A521..A542 shifted +1) */
     uint8_t dfb_compression_valid;
     uint8_t dfb_format_valid;
     uint32_t dfb_compression;
@@ -197,6 +203,8 @@ struct asi_dcp_h17g_client {
     uint32_t prop_rejects;
     uint32_t memdesc_active;
     uint32_t piodma_rejects;
+    uint32_t dart_power_events;
+    uint32_t last_dart_power_on;
 
     /* Firmware 27.2 multi-mode ProMotion timing catalog & active mode state
      * (strictly unused on single-mode H17G panels such as J813). */
@@ -232,6 +240,16 @@ int asi_dcp_h17g_client_init_v27_2(
     const uint64_t *clocks_hz, uint32_t clock_count,
     uint64_t dfb_region_size);
 
+/* Firmware 27.3 (26C60/26C62): same v27 callback numbering as 27.2, with
+ * A521..A542 shifted +1 (A526/A529/A534/A535/A536/A538/A540). */
+int asi_dcp_h17g_client_init_v27_3(
+    struct asi_dcp_h17g_client *client, const struct asi_dcp_h17g_client_ops *ops,
+    void *opaque,
+    const struct asi_dcp_h17g_window *regs, uint32_t reg_count,
+    uint64_t bw_scratch, uint64_t bw_doorbell,
+    const uint64_t *clocks_hz, uint32_t clock_count,
+    uint64_t dfb_region_size);
+
 /* Callback numbers (0..999) handled on firmware 27.2. */
 bool asi_dcp_v27_callback_handled(unsigned int number);
 
@@ -252,5 +270,49 @@ int asi_dcp_h17g_client_start(struct asi_dcp_h17g_client *client);
  * clients so H17G J813 boot-mode inheritance is never disturbed. */
 int asi_dcp_v27_set_refresh_mode(struct asi_dcp_h17g_client *client,
                                  uint32_t target_hz, uint32_t min_vrr_16_16);
+
+/*
+ * Display power domain and retention layout for firmware-driven DCP suspend
+ * (Linux PR 1941 dcp_s2r_layout). Values for T8142 (J813):
+ *   disp_cpu=0x10000, disp_fe=0x318, disp_sys=0x290,
+ *   ret_ff=0x11cc (3 off / 0 on), ret_mem=0x11f0 (0 off / 1 on),
+ *   dcp_streams=BIT(23)|BIT(24), disp_streams=BIT(0)|BIT(16), pmc_dcp=0.
+ */
+struct asi_dcp_s2r_layout {
+    uint32_t disp_cpu;
+    uint32_t disp_fe;
+    uint32_t disp_sys;
+    uint32_t ret_ff;
+    uint32_t ret_mem;
+    uint32_t dcp_streams;
+    uint32_t disp_streams;
+    uint8_t pmc_dcp;
+    uint8_t no_secure_port;
+    uint8_t fe_first;       /* 1 on T6031 (DISP_FE is child of DISP_CPU) */
+    uint8_t has_ps_wr_dis;  /* 1 on T8142 (shared ps-wr-dis bit 6), 0 on T6030/T6031 */
+    uint8_t panel_off_only; /* 1 on T6030/T6031: A534(0)/D572(0) panel-off S2R only (Linux hw.s2r=false) */
+};
+
+extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8142;
+extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6030;
+extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031;
+
+/*
+ * Firmware-driven DCP S2R power transition (Linux PR 1941 dcp_s2r_run).
+ * When named_calls is true, issues the measured prefix before set_power_state:
+ *   A464(0) -> A539 x2 -> A537(1) -> A539 -> A462  (v27.2 wire tags;
+ *   A414/A478/A476/A412 on H17G).
+ * Then sends set_power_state (A534 on v27.2, A473 on H17G) with the measured
+ * 16-byte payload { (u64)on, 0, 0, 0, 0, 0, 0xaa, 0xaa, 0xaa } on OOBCMD
+ * when oob is true (required on wake) or CMD when oob is false.
+ */
+int asi_dcp_h17g_client_s2r_power(struct asi_dcp_h17g_client *client,
+                                  bool on, bool named_calls, bool oob);
+
+/*
+ * AP link release sent after D572(0) during DCP suspend (Linux PR 1941
+ * iomfb_s2r_500): A550 on v27.2 (A500 on H17G) with u32 payload 0xaaaa0000.
+ */
+int asi_dcp_h17g_client_s2r_release(struct asi_dcp_h17g_client *client);
 
 #endif

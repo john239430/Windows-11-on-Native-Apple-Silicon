@@ -835,6 +835,9 @@ int agxw_g17_build_ta_registers(const struct agxw_g17_render_parameters *p,
     uint64_t unused, source;
     int e;
 
+    const int g17p = controls->g17p_regs != 0u;
+    const uint64_t topo_term = controls->num_clusters > 4u ? UINT64_C(0x9c) : 0u;
+
     common_parameters.layermeta = p->layermeta != 0u ? p->layermeta : p->heapmeta;
     if ((e = agxw_g17_desc_build_ta_registers(&common_parameters, common)) != 0)
         return e;
@@ -844,7 +847,7 @@ int agxw_g17_build_ta_registers(const struct agxw_g17_render_parameters *p,
         return e;
     list.values = out;
     list.count = 0;
-    list.capacity = AGXW_G17_TA_REGISTER_COUNT;
+    list.capacity = g17p ? AGXW_G17_G17P_TA_REGISTER_COUNT : AGXW_G17_TA_REGISTER_COUNT;
     for (size_t index = 0; index < AGXW_G17_DESC_TA_REGISTER_COUNT; index++)
     {
         struct agxw_g17_register_write r = common[index];
@@ -859,37 +862,41 @@ int agxw_g17_build_ta_registers(const struct agxw_g17_render_parameters *p,
                 (e = list_push(&list, 0x0d419, controls->ta.resource_control)) != 0 ||
                 (e = list_push(&list, 0x0a5a1, ptc_control(controls->ta.ptc_max))) != 0)
                 return e;
-            r.value = controls->ta_tile_control;
+            r.value = controls->ta_tile_control | topo_term;
             break;
         case 0x10171:
-        {
-            static const uint32_t pairs[3][2] = {
-                {0x1ca50, 0x101b9}, {0x1ca58, 0x10149}, {0x1ca60, 0x10141}};
-            for (size_t k = 0; k < 3; k++)
+            if (!g17p)
             {
-                if ((e = register_value(common, AGXW_G17_DESC_TA_REGISTER_COUNT, pairs[k][1],
+                static const uint32_t pairs[3][2] = {
+                    {0x1ca50, 0x101b9}, {0x1ca58, 0x10149}, {0x1ca60, 0x10141}};
+                for (size_t k = 0; k < 3; k++)
+                {
+                    if ((e = register_value(common, AGXW_G17_DESC_TA_REGISTER_COUNT, pairs[k][1],
+                                            &source)) != 0 ||
+                        (e = list_push(&list, pairs[k][0], source)) != 0)
+                        return e;
+                }
+                if ((e = list_push(&list, 0x1ca70, tile_blocks(p->width))) != 0 ||
+                    (e = list_push(&list, 0x1ca78, tile_blocks(p->height))) != 0 ||
+                    (e = register_value(common, AGXW_G17_DESC_TA_REGISTER_COUNT, 0x1c081,
                                         &source)) != 0 ||
-                    (e = list_push(&list, pairs[k][0], source)) != 0)
+                    (e = list_push(&list, 0x1ca68, source)) != 0)
                     return e;
             }
-            if ((e = list_push(&list, 0x1ca70, tile_blocks(p->width))) != 0 ||
-                (e = list_push(&list, 0x1ca78, tile_blocks(p->height))) != 0 ||
-                (e = register_value(common, AGXW_G17_DESC_TA_REGISTER_COUNT, 0x1c081,
-                                    &source)) != 0 ||
-                (e = list_push(&list, 0x1ca68, source)) != 0)
-                return e;
             break;
-        }
         case 0x1c069:
-            r.value = tile_blocks(p->width);
+            if (!g17p)
+                r.value = tile_blocks(p->width);
             break;
         case 0x1c071:
-            r.value = tile_blocks(p->height);
+            if (!g17p)
+                r.value = tile_blocks(p->height);
             break;
         case 0x1c898:
             if (r.value > 1)
                 return AGXW_G17_RENDER_SHARED_REGISTER_LAYOUT;
-            r.value |= controls->ta_dispatch_control;
+            if (!g17p)
+                r.value |= controls->ta_dispatch_control;
             break;
         case 0x10799:
             if ((e = list_push(&list, 0x1a149, 0)) != 0)
@@ -927,6 +934,8 @@ int agxw_g17_build_fragment_registers(
     struct register_list list;
     uint64_t geometry_bits;
     unsigned dispatch_writes = 0, tile_writes = 0;
+    const int g17p = controls->g17p_regs != 0u;
+    const uint64_t topo_term = controls->num_clusters > 4u ? UINT64_C(0x9c) : 0u;
     int e;
 
     common_parameters.layermeta = p->layermeta != 0u ? p->layermeta : p->heapmeta;
@@ -944,24 +953,32 @@ int agxw_g17_build_fragment_registers(
         switch (r.number)
         {
         case 0x0a301:
-        case 0x15109:
-        case 0x15101:
         case 0x160a8:
         case 0x0a5a9:
         case 0x0d429:
             skip = 1;
             break;
+        case 0x15109:
+        case 0x15101:
+            if (!g17p)
+                skip = 1;
+            break;
         case 0x100b1:
-            r.number = 0x16469;
+            if (!g17p)
+                r.number = 0x16469;
             break;
         case 0x100d9:
-            r.number = 0x16471;
+            if (!g17p)
+                r.number = 0x16471;
             break;
         case 0x100b8:
-            r.number = 0x16138;
+            if (!g17p)
+                r.number = 0x16138;
+            r.value |= topo_term;
             break;
         case 0x10791:
-            r.value = controls->fragment_raster_control;
+            if (!g17p)
+                r.value = controls->fragment_raster_control;
             break;
         case 0x15321:
             if ((e = list_push(&list, 0x0d491, controls->fragment.resource_flags)) != 0 ||
@@ -971,7 +988,7 @@ int agxw_g17_build_fragment_registers(
             break;
         case 0x16068:
             tile_writes++;
-            if (tile_writes == 1)
+            if (tile_writes == 1 && !g17p)
                 r.value = geometry_bits;
             break;
         case 0x16020:
@@ -1005,7 +1022,7 @@ int agxw_g17_build_fragment_registers(
             continue;
         if ((e = list_push(&list, r.number, r.value)) != 0)
             return e;
-        if (r.number == 0x15381 &&
+        if (!g17p && r.number == 0x15381 &&
             ((e = list_push(&list, 0x153b1, controls->store_pipeline_2_bind)) != 0 ||
              (e = list_push(&list, 0x153b9, controls->store_pipeline_2)) != 0))
             return e;
@@ -1022,18 +1039,19 @@ static int partial_registers(const struct agxw_g17_register_write *common, size_
                              const struct agxw_g17_render_controls *controls,
                              struct agxw_g17_register_write *out, size_t capacity)
 {
+    const int g17p = controls->g17p_regs != 0u;
     struct register_list list;
     int e;
 
     list.values = out;
     list.count = 0;
-    list.capacity = capacity;
+    list.capacity = g17p ? (capacity - 2u) : capacity;
     for (size_t i = 0; i < count; i++)
     {
         uint64_t bits = common[i].number == 0x10039 ? controls->partial_tile_flags : 0;
         if ((e = list_push(&list, common[i].number, common[i].value | bits)) != 0)
             return e;
-        if (common[i].number == insert_after &&
+        if (!g17p && common[i].number == insert_after &&
             ((e = list_push(&list, 0x153b1, controls->partial_store_pipeline_2_bind)) != 0 ||
              (e = list_push(&list, 0x153b9, controls->partial_store_pipeline_2)) != 0))
             return e;
@@ -1102,6 +1120,8 @@ int agxw_g17_build_ta_descriptor_base(const struct agxw_g17_render_parameters *p
 {
     struct agxw_g17_render_controls c = *controls;
     struct agxw_g17_register_write registers[AGXW_G17_TA_REGISTER_COUNT];
+    const size_t reg_count =
+        c.g17p_regs != 0u ? AGXW_G17_G17P_TA_REGISTER_COUNT : AGXW_G17_TA_REGISTER_COUNT;
     uint64_t program, unused;
     int e;
 
@@ -1110,12 +1130,11 @@ int agxw_g17_build_ta_descriptor_base(const struct agxw_g17_render_parameters *p
         (e = alias_offset(low_alias, AGXW_G17_TA_DESCRIPTOR_SIZE, &unused)) != 0 ||
         (e = agxw_g17_build_ta_registers(p, &c, registers)) != 0 ||
         (e = agxw_g17_desc_build_ta_descriptor_base(p, objects, metadata, registers,
-                                                    AGXW_G17_TA_REGISTER_COUNT, raw,
-                                                    raw_len)) != 0)
+                                                    reg_count, raw, raw_len)) != 0)
         return e;
-    put_u16(raw, 0x38, (uint16_t)(AGXW_G17_TA_REGISTER_COUNT - 3));
-    put_u16(raw, 0x3a, (uint16_t)AGXW_G17_TA_REGISTER_COUNT);
-    put_u16(raw, 0x3c, (uint16_t)AGXW_G17_TA_REGISTER_COUNT);
+    put_u16(raw, 0x38, (uint16_t)(reg_count - 3));
+    put_u16(raw, 0x3a, (uint16_t)reg_count);
+    put_u16(raw, 0x3c, (uint16_t)reg_count);
     put_u64(raw, 0x760, program);
     return AGXW_G17_RENDER_OK;
 }
@@ -1165,9 +1184,16 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
         (e = agxw_g17_build_partial_resume_registers(p, &c, resume)) != 0 ||
         (e = agxw_g17_build_partial_load_registers(&load_p, &c, load)) != 0)
         return e;
+    const int g17p = c.g17p_regs != 0u;
+    const size_t store_count = g17p ? AGXW_G17_G17P_PARTIAL_STORE_REGISTER_COUNT
+                                    : AGXW_G17_PARTIAL_STORE_REGISTER_COUNT;
+    const size_t resume_count = g17p ? AGXW_G17_G17P_PARTIAL_RESUME_REGISTER_COUNT
+                                     : AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT;
+    const size_t load_count = g17p ? AGXW_G17_G17P_PARTIAL_LOAD_REGISTER_COUNT
+                                   : AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT;
     /* Linux g17/fw/render.rs:1012-1014: partial load must process empty tiles
      * so the main end-of-tile program resolves tiles drawn in earlier segments. */
-    for (size_t i = 0; i < AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT; i++)
+    for (size_t i = 0; i < load_count; i++)
     {
         if (load[i].number == 0x10039u)
             load[i].value |= UINT64_C(0x10000);
@@ -1175,11 +1201,11 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
     programs.main = main_program;
     programs.main_count = AGXW_G17_FRAGMENT_REGISTER_COUNT;
     programs.store = store;
-    programs.store_count = AGXW_G17_PARTIAL_STORE_REGISTER_COUNT;
+    programs.store_count = store_count;
     programs.resume = resume;
-    programs.resume_count = AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT;
+    programs.resume_count = resume_count;
     programs.load = load;
-    programs.load_count = AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT;
+    programs.load_count = load_count;
     if ((e = agxw_g17_desc_build_fragment_descriptor_base(p, objects, metadata, &programs, raw,
                                                           raw_len)) != 0)
         return e;
@@ -1277,13 +1303,29 @@ static uint32_t half_float_bits(uint32_t value)
     return ((highest + 126) << 23) | ((value << (23 - highest)) & 0x7fffff);
 }
 
+void agxw_g17_context_store_offsets(uint32_t clusters, uint32_t *aux_off,
+                                    uint32_t *stream_off, uint32_t *extent)
+{
+    const uint32_t n = clusters == 0u ? 1u : clusters;
+    const uint32_t aux = (0x20u + 0x40u * n + 63u) & ~63u;
+    const uint32_t stream = aux + ((0x2e0u * (n + 1u) + 63u) & ~63u);
+    const uint32_t ext = stream + 0x680u * n + 0x800u;
+    if (aux_off != NULL)
+        *aux_off = aux;
+    if (stream_off != NULL)
+        *stream_off = stream;
+    if (extent != NULL)
+        *extent = ext;
+}
+
 int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t width, uint32_t height)
 {
     uint32_t x, y;
-    if (page_len != AGXW_G17_TARGET_PAGE_BYTES || width < 1 || width > 16384 || height < 1 ||
-        height > 16384)
+    if (page_len < AGXW_G17_TARGET_PAGE_BYTES ||
+        (page_len & (AGXW_G17_TARGET_PAGE_BYTES - 1u)) != 0u ||
+        width < 1 || width > 16384 || height < 1 || height > 16384)
         return AGXW_G17_RENDER_TARGET_REFUSED;
-    memset(page, 0, AGXW_G17_TARGET_PAGE_BYTES);
+    memset(page, 0, page_len);
     x = half_float_bits(width);
     y = half_float_bits(height);
     put_u32(page, 0x9c0, 0x3000);

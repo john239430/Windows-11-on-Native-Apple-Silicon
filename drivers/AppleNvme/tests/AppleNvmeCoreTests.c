@@ -658,7 +658,6 @@ struct pmgr_sequence_model {
 };
 
 static struct pmgr_sequence_model *sequence_model;
-static int sequence_current_domain;
 
 static uint32_t sequence_read(void *opaque)
 {
@@ -671,7 +670,6 @@ static uint32_t sequence_read(void *opaque)
             break;
     if (i == sequence_model->touch_count)
         sequence_model->touched[sequence_model->touch_count++] = domain;
-    sequence_current_domain = domain;
     return model->value;
 }
 
@@ -680,7 +678,6 @@ static void sequence_write(void *opaque, uint32_t value)
     struct pmgr_model *model = opaque;
     int domain = (int)(model - sequence_model->domains);
 
-    sequence_current_domain = domain;
     model->writes++;
     if (domain == sequence_model->refuse_domain) {
         /* Accept the write but never report ACTUAL=ACTIVE. */
@@ -741,7 +738,6 @@ static void init_sequence_model(struct pmgr_sequence_model *model,
     for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i)
         model->domains[i].value = value;
     sequence_model = model;
-    sequence_current_domain = -1;
 }
 
 static void test_pmgr_sequence_executes_in_table_order(void)
@@ -876,10 +872,12 @@ static void test_pmgr_sequence_missing_resource_fails_closed(void)
 
 /*
  * The layout guard exists because a wrong PMGR base is actively dangerous:
- * Mu's PcdAppleAnsPmgr*Base currently use the 0x28e080000 `pmgr` base, where
+ * on T602x, Mu's PcdAppleAnsPmgr*Base used the 0x28e080000 `pmgr` base, where
  * +0x1a0/+0x1a8 are ps_dcs_09/ps_dcs_10 -- always-on DRAM controller
  * power-state words.  Those addresses pass every relative/offset/alignment
- * check, so only an explicit block check catches them.
+ * check, so only an explicit block check catches them.  T600x places its ANS
+ * domains in that same block, with different offsets, which is why the guard
+ * is keyed to the SoC fingerprint rather than to the base alone.
  */
 static void test_pmgr_layout_validation(void)
 {
@@ -950,16 +948,65 @@ static void test_pmgr_layout_validation(void)
           "short address array fails closed");
 }
 
+static void test_pmgr_t600x_layout(void)
+{
+    const struct ntasi_ans_pmgr_soc_layout *t600x =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T600X_ASC_BASE);
+    uint64_t addresses[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    unsigned int failed = 99;
+    unsigned int index;
+
+    check(t600x != NULL && t600x->block_base == UINT64_C(0x28e080000),
+          "T6000/T6001 ASC fingerprint selects the pmgr block at 0x28e080000");
+    check(t600x->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] == 0x148u &&
+              t600x->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] == 0x3b8u &&
+              t600x->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] == 0x2e8u &&
+              t600x->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] == 0x2f0u,
+          "T600x ps-group offsets match Asahi t600x-pmgr.dtsi");
+    check(ntasi_ans_pmgr_domain_address(t600x, NTASI_ANS_PMGR_DOMAIN_ANS2) ==
+              UINT64_C(0x28e5803b8),
+          "T600x ps_ans2 resolves into pmgr_east at 0x28e5803b8");
+    for (index = 0; index < NTASI_ANS_PMGR_DOMAIN_COUNT; ++index)
+        addresses[index] = ntasi_ans_pmgr_domain_address(
+            t600x, (enum ntasi_ans_pmgr_domain_id)index);
+    check(ntasi_ans_pmgr_validate_layout(
+              addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t600x, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_OK,
+          "T600x PMGR addresses validate under their own fingerprint");
+    check(ntasi_ans_pmgr_validate_layout(
+              addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t602x_soc(), &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK,
+          "T600x addresses are rejected under the T602x fingerprint");
+    check(t602x_soc() != NULL && t602x_soc() != t600x,
+          "T600x and T602x resolve different layouts");
+}
+
 static void test_pmgr_new_soc_layouts(void)
 {
     const struct ntasi_ans_pmgr_soc_layout *t604x =
         ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T604X_ASC_BASE);
+    const struct ntasi_ans_pmgr_soc_layout *t6050 =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T6050_ASC_BASE);
     const struct ntasi_ans_pmgr_soc_layout *t8142 =
         ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T8142_ASC_BASE);
     uint64_t addresses[NTASI_ANS_PMGR_DOMAIN_COUNT];
     struct pmgr_sequence_model model;
     unsigned int failed = 99;
     unsigned int index;
+
+    check(t6050 != NULL && t6050->block_base == UINT64_C(0x280900000) &&
+              t6050->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] == 0x128u &&
+              t6050->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] == 0x140u &&
+              t6050->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] == 0x150u,
+          "T6050/J714s ASC fingerprint selects live PMGR ps-group[1] offsets");
+    for (index = 0; index < NTASI_ANS_PMGR_DOMAIN_COUNT; ++index)
+        addresses[index] = t6050->offset[index]
+                               ? t6050->block_base + t6050->offset[index]
+                               : 0u;
+    check(ntasi_ans_pmgr_validate_layout(
+              addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t6050, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_OK,
+          "live T6050/J714s PMGR addresses validate");
 
     check(t604x != NULL && t604x->block_base == UINT64_C(0x502280000),
           "T6040/T6041 ASC fingerprint selects the production PMGR block");
@@ -1005,6 +1052,42 @@ static void test_pmgr_new_soc_layouts(void)
     check(model.touch_count == 2 && model.begin_count == 2,
           "M5 sequence touches only APCIE_ST and ANS");
 
+    {
+        const struct ntasi_ans_pmgr_soc_layout *t8122 =
+            ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T8122_ASC_BASE);
+
+        check(t8122 != NULL &&
+                  ntasi_ans_pmgr_domain_address(
+                      t8122, NTASI_ANS_PMGR_DOMAIN_ANS2) ==
+                      UINT64_C(0x2d07003f8) &&
+                  ntasi_ans_pmgr_domain_address(
+                      t8122, NTASI_ANS_PMGR_DOMAIN_APCIE_ST) ==
+                      UINT64_C(0x2d0700448),
+              "M3 ASC fingerprint selects the J613 ADT's ANS and APCIE_ST words");
+        check(t8122->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] ==
+                      NTASI_ANS_PMGR_POLICY_ABSENT &&
+                  t8122->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] ==
+                      NTASI_ANS_PMGR_POLICY_ABSENT,
+              "M3 has neither system-storage domain");
+        for (index = 0; index < NTASI_ANS_PMGR_DOMAIN_COUNT; ++index)
+            addresses[index] =
+                t8122->policy[index] == NTASI_ANS_PMGR_POLICY_ABSENT ? 0 :
+                    t8122->block_base + t8122->offset[index];
+        check(ntasi_ans_pmgr_validate_layout(
+                  addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t8122, &failed) ==
+                  NTASI_ANS_PMGR_LAYOUT_OK,
+              "M3 layout accepts two absent domains");
+        init_sequence_model(&model,
+                            NTASI_ANS_PMGR_ACTUAL_ACTIVE |
+                                NTASI_ANS_PMGR_TARGET_ACTIVE,
+                            -1);
+        check(ntasi_ans_pmgr_power_on_sequence(
+                  &sequence_ops, &sequence_seq_ops, t8122, &model, 4,
+                  &failed) == NTASI_ANS_PMGR_POWER_OK &&
+                  model.touch_count == 2 && model.begin_count == 2,
+              "M3 power sequence touches only APCIE_ST and ANS");
+    }
+
     check(ntasi_ans_pmgr_domain_is_active(UINT32_C(0x1000030f)),
           "Linux auto-PM predicate accepts the measured M5 advisory word");
     check(!ntasi_ans_pmgr_domain_is_active(UINT32_C(0x0000030f)),
@@ -1044,6 +1127,7 @@ int main(void)
     test_pmgr_sequence_fails_closed_midway();
     test_pmgr_sequence_missing_resource_fails_closed();
     test_pmgr_layout_validation();
+    test_pmgr_t600x_layout();
     test_pmgr_new_soc_layouts();
 
     printf("apple-nvme: ANS2 SQE/CQE/TCB + linear-SQ + NVMMU contract passed\n");

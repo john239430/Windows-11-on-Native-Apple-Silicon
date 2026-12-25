@@ -54,6 +54,7 @@ struct ntasi_agx_ver {
 
 /* Canonical instances used by the tests and available to callers. */
 extern const struct ntasi_agx_ver ntasi_agx_ver_g13;         /* G13, fw 12.3 */
+extern const struct ntasi_agx_ver ntasi_agx_ver_g13_13_5;    /* G13, fw 13.5 */
 extern const struct ntasi_agx_ver ntasi_agx_ver_g14_pre13_2; /* G14, fw 13.0 (narrow pipe msgs) */
 extern const struct ntasi_agx_ver ntasi_agx_ver_g14_13_2;    /* G14, fw 13.2 (wide pipe msgs) */
 extern const struct ntasi_agx_ver ntasi_agx_ver_g14x;        /* G14X, fw 13.5 (padded Barrier) */

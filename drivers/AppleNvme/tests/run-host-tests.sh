@@ -36,6 +36,9 @@ build_and_run "$compiler" nvme-prp \
     AppleNvmePrpCore.c tests/AppleNvmePrpCoreTests.c --
 build_and_run "$compiler" nvme-scsi-policy \
     AppleNvmeScsiPolicyCore.c tests/AppleNvmeScsiPolicyCoreTests.c --
+build_and_run "$compiler" nvme-hibernate \
+    AppleNvmeScsiPolicyCore.c AppleNvmeHibernateCore.c \
+    tests/AppleNvmeHibernateCoreTests.c --
 build_and_run "$compiler" ans-e2e \
     AppleNvmeCore.c AppleNvmeControllerCore.c AppleNvmeBlockCore.c \
     ../AppleDart/AppleSartCore.c ../AppleDart/AppleSartRuntimeCore.c \
@@ -72,6 +75,10 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined
     build_and_run clang nvme-scsi-policy-sanitize \
         AppleNvmeScsiPolicyCore.c tests/AppleNvmeScsiPolicyCoreTests.c -- \
+        -fsanitize=address,undefined
+    build_and_run clang nvme-hibernate-sanitize \
+        AppleNvmeScsiPolicyCore.c AppleNvmeHibernateCore.c \
+        tests/AppleNvmeHibernateCoreTests.c -- \
         -fsanitize=address,undefined
     build_and_run clang ans-e2e-sanitize \
         AppleNvmeCore.c AppleNvmeControllerCore.c AppleNvmeBlockCore.c \

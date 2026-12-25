@@ -120,6 +120,38 @@ int main(void)
           "every live producer or ledger blocks an idle reset");
     check(agxw_tdr_idle_blocker_mask(NULL) == UINT32_MAX,
           "a missing snapshot cannot prove idle");
+    {
+        struct agxw_tdr_idle_snapshot halted_only = {0};
+        struct agxw_tdr_idle_snapshot devctrl_only = {0};
+
+        halted_only.firmware_halted = 1u;
+        check(agxw_tdr_idle_blocker_mask(&halted_only) ==
+                  AGXW_TDR_IDLE_BLOCK_FIRMWARE_HALTED,
+              "halted firmware blocks benign idle TDR even when ledgers are empty");
+        devctrl_only.devctrl_in_flight = 1u;
+        check(agxw_tdr_idle_blocker_mask(&devctrl_only) ==
+                  AGXW_TDR_IDLE_BLOCK_DEVCTRL,
+              "in-flight DevCtrl blocks benign idle TDR");
+    }
+    check(agxw_pmgr_gfx_restart_ready(0x0f0003ffu) &&
+          agxw_pmgr_gfx_restart_ready(0x0f000bffu) &&
+          agxw_pmgr_gfx_restart_ready(0x0f0013ffu) &&
+          !agxw_pmgr_gfx_restart_ready(0x0f0003f0u) &&
+          !agxw_pmgr_gfx_restart_ready(0x1f0003ffu) &&
+          !agxw_pmgr_gfx_restart_ready(0x0f0007ffu) &&
+          !agxw_pmgr_gfx_restart_ready(0x0f00084fu) &&
+          !agxw_pmgr_gfx_restart_ready(UINT32_MAX),
+          "restart requires manual ACTIVE without AUTO_ENABLE, DEV_DISABLE, or RESET");
+    check(agxw_pmgr_gfx_is_clocked_active(UINT32_C(0x100f00ff)) == 1u,
+          "PMGR PS_ACTUAL=ACTIVE without disable/reset allows MMIO");
+    check(agxw_pmgr_gfx_is_clocked_active(UINT32_C(0x1f00084f)) == 0u,
+          "PMGR PS_ACTUAL=CLKGATE blocks SGX/ASC MMIO");
+    check(agxw_pmgr_gfx_is_clocked_active(UINT32_C(0x0000000f)) == 0u,
+          "PMGR PS_ACTUAL=PWRGATE blocks SGX/ASC MMIO even when target=ACTIVE");
+    check(agxw_pmgr_gfx_is_clocked_active(UINT32_C(0x000004ff)) == 0u,
+          "PMGR DEV_DISABLE blocks SGX/ASC MMIO");
+    check(agxw_pmgr_gfx_is_clocked_active(UINT32_C(0x800000ff)) == 0u,
+          "PMGR RESET blocks SGX/ASC MMIO");
 
     if (failures != 0u) {
         fprintf(stderr, "AgxwTdrPolicyTests: %u/%u failed\n",

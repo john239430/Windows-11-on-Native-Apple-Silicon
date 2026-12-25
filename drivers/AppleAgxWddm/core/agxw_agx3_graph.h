@@ -12,6 +12,49 @@
 #define AGXW_G17_MAX_OBJECT_PAGES 94u
 #define AGXW_G17_PROFILE_25G76 UINT32_C(0x32354776)
 #define AGXW_G17_PROFILE_26B123 UINT32_C(0x32364231)
+#define AGXW_G17_PROFILE_J700_26B123 UINT32_C(0x4a373030)
+#define AGXW_G17_PROFILE_J704_26B123 UINT32_C(0x4a373034)
+#define AGXW_G17_PROFILE_J714_26B123 UINT32_C(0x4a373134)
+#define AGXW_G17_PROFILE_J716C_26B123 UINT32_C(0x4a373136)
+#define AGXW_G17_PROFILE_J775D_26B123 UINT32_C(0x4a373735)
+/* macOS 27.3 (26C60/26C62, RTKit-3514.60.8): same object/mapping topology as
+ * 26B123 with bumped ROOT ver_info and +4 byte forced-idle timeout slot in HwDataA. */
+#define AGXW_G17_PROFILE_26C62 UINT32_C(0x32364332)
+#define AGXW_G17_PROFILE_J700_26C62 UINT32_C(0x6a373030)
+#define AGXW_G17_PROFILE_J704_26C62 UINT32_C(0x6a373034)
+#define AGXW_G17_PROFILE_J714_26C62 UINT32_C(0x6a373134)
+#define AGXW_G17_PROFILE_J716C_26C62 UINT32_C(0x6a373136)
+#define AGXW_G17_PROFILE_J775D_26C62 UINT32_C(0x6a373735)
+
+static inline int agxw_g17_profile_is_26c62(uint32_t profile)
+{
+    return profile == AGXW_G17_PROFILE_26C62 ||
+           profile == AGXW_G17_PROFILE_J700_26C62 ||
+           profile == AGXW_G17_PROFILE_J704_26C62 ||
+           profile == AGXW_G17_PROFILE_J714_26C62 ||
+           profile == AGXW_G17_PROFILE_J716C_26C62 ||
+           profile == AGXW_G17_PROFILE_J775D_26C62;
+}
+
+static inline int agxw_g17_profile_is_common26(uint32_t profile)
+{
+    return profile == AGXW_G17_PROFILE_26B123 ||
+           profile == AGXW_G17_PROFILE_J700_26B123 ||
+           profile == AGXW_G17_PROFILE_J704_26B123 ||
+           profile == AGXW_G17_PROFILE_26C62 ||
+           profile == AGXW_G17_PROFILE_J700_26C62 ||
+           profile == AGXW_G17_PROFILE_J704_26C62;
+}
+
+static inline int agxw_g17_profile_is_m5_graph(uint32_t profile)
+{
+    return profile == AGXW_G17_PROFILE_J714_26B123 ||
+           profile == AGXW_G17_PROFILE_J716C_26B123 ||
+           profile == AGXW_G17_PROFILE_J775D_26B123 ||
+           profile == AGXW_G17_PROFILE_J714_26C62 ||
+           profile == AGXW_G17_PROFILE_J716C_26C62 ||
+           profile == AGXW_G17_PROFILE_J775D_26C62;
+}
 enum agxw_g17_object_id
 {
     AGXW_G17_PRIMARY_INITDATA,

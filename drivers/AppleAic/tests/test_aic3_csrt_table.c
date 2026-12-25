@@ -50,9 +50,38 @@ static void test_rejects_corruption(void)
            NTASI_CSRT_ERR_ID);
 }
 
+static void test_t6050_j714s_aliased_round_trip(void)
+{
+    struct ntasi_aic3_csrt_v1 input = ntasi_aic3_t6050_j714s_fixture();
+    struct ntasi_aic3_csrt_v1 output;
+    size_t alias_count = 0;
+    const struct ntasi_csrt_alias_entry_v1 *aliases =
+        ntasi_aic3_t6050_aliases(&alias_count);
+    uint8_t table[NTASI_AIC3_CSRT_TABLE_MAX_SIZE];
+    size_t table_length = 0;
+
+    assert(alias_count == 4u);
+    assert(ntasi_aic3_csrt_build_with_aliases(table, sizeof(table), &input,
+                                              aliases, alias_count,
+                                              &table_length) == NTASI_CSRT_OK);
+    assert(table_length == 264u);
+    assert(table[9] == 0x0eu);
+    assert(ntasi_acpi_checksum(table, table_length) == 0);
+    struct ntasi_csrt_alias_entry_v1 parsed_aliases[4];
+    size_t parsed_count = 0;
+
+    assert(ntasi_aic3_csrt_parse_with_aliases(table, table_length, &output,
+                                              parsed_aliases, 4u,
+                                              &parsed_count) == NTASI_CSRT_OK);
+    assert(parsed_count == 4u);
+    assert(memcmp(aliases, parsed_aliases, sizeof(parsed_aliases)) == 0);
+    assert(memcmp(&input, &output, sizeof(input)) == 0);
+}
+
 int main(void)
 {
     test_t6050_round_trip();
+    test_t6050_j714s_aliased_round_trip();
     test_rejects_corruption();
     puts("aic3-csrt: complete table round-trip passed");
     return 0;

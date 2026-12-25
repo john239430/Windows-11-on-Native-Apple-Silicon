@@ -80,7 +80,11 @@ def build(out: Path) -> None:
             raise RuntimeError(f"missing dependency: {path}")
     # Refuse reuse: an old success receipt must never survive a failed build.
     out.mkdir(parents=True, exist_ok=False)
-    source_paths = {REPO / "drivers/AppleCentauriCommon/Centauri.c", REPO / "tools/driver",
+    source_paths = {REPO / "drivers/AppleCentauriCommon/Centauri.c",
+                    REPO / "drivers/AppleWifiCommon/WifiCountry.c",
+                    REPO / "drivers/AppleWifiCommon/WifiCountry.h",
+                    REPO / "drivers/AppleWifiCommon/WifiCountryWin.h",
+                    REPO / "tools/driver",
                     Path(__file__).resolve(), Path(__file__).with_name("verify-apple-centauri.py").resolve()}
     platform_sources = [REPO / "drivers/AppleCentauriCommon" / name
                         for name in ("CentauriPlatformCore.c", "CentauriPlatformWdf.c", "CentauriPcieCore.c")]
@@ -167,6 +171,8 @@ def build(out: Path) -> None:
         sources = [REPO / "drivers" / component / name for name in names]
         if component != "AppleCentauriBus":
             sources.append(REPO / "drivers/AppleCentauriCommon/Centauri.c")
+        if component == "AppleCentauriWifi":
+            sources.append(REPO / "drivers/AppleWifiCommon/WifiCountry.c")
         objects = []
         for source in sources:
             cpp_flags = ["/std:c++17" if arg == "/std:c17" else arg for arg in flags] + ["/GR-", "/EHs-c-"]

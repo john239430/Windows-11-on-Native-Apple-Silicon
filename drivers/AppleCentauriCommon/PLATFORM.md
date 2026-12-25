@@ -114,8 +114,9 @@ This is a single boot epoch. A released radio cannot be reacquired, and a
 quarantined epoch cannot be reused. General reset recovery, power transitions
 and live Control event servicing remain unimplemented. The new PCIe engine
 supports the boot transition, global PERST/link-down drain and advertised
-per-function FLR; a missing FLR capability fails closed. Runtime qualification
-and the remaining lifecycle work are required before general deployment.
+per-function FLR; a missing FLR capability fails closed. The boot transition
+runs on J815. The remaining lifecycle work is required before general
+deployment.
 The shared consumer now quiesces an acquired lease on failed preparation even
 if it has not yet published an IPC context.
 

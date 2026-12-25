@@ -67,7 +67,16 @@ Provider = %ProviderName%
 ; 0.7.6.0: SET_MTP_RESET drives the pin the board publishes in the SMCG _DSD
 ;   ("ntasp,smc-gpio-pin-afe-reset", allow-listed pins only) instead of the
 ;   ReleaseResetPinsAtStart mask, so it works on a default install.
-DriverVer = 12/08/2026,0.7.6.0
+; 0.7.7.0: fix M3 Max (J516c) thermal fan curves -- replace boot-latched peak
+;   keys (Tf06..Tf46) and burst-spiky keys (Tp3P/Tp0c) with live die/fabric
+;   sensors, add asymmetric EMA filtering, a quiet piecewise dual-fan curve
+;   (68..98 C -> 0..100% of [Mn,Mx], 62 C x 20 s release), per-fan RPM slew
+;   rate limiting, cached [Mn,Mx] bounds, and NaN/Inf fan-target validation.
+; 0.7.8.0: every pin write (GpioClx, SET_MTP_RESET, release at start) uses
+;   the key family the board publishes in the SMCG _DSD
+;   ("ntasp,smc-gpio-key-format": "gP%02x" apple,smc-gpio, or "gp%02x"
+;   apple,smc-low-gpio, J514s); absent or anything else keeps "gP%02x".
+DriverVer = 12/23/2026,0.7.11.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

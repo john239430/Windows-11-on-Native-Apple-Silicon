@@ -395,7 +395,8 @@ class NativeAicContractTests(unittest.TestCase):
             "if (hv_native_aic_windows_active() && hv_native_aic_windows_ready())"
         )
         ready_end = self.hv.index(
-            "} else if (hv_native_aic_windows_active())", ready_start
+            "    } else if (hv_native_aic_windows_active() && !hv_gic_cpuif_active())",
+            ready_start,
         )
         ready = self.hv[ready_start:ready_end]
         self.assertNotIn("aic_set_sw(", ready)
@@ -459,7 +460,8 @@ class NativeAicContractTests(unittest.TestCase):
 
         update_start = self.hv.index("static void hv_update_fiq(")
         update_end = self.hv.index(
-            "    } else if (hv_native_aic_windows_active())", update_start
+            "    } else if (hv_native_aic_windows_active() && !hv_gic_cpuif_active())",
+            update_start,
         )
         ready = self.hv[update_start:update_end]
         self.assertIn("if (!PERCPU(carrier_irq_active)", ready)
@@ -622,7 +624,8 @@ class NativeAicContractTests(unittest.TestCase):
     def test_timer_reflection_state_is_not_lost_by_status_polling(self):
         update_start = self.hv.index("static void hv_update_fiq(")
         update_end = self.hv.index(
-            "    } else if (hv_native_aic_windows_active())", update_start
+            "    } else if (hv_native_aic_windows_active() && !hv_gic_cpuif_active())",
+            update_start,
         )
         native_timer = self.hv[update_start:update_end]
         self.assertIn(
@@ -667,7 +670,9 @@ class NativeAicContractTests(unittest.TestCase):
 
     def test_native_irq_fallback_releases_the_source_without_ack_or_vgic_injection(self):
         irq_start = self.hv.index("void hv_exc_irq(struct exc_info *ctx)")
-        native_start = self.hv.index("if (hv_native_aic_active())", irq_start)
+        native_start = self.hv.index(
+            "if (hv_native_aic_active() && !hv_gic_cpuif_active())", irq_start
+        )
         fallback_start = self.hv.index("u32 reason = aic_ack();", native_start)
         native = self.hv[native_start:fallback_start]
         self.assertIn("hv_native_aic_enter_cpu();", native)

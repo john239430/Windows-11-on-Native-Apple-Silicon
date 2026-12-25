@@ -28,8 +28,8 @@ static int agxw_vm_description_valid(
         (description->kernel_end & (AGXW_VM_PAGE_SIZE - 1u)) != 0u) {
         return 0;
     }
-    if (agxw_profile_is_42bit(profile)) {
-        /* The command reader excludes this exact reservation. Variable M5/G15C
+    if (agxw_profile_is_unified(profile)) {
+        /* The command reader excludes this exact reservation. Variable M5/G15C/J313
          * arenas need per-VM range propagation before they can be admitted. */
         return description->kernel_start == profile->private_start &&
                description->kernel_end == profile->private_end;

@@ -93,8 +93,8 @@ HKR,, AgxwUmaDedicatedVramMb, %REG_DWORD%, 0
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 GPU"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 (G17G)"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 G17G"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 G17G"
 
 ; A render-only adapter may not be the POST device (dxgkrnl's ACPI-POST
 ; fallback fails its start with StartAdapter_PostDeviceIsRenderOnly). The
@@ -122,7 +122,7 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
 ProviderString                = "Aurora Silicon"
 StdMfg                        = "Aurora Silicon"
 DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.T8142RenderDesc  = "Apple M5 GPU (render-only)"
+AppleAgxWddm.T8142RenderDesc  = "Apple M5 G17G (render-only)"
 AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
 
 REG_DWORD     = 0x00010001

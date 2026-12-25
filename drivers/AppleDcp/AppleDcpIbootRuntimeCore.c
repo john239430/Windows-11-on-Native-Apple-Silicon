@@ -157,8 +157,10 @@ int asi_dcp_iboot_runtime_discover(
                     entry.payload, entry.size, &announcement);
             }
             if (parsed == ASI_DCP_SERVICE_OK &&
-                strcmp(announcement.provider_class,
-                       ASI_DCP_IBOOT_SERVICE_CLASS) == 0) {
+                (strcmp(announcement.provider_class,
+                        ASI_DCP_IBOOT_SERVICE_CLASS) == 0 ||
+                 strcmp(announcement.provider_class,
+                        "dispext-service") == 0)) {
                 runtime->channel = entry.channel;
                 if (acknowledge(runtime) != ASI_DCP_IBOOT_RUNTIME_OK) {
                     return ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL;

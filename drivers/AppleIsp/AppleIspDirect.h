@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "AppleAdtCore.h"
+#include "AppleAnePeer.h"
 
 struct _NTASI_ISP_DEVICE;
 struct _NTASI_ISP_SURFACE;
@@ -54,6 +55,8 @@ typedef struct _APPLE_ISP_CHUNK_LIST {
     ULONG Count;
     PVOID *Alloc;
     SIZE_T *AllocSize;
+    ULONGLONG *Phys;
+    ULONGLONG *MappedSize;
 } APPLE_ISP_CHUNK_LIST;
 
 typedef struct _APPLE_ISP_DIRECT_STATE {
@@ -128,10 +131,55 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     ULONG FwLogLen;
     ULONG LastCispOpcode;
     ULONG LastCispStep;
+    BOOLEAN NeedColdRestart;
+    volatile LONG BgRestartPending;
 
     /* Chunk lists for large (>2 MiB) non-contiguous DMA surfaces */
     APPLE_ISP_CHUNK_LIST ExtraChunks;
     APPLE_ISP_CHUNK_LIST SharedChunks[NTASI_ISP_DIRECT_SHARED_MAX];
+
+    /*
+     * SHAREDMALLOC surfaces the firmware has released.  The firmware may
+     * still use one until its stream stops, so it is only marked here and
+     * freed after CH_STOP/BUFFER_RETURN (Linux isp_free_released_surfaces).
+     */
+    BOOLEAN SharedReleased[NTASI_ISP_DIRECT_SHARED_MAX];
+    ULONG SharedReleasedCount;
+
+    /* ANE peer endpoint (MLVNR) state and surface ID/refcount tables. */
+    KSPIN_LOCK PeerSurfLock;
+    KMUTEX AneLock;
+    ULONG SharedId[NTASI_ISP_DIRECT_SHARED_MAX];
+    ULONG SharedAneRef[NTASI_ISP_DIRECT_SHARED_MAX];
+    ULONG NextSharedId;
+
+    BOOLEAN MlvnrDisabled;
+    BOOLEAN AneAttached;
+    BOOLEAN AneSet;
+    BOOLEAN AneUntested;
+    BOOLEAN AneFailed;
+    BOOLEAN AneNetworksMissing;
+    APPLE_ANE_PEER_INTERFACE AneIf;
+    ULONGLONG AneDoorbell;
+    ULONG AneDoorbellValue;
+    APPLE_ISP_CHUNK_LIST AneNetChunks;
+    ULONGLONG *AneNetPhys;
+    ULONG AneNetPageCount;
+    ULONGLONG AneNetSize;
+    ULONG MlvnrInputW;
+    ULONG MlvnrInputH;
+    ULONG AneAttachCount;
+    ULONG AneMcacheSize;
+    ULONG AneFwStatus;
+
+    /* Set once the channel is configured; cleared by CH_STOP. */
+    BOOLEAN ChannelConfigured;
+
+    /* SHAREDMALLOC work done while a command waited, for the CH_START line. */
+    ULONG SmAllocCount;
+    ULONGLONG SmAlloc100ns;
+    ULONG DartErrGlobal[3];
+    ULONG DartErrAddrLo[3];
 } APPLE_ISP_DIRECT_STATE;
 
 typedef BOOLEAN (*NTASI_ISP_SETFILE_VALIDATE_FN)(
@@ -145,7 +193,6 @@ typedef VOID (*NTASI_ISP_SETFILE_FIXUP_FN)(
 typedef struct _NTASI_ISP_DIRECT_BACKEND {
     const CHAR *Name;
     ULONG ChipId;
-    ULONG AdtMapBytes;
     ULONG DefaultPlatformId;
 
     ULONGLONG FwIovaMask;
@@ -163,7 +210,10 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 
     BOOLEAN HasCapMeta;
     BOOLEAN DeferFramesUntilStart;
-    BOOLEAN RequirePmgrSubUpForMbox;
+
+    /* Optional ANE peer endpoint (MLVNR) doorbell; 0 if unsupported. */
+    ULONGLONG PeerDoorbell;
+    ULONG PeerDoorbellValue;
 
     /* Per-SoC hardware operations */
     BOOLEAN (*Detect)(_In_opt_ PCM_RESOURCE_LIST Translated);
@@ -191,6 +241,7 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 } NTASI_ISP_DIRECT_BACKEND;
 
 /* Registered direct ISP hardware backends */
+extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142;
 
@@ -342,7 +393,54 @@ _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS AppleIspDirectStreamSubmit(_Inout_ struct _NTASI_ISP_DEVICE *Device,
                                     _In_ BOOLEAN PreStart);
 
+/*
+ * Raise the ISP sub-domains in order.  On failure the ones already raised are
+ * gated again and PmgrSubUp stays FALSE.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspDirectSubDomainsUp(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                                    _In_z_ const CHAR *Tag,
+                                    _In_ PUCHAR Pmgr,
+                                    _In_reads_(Count) const ULONG *Domains,
+                                    _In_ ULONG Count);
+/*
+ * Gate the sub-domains in reverse order, after shutting out the interrupt and
+ * the service thread.  Does nothing when they are not up.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectSubDomainsDown(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                                  _In_z_ const CHAR *Tag,
+                                  _In_ PUCHAR Pmgr,
+                                  _In_reads_(Count) const ULONG *Domains,
+                                  _In_ ULONG Count);
+
 _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspDirectStreamHalt(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+NTSTATUS AppleIspDirectColdRestart(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/* ---- ANE peer endpoint (MLVNR, AppleIspAne.c) ---------------------------- */
+
+VOID AppleIspAneInit(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneReadPolicy(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                           _In_ PDEVICE_OBJECT PhysicalDeviceObject);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneAttach(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneUnset(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneDetach(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneRelease(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+BOOLEAN AppleIspAneMlvnrUsable(_In_ const struct _NTASI_ISP_DEVICE *Device);
+VOID AppleIspAneStreamStarted(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+VOID AppleIspAneStreamFailed(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+VOID AppleIspAneFirmwareFailed(_Inout_ struct _NTASI_ISP_DEVICE *Device);
 
 #endif /* NTASI_APPLE_ISP_DIRECT_H */

@@ -88,6 +88,8 @@ typedef struct _APPLE_SMC_BATTERY_CONTEXT {
     struct ntasi_smc_battery_poll_stats LastPoll;
     ULONG PollCount;
     ULONG PublishCount;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
 
     /*
      * The notification path's own bookkeeping.

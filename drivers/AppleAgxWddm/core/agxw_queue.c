@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "agxw_queue.h"
+#include "agx_queue.h"
 
 #include <string.h>
 
@@ -152,15 +153,18 @@ intptr_t agxw_read_retention_visit_resolved(
         }
     }
     if (retention->count == retention->capacity) {
+        size_t alloc_capacity;
+
         if (retention->capacity == AGXW_READ_RETENTION_MAX_CAPACITY)
             return AGXW_READ_RETENTION_ERR_CAPACITY;
         new_capacity = retention->capacity * 2u;
         if (new_capacity > AGXW_READ_RETENTION_MAX_CAPACITY)
             new_capacity = AGXW_READ_RETENTION_MAX_CAPACITY;
-        if ((size_t)new_capacity > SIZE_MAX / sizeof(*prepared))
+        alloc_capacity = new_capacity;
+        if (alloc_capacity > SIZE_MAX / sizeof(*prepared))
             return AGXW_READ_RETENTION_ERR_CAPACITY;
         prepared = (uintptr_t *)ops->allocate(
-            context, (size_t)new_capacity * sizeof(*prepared));
+            context, alloc_capacity * sizeof(*prepared));
         if (prepared == NULL)
             return AGXW_READ_RETENTION_ERR_NOMEM;
         memcpy(prepared, entries,
@@ -375,7 +379,8 @@ int agxw_read_retention_ranges_overlap_span(
 }
 
 void agxw_queue_plan_build(
-    struct agxw_queue_object_spec out[AGXW_QUEUE_OBJECT_COUNT])
+    struct agxw_queue_object_spec out[AGXW_QUEUE_OBJECT_COUNT],
+    bool g13)
 {
     uint32_t count = 0;
     uint32_t pipe;
@@ -408,7 +413,9 @@ void agxw_queue_plan_build(
                        (uint8_t)pipe);
         agxw_queue_add(out, &count, AGXW_QUEUE_ROLE_PIPE_INFO,
                        NTASI_AGX_HEAP_PRIVATE,
-                       NTASI_AGX_G14X_QUEUE_INFO_SIZE, (uint8_t)pipe);
+                       g13 ? NTASI_AGX_G13_QUEUE_INFO_SIZE
+                           : NTASI_AGX_G14X_QUEUE_INFO_SIZE,
+                       (uint8_t)pipe);
     }
 }
 
@@ -564,7 +571,7 @@ int agxw_queue_firmware_id_reserve(
 int agxw_queue_materialize(
     uint32_t queue_id, uint32_t priority,
     const struct agxw_queue_object_view views[AGXW_QUEUE_OBJECT_COUNT],
-    struct agxw_queue_materialized *out)
+    bool g13, struct agxw_queue_materialized *out)
 {
     struct agxw_queue_object_spec specs[AGXW_QUEUE_OBJECT_COUNT];
     struct ntasi_agx_g14x_queue_backing_buffers buffers;
@@ -575,7 +582,7 @@ int agxw_queue_materialize(
 
     if (views == NULL || out == NULL || queue_id == 0u || priority > 3u)
         return AGXW_QUEUE_ERR_ARGUMENT;
-    agxw_queue_plan_build(specs);
+    agxw_queue_plan_build(specs, g13);
     for (index = 0; index < AGXW_QUEUE_OBJECT_COUNT; index++)
         if (!agxw_queue_view_matches(&views[index], &specs[index]))
             return AGXW_QUEUE_ERR_LAYOUT;
@@ -586,6 +593,8 @@ int agxw_queue_materialize(
     config.priority = priority;
     config.ring_entry_count = NTASI_AGX_G14X_WQ_ENTRY_COUNT;
     config.disable_compute_preemption = true;
+    config.generation = g13 ? NTASI_AGX_QUEUE_BACKING_G13
+                            : NTASI_AGX_QUEUE_BACKING_G14X;
     config.notifier_list = views[0].dva;
     config.threshold = views[1].dva;
     config.notifier = views[2].dva;
@@ -656,6 +665,7 @@ int agxw_queue_buffer_materialize(
         global_views[AGXW_QUEUE_BUFFER_OBJECT_COUNT],
     const struct agxw_queue_vm_object_view
         vm_views[AGXW_QUEUE_BUFFER_VM_OBJECT_COUNT],
+    bool g13,
     struct agxw_queue_buffer_materialized *out)
 {
     struct agxw_queue_object_spec global_specs[AGXW_QUEUE_BUFFER_OBJECT_COUNT];
@@ -681,6 +691,7 @@ int agxw_queue_buffer_materialize(
 
     memset(&config, 0, sizeof(config));
     memset(&buffers, 0, sizeof(buffers));
+    config.info_shift = g13 ? NTASI_AGX_G13_BUFFER_INFO_SHIFT : 0u;
     config.block_control = global_views[0].dva;
     config.counter = global_views[1].dva;
     buffers.block_control.data = global_views[0].cpu;
@@ -713,4 +724,197 @@ int agxw_queue_buffer_materialize(
     out->stats_dva = global_views[4].dva;
     out->tvb_block_count = NTASI_AGX_QUEUE_MEMORY_INITIAL_TVB_BLOCKS;
     return AGXW_QUEUE_OK;
+}
+
+static uint32_t agxw_queue_read_u32le(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8u) |
+           ((uint32_t)bytes[2] << 16u) | ((uint32_t)bytes[3] << 24u);
+}
+
+bool agxw_stats_ring_has_power_off(
+    const void *ring_base,
+    size_t ring_bytes,
+    uint32_t item_size,
+    uint32_t entry_count,
+    uint32_t before_rptr,
+    uint32_t advanced)
+{
+    const uint8_t *bytes = (const uint8_t *)ring_base;
+    uint32_t index;
+
+    if (bytes == NULL || item_size < sizeof(uint32_t) || entry_count == 0u ||
+        advanced == 0u || advanced > entry_count ||
+        ring_bytes < (size_t)item_size * (size_t)entry_count)
+        return false;
+
+    for (index = 0u; index < advanced; index++) {
+        uint32_t slot = (before_rptr + index) % entry_count;
+        size_t offset = (size_t)slot * (size_t)item_size;
+
+        if (agxw_queue_read_u32le(bytes + offset) ==
+            AGXW_STATS_MSG_TAG_POWER_OFF)
+            return true;
+    }
+    return false;
+}
+
+static int agxw_powered_queue_retire_entry(
+    struct ntasi_agx_heap_set *heaps,
+    const struct agxw_powered_queue_entry *entry,
+    bool discard_unobserved)
+{
+    uint32_t heap_class;
+
+    for (heap_class = 0u; heap_class < NTASI_AGX_HEAP_CLASS_COUNT;
+         heap_class++) {
+        uint32_t count = entry->token_count[heap_class];
+
+        if (count > AGXW_QUEUE_OBJECT_COUNT)
+            return AGXW_QUEUE_ERR_LAYOUT;
+        if (count == 0u)
+            continue;
+        if (ntasi_agx_heap_validate_tokens(
+                &heaps->heaps[heap_class], entry->tokens[heap_class], count,
+                NTASI_AGX_HEAP_NODE_PUBLISHED) != NTASI_AGX_HEAP_OK)
+            return AGXW_QUEUE_ERR_BACKING;
+    }
+
+    for (heap_class = 0u; heap_class < NTASI_AGX_HEAP_CLASS_COUNT;
+         heap_class++) {
+        uint32_t count = entry->token_count[heap_class];
+
+        if (count == 0u)
+            continue;
+        if (discard_unobserved) {
+            if (ntasi_agx_heap_discard_published_unobserved_many(
+                    &heaps->heaps[heap_class], entry->tokens[heap_class],
+                    count) != NTASI_AGX_HEAP_OK)
+                return AGXW_QUEUE_ERR_BACKING;
+        } else {
+            uint32_t i;
+
+            for (i = 0u; i < count; i++) {
+                if (ntasi_agx_heap_retire(&heaps->heaps[heap_class],
+                                          entry->tokens[heap_class][i]) !=
+                    NTASI_AGX_HEAP_OK)
+                    return AGXW_QUEUE_ERR_BACKING;
+            }
+        }
+    }
+    return AGXW_QUEUE_OK;
+}
+
+void agxw_powered_queue_ring_init(struct agxw_powered_queue_ring *ring)
+{
+    if (ring == NULL)
+        return;
+    memset(ring, 0, sizeof(*ring));
+}
+
+int agxw_powered_queue_evict_oldest(
+    struct agxw_powered_queue_ring *ring,
+    struct ntasi_agx_heap_set *heaps)
+{
+    uint32_t slot;
+    int status;
+
+    if (ring == NULL || heaps == NULL)
+        return AGXW_QUEUE_ERR_ARGUMENT;
+    if (ring->count == 0u)
+        return AGXW_QUEUE_OK;
+    if (ring->head >= AGXW_POWERED_QUEUE_CAPACITY ||
+        ring->count > AGXW_POWERED_QUEUE_CAPACITY)
+        return AGXW_QUEUE_ERR_LAYOUT;
+
+    slot = ring->head;
+    status = agxw_powered_queue_retire_entry(
+        heaps, &ring->entries[slot], false);
+    if (status != AGXW_QUEUE_OK)
+        return status;
+    memset(&ring->entries[slot], 0, sizeof(ring->entries[slot]));
+    ring->head = (ring->head + 1u) % AGXW_POWERED_QUEUE_CAPACITY;
+    ring->count--;
+    if (ring->count == 0u)
+        ring->head = 0u;
+    return AGXW_QUEUE_OK;
+}
+
+int agxw_powered_queue_push(
+    struct agxw_powered_queue_ring *ring,
+    struct ntasi_agx_heap_set *heaps,
+    struct ntasi_agx_heap_transaction *transaction)
+{
+    struct agxw_powered_queue_entry entry;
+    uint32_t heap_class;
+    uint32_t tail;
+
+    if (ring == NULL || heaps == NULL || transaction == NULL)
+        return AGXW_QUEUE_ERR_ARGUMENT;
+    if (ring->head >= AGXW_POWERED_QUEUE_CAPACITY ||
+        ring->count > AGXW_POWERED_QUEUE_CAPACITY ||
+        transaction->state != NTASI_AGX_HEAP_TX_PUBLISHED)
+        return AGXW_QUEUE_ERR_LAYOUT;
+
+    memset(&entry, 0, sizeof(entry));
+    for (heap_class = 0u; heap_class < NTASI_AGX_HEAP_CLASS_COUNT;
+         heap_class++) {
+        uint32_t count = transaction->token_count[heap_class];
+
+        if (count > AGXW_QUEUE_OBJECT_COUNT)
+            return AGXW_QUEUE_ERR_LAYOUT;
+        entry.token_count[heap_class] = count;
+        if (count != 0u) {
+            if (ntasi_agx_heap_validate_tokens(
+                    &heaps->heaps[heap_class], transaction->tokens[heap_class],
+                    count, NTASI_AGX_HEAP_NODE_PUBLISHED) != NTASI_AGX_HEAP_OK)
+                return AGXW_QUEUE_ERR_BACKING;
+            memcpy(entry.tokens[heap_class], transaction->tokens[heap_class],
+                   sizeof(entry.tokens[heap_class][0]) * count);
+        }
+    }
+
+    if (ring->count == AGXW_POWERED_QUEUE_CAPACITY) {
+        int evict_rc = agxw_powered_queue_evict_oldest(ring, heaps);
+        if (evict_rc != AGXW_QUEUE_OK)
+            return evict_rc;
+    }
+
+    tail = (ring->head + ring->count) % AGXW_POWERED_QUEUE_CAPACITY;
+    ring->entries[tail] = entry;
+    ring->count++;
+    transaction->state = NTASI_AGX_HEAP_TX_RETIRED;
+    return AGXW_QUEUE_OK;
+}
+
+int agxw_powered_queue_drain_all(
+    struct agxw_powered_queue_ring *ring,
+    struct ntasi_agx_heap_set *heaps,
+    bool discard_unobserved)
+{
+    if (ring == NULL || heaps == NULL)
+        return AGXW_QUEUE_ERR_ARGUMENT;
+    if (ring->head >= AGXW_POWERED_QUEUE_CAPACITY ||
+        ring->count > AGXW_POWERED_QUEUE_CAPACITY)
+        return AGXW_QUEUE_ERR_LAYOUT;
+
+    while (ring->count != 0u) {
+        uint32_t slot = ring->head;
+        int status = agxw_powered_queue_retire_entry(
+            heaps, &ring->entries[slot], discard_unobserved);
+
+        if (status != AGXW_QUEUE_OK)
+            return status;
+        memset(&ring->entries[slot], 0, sizeof(ring->entries[slot]));
+        ring->head = (ring->head + 1u) % AGXW_POWERED_QUEUE_CAPACITY;
+        ring->count--;
+    }
+    ring->head = 0u;
+    return AGXW_QUEUE_OK;
+}
+
+bool agxw_queue_drain_cold_compute(uint32_t generation, uint8_t new_pipes)
+{
+    return generation == AGXW_T6000_GPU_GENERATION &&
+           (new_pipes & NTASI_AGX_QUEUE_PIPE_COMPUTE_BIT) != 0u;
 }

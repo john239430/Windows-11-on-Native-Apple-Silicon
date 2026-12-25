@@ -32,6 +32,19 @@
 
 .PARAMETER CentauriModel
     Apple model prefix for the N1 Centauri FTAB filename (default: j813).
+.PARAMETER KeepList
+    File of extra relative paths or wildcards (one per line, # comments) under
+    Destination that must survive a restage unchanged, even when the new
+    vendorfw set carries a file of the same name. Defaults to
+    <Destination>\aurora-keep.txt when that file exists. Built in:
+    apple\mesacal-*.bin and apple\msrk-*.bin (Touch ID calibration and root
+    key, machine-specific and never part of vendorfw).
+.NOTES
+    Restaging replaces Destination atomically, so every existing file that the
+    new vendorfw set does not provide (Touch ID calibration and keys, a
+    tpmtfw-style firmware an installer placed there, anything else) is copied
+    into the staging directory first, verified by SHA-256, and logged as
+    "carried over"; keep-list files are carried even over a vendorfw file.
 #>
 [CmdletBinding()]
 param(
@@ -46,7 +59,9 @@ param(
     [switch]$ProvisionCentauriHash,
 
     [Parameter(Mandatory = $false)]
-    [string]$CentauriModel = 'j813'
+    [string]$CentauriModel = 'j813',
+    [Parameter(Mandatory = $false)]
+    [string]$KeepList
 )
 
 Set-StrictMode -Version Latest
@@ -520,9 +535,39 @@ try {
         $backupDir = Join-Path $parentDir (".aurora-firmware.prev.$PID.$([guid]::NewGuid().ToString('N'))")
         [void](New-Item -ItemType Directory -Path $stagingDir -Force)
 
+        # What is there now. Files the new set does not provide, and keep-list
+        # files, are carried over; nothing that is already there is lost.
+        $keepPatterns = [System.Collections.Generic.List[string]]::new()
+        $keepPatterns.Add('apple\mesacal-*.bin')
+        $keepPatterns.Add('apple\msrk-*.bin')
+        if (-not $KeepList) { $KeepList = Join-Path $destFull 'aurora-keep.txt' }
+        if (Test-Path -LiteralPath $KeepList -PathType Leaf) {
+            foreach ($line in [System.IO.File]::ReadAllLines($KeepList)) {
+                $t = $line.Trim()
+                if ($t -and -not $t.StartsWith('#')) { $keepPatterns.Add($t.Replace('/', '\')) }
+            }
+        }
+        $existing = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        if (Test-Path -LiteralPath $destFull -PathType Container) {
+            foreach ($f in Get-ChildItem -LiteralPath $destFull -Recurse -File -Force) {
+                $existing[$f.FullName.Substring($destFull.Length).TrimStart('\')] = $f.FullName
+            }
+        }
+        $isKept = {
+            param([string]$rel)
+            foreach ($k in $keepPatterns) { if ($rel -like $k) { return $true } }
+            return $false
+        }
+        $provided = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
         try {
             foreach ($rec in $verifiedFiles) {
                 $winRel = $rec.RelativePath.Replace('/', '\')
+                if ($existing.ContainsKey($winRel) -and (& $isKept $winRel)) {
+                    Write-Output "  keep-list: existing $winRel kept, vendorfw copy not used"
+                    continue
+                }
+                [void]$provided.Add($winRel)
                 $outFile = Join-Path $stagingDir $winRel
                 $outDir = [System.IO.Path]::GetDirectoryName($outFile)
                 if (-not (Test-Path -LiteralPath $outDir -PathType Container)) {
@@ -535,6 +580,26 @@ try {
                     throw "On-disk verification failed for staged file '$outFile'."
                 }
             }
+            [void]$provided.Add('manifest.txt')
+            $carried = 0
+            foreach ($rel in $existing.Keys) {
+                if ($provided.Contains($rel)) { continue }
+                $src = $existing[$rel]
+                $outFile = Join-Path $stagingDir $rel
+                $outDir = [System.IO.Path]::GetDirectoryName($outFile)
+                if (-not (Test-Path -LiteralPath $outDir -PathType Container)) {
+                    [void](New-Item -ItemType Directory -Path $outDir -Force)
+                }
+                $bytes = [System.IO.File]::ReadAllBytes($src)
+                [System.IO.File]::WriteAllBytes($outFile, $bytes)
+                if ((Get-Sha256Hex -Bytes ([System.IO.File]::ReadAllBytes($outFile))) -cne (Get-Sha256Hex -Bytes $bytes)) {
+                    throw "On-disk verification failed for carried-over file '$outFile'."
+                }
+                $why = if (& $isKept $rel) { 'keep-list' } else { 'not in vendorfw' }
+                Write-Output "  carried over ($why): $rel"
+                $carried++
+            }
+            if ($carried) { Write-Output "  $carried existing file(s) carried over into the new $Destination" }
             [System.IO.File]::WriteAllBytes((Join-Path $stagingDir 'manifest.txt'), $manifestBytes)
 
             $hadPrevious = Test-Path -LiteralPath $destFull

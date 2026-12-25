@@ -11,7 +11,7 @@ ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 ; - synthesize association IEs only when firmware does not provide them;
 ; - translate between Native Wi-Fi frames and firmware Ethernet frames;
 ; - use one TX queue and serialize PTK/GTK firmware writes.
-DriverVer = 08/20/2026,0.148.0.0
+DriverVer = 12/25/2026,0.151.9.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 
@@ -29,7 +29,8 @@ AppleBcmWifi.sys = 1,,
 
 [Models.NT$ARCH$.10.0...26100]
 %Bcm4388Qemu.DeviceDesc% = Synthetic_Install, PCI\VEN_14E4&DEV_4434&SUBSYS_00011B36
-%Bcm4387.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_4433
+%Bcm4378.DeviceDesc% = Physical_Install_4378, PCI\VEN_14E4&DEV_4425
+%Bcm4387.DeviceDesc% = Physical_Install_4387, PCI\VEN_14E4&DEV_4433
 %Bcm4388.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_4434
 
 ; ---------------------------------------------------------------------------
@@ -85,6 +86,62 @@ NumberOfNetworkInterfaces = 1
 [Physical_Install.NT.HW]
 AddReg = PhysicalTransportPolicy, Device_InterruptPolicy, Device_FirmwarePolicy
 
+[Physical_Install_4378.NT]
+Include = netvwifibus.inf
+Needs = VWiFiBus.CopyFiles
+CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
+Characteristics = 0x84
+BusType = 5
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+NumberOfNetworkInterfaces = 1
+*IfConnectorPresent = 1
+*ConnectionType = 1
+*DirectionType = 0
+*AccessType = 2
+*HardwareLoopback = 0
+
+[Physical_Install_4378.NT.HW]
+AddReg = PhysicalTransportPolicy_4378, Device_InterruptPolicy, Device_FirmwarePolicy
+
+[Physical_Install_4378.NT.Services]
+Include = netvwifibus.inf
+Needs = VWiFiBus.Services
+AddService = AppleBcmWifi, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Physical_Install_4378.NT.Wdf]
+KmdfService = AppleBcmWifi, KmdfSection
+
+[Physical_Install_4387.NT]
+Include = netvwifibus.inf
+Needs = VWiFiBus.CopyFiles
+CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
+Characteristics = 0x84
+BusType = 5
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+NumberOfNetworkInterfaces = 1
+*IfConnectorPresent = 1
+*ConnectionType = 1
+*DirectionType = 0
+*AccessType = 2
+*HardwareLoopback = 0
+
+[Physical_Install_4387.NT.HW]
+AddReg = PhysicalTransportPolicy_4387, Device_InterruptPolicy, Device_FirmwarePolicy
+
+[Physical_Install_4387.NT.Services]
+Include = netvwifibus.inf
+Needs = VWiFiBus.Services
+AddService = AppleBcmWifi, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Physical_Install_4387.NT.Wdf]
+KmdfService = AppleBcmWifi, KmdfSection
+
 [Synthetic_Install.NT]
 Include = netvwifibus.inf
 Needs = VWiFiBus.CopyFiles
@@ -124,6 +181,14 @@ HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet"
 
 [PhysicalTransportPolicy]
 HKR,,"SyntheticTransport",0x00010001,0
+
+[PhysicalTransportPolicy_4378]
+HKR,,"SyntheticTransport",0x00010001,0
+HKR,,"DartBypass",0x00010001,1
+
+[PhysicalTransportPolicy_4387]
+HKR,,"SyntheticTransport",0x00010001,0
+HKR,,"DartBypass",0x00010001,1
 
 [SyntheticTransportPolicy]
 HKR,,"SyntheticTransport",0x00010001,1
@@ -198,6 +263,7 @@ SPSVCINST_ASSOCSERVICE = 0x00000002
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple Broadcom Wi-Fi driver"
+Bcm4378.DeviceDesc = "Apple BCM4378 Wi-Fi"
 Bcm4387.DeviceDesc = "Apple BCM4387 Wi-Fi"
 Bcm4388.DeviceDesc = "Apple BCM4388 Wi-Fi"
 Bcm4388Qemu.DeviceDesc = "Apple BCM4388 Wi-Fi synthetic test transport"

@@ -58,10 +58,12 @@
 #define NTASI_SMC_MSG_TYPE_SHIFT       0u
 #define NTASI_SMC_MSG_ID_MASK          NTASI_SMC_GENMASK(15, 12)
 #define NTASI_SMC_MSG_ID_SHIFT         12u
-#define NTASI_SMC_WRITE_KEY_SIZE_MASK  NTASI_SMC_GENMASK(23, 16)
-#define NTASI_SMC_WRITE_KEY_SIZE_SHIFT 16u
-#define NTASI_SMC_WRITE_KEY_KEY_MASK   NTASI_SMC_GENMASK(63, 32)
-#define NTASI_SMC_WRITE_KEY_KEY_SHIFT  32u
+#define NTASI_SMC_WRITE_KEY_SIZE_MASK   NTASI_SMC_GENMASK(23, 16)
+#define NTASI_SMC_WRITE_KEY_SIZE_SHIFT  16u
+#define NTASI_SMC_WRITE_KEY_WSIZE_MASK  NTASI_SMC_GENMASK(31, 24)
+#define NTASI_SMC_WRITE_KEY_WSIZE_SHIFT 24u
+#define NTASI_SMC_WRITE_KEY_KEY_MASK    NTASI_SMC_GENMASK(63, 32)
+#define NTASI_SMC_WRITE_KEY_KEY_SHIFT   32u
 
 /* Result-message field layout, smc.c lines 24-27. */
 #define NTASI_SMC_RESULT_RESULT_MASK  NTASI_SMC_GENMASK(7, 0)
@@ -132,6 +134,7 @@ uint64_t ntasi_smc_build_initialize(uint8_t id);
  * smc_send() puts on the RTKit mailbox.
  */
 uint64_t ntasi_smc_build_write_key(uint32_t key, uint8_t size);
+uint64_t ntasi_smc_build_rw_key(uint32_t key, uint8_t wsize, uint8_t rsize);
 
 /* Inverse accessors for the two WRITE_KEY-specific fields, for round-
  * tripping ntasi_smc_build_write_key() in tests. smc.c itself never reads

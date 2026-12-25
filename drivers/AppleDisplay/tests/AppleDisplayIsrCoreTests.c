@@ -146,6 +146,45 @@ static void test_argument_guards(void)
     }
 }
 
+static void test_large_ring_burst_and_wrap(void)
+{
+    struct asi_disp_isr_large_ring ring;
+    struct asi_disp_isr_message message;
+    uint32_t i;
+
+    asi_disp_isr_large_ring_init(&ring);
+    check(asi_disp_isr_large_ring_empty(&ring), "large ring starts empty");
+    check(!asi_disp_isr_large_ring_full(&ring), "large ring starts not full");
+    /* Absorb a full 325+ message A401/A412/login burst without dropping. */
+    for (i = 0; i < ASI_DISP_ISR_LARGE_RING_CAPACITY; i++) {
+        check(asi_disp_isr_large_ring_push(&ring, 0x1000u + i, 0x37u),
+              "large ring push within capacity");
+    }
+    check(asi_disp_isr_large_ring_full(&ring), "large ring full at 512");
+    check(!asi_disp_isr_large_ring_push(&ring, 0xdeadbeefu, 0x37u),
+          "large ring drops past 512");
+    check(ring.dropped == 1u, "large ring drop counted");
+    for (i = 0; i < ASI_DISP_ISR_LARGE_RING_CAPACITY; i++) {
+        check(asi_disp_isr_large_ring_pop(&ring, &message), "large ring pop");
+        check(message.payload == 0x1000u + i && message.endpoint == 0x37u,
+              "large ring FIFO preserved");
+    }
+    check(asi_disp_isr_large_ring_empty(&ring), "large ring empty after drain");
+    /* Wrap near UINT32_MAX. */
+    ring.head = UINT32_MAX - 3u;
+    ring.tail = UINT32_MAX - 3u;
+    for (i = 0; i < 16u; i++) {
+        check(asi_disp_isr_large_ring_push(&ring, 0x2000u + i, 0x20u),
+              "large ring push across wrap");
+    }
+    for (i = 0; i < 16u; i++) {
+        check(asi_disp_isr_large_ring_pop(&ring, &message) &&
+                  message.payload == 0x2000u + i && message.endpoint == 0x20u,
+              "large ring pop across wrap");
+    }
+    check(asi_disp_isr_large_ring_empty(&ring), "large ring empty after wrap");
+}
+
 int main(void)
 {
     test_classify();
@@ -154,6 +193,7 @@ int main(void)
     test_ring_survives_counter_wrap();
     test_ring_steady_state();
     test_argument_guards();
+    test_large_ring_burst_and_wrap();
 
     printf("apple-display-isr: bounded ISR-to-DPC handoff passed\n");
     return 0;

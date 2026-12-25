@@ -215,9 +215,46 @@ static void test_argument_guards(void)
     free_buffers(&buffers);
 }
 
+static void test_g13_queue_info_layout(void)
+{
+    struct ntasi_agx_g14x_queue_backing_config config;
+    struct ntasi_agx_g14x_queue_backing_buffers buffers;
+    uint32_t pipe;
+
+    setup(&config, &buffers);
+    config.generation = NTASI_AGX_QUEUE_BACKING_G13;
+    for (pipe = 0; pipe < NTASI_AGX_G14X_PIPE_COUNT; pipe++) {
+        free(buffers.queue_info[pipe].data);
+        buffers.queue_info[pipe].data = NULL;
+        buffers.queue_info[pipe].size = 0;
+        alloc_blob(&buffers.queue_info[pipe], NTASI_AGX_G13_QUEUE_INFO_SIZE);
+    }
+    check(ntasi_agx_g14x_queue_backing_init(&config, &buffers) ==
+              NTASI_AGX_QUEUE_BACKING_OK,
+          "initialize G13 queue backing with the 0xb8 QueueInfo");
+    for (pipe = 0; pipe < NTASI_AGX_G14X_PIPE_COUNT; pipe++) {
+        const uint8_t *info = buffers.queue_info[pipe].data;
+
+        check(get_u64le(info + NTASI_AGX_G14X_QI_STATE) ==
+                  config.pipes[pipe].ring_state &&
+                  get_u64le(info + NTASI_AGX_G14X_QI_GPU_BUF) ==
+                      config.pipes[pipe].gpu_buf &&
+                  get_u32le(info + NTASI_AGX_G14X_QI_UUID) == config.queue_id,
+              "G13 QueueInfo keeps the shared front half");
+        check(get_u64le(info + NTASI_AGX_G13_QI_GPU_CONTEXT) ==
+                  config.gpu_context,
+              "G13 QueueInfo publishes gpu_context at 0xa4");
+        check(get_u32le(info + 0x84) == 0u &&
+                  get_u32le(info + 0xb4) == 0u,
+              "G13-only QueueInfo fields are zero");
+    }
+    free_buffers(&buffers);
+}
+
 int main(void)
 {
     test_golden_layout();
+    test_g13_queue_info_layout();
     test_preflight_is_atomic();
     test_argument_guards();
     printf("agx-queue-backing: exact G14X QueueInfo/RingState/notifier/context layout passed\n");

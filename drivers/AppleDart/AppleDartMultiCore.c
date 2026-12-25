@@ -9,7 +9,7 @@
 
 static int used_get(const uint8_t *used, size_t index)
 {
-    return (used[index / 8u] >> (index % 8u)) & 1u;
+    return (int)(((unsigned)used[index / 8u] >> (index % 8u)) & 1u);
 }
 
 static void used_set(uint8_t *used, size_t index, int value)

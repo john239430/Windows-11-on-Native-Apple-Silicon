@@ -87,11 +87,53 @@ static void test_205mhz_and_rejections(void)
           "null plan is rejected");
 }
 
+static void test_vendor_init(void)
+{
+    struct ntasi_gli9755_vendor_snapshot snapshot;
+    struct ntasi_gli9755_vendor_plan plan;
+
+    snapshot.write_protect = UINT32_C(0x00000010);
+    snapshot.peconf = UINT32_C(0x20007abc);
+    snapshot.serdes = UINT32_C(0x12380456);
+
+    check(ntasi_gli9755_plan_vendor_init(&plan, &snapshot, 1u, 1u) ==
+              NTASI_GLI9755_PLL_OK,
+          "vendor init with inverted CD/WP succeeds");
+    check(plan.write_protect_unlocked == UINT32_C(0x00000011) &&
+              plan.write_protect_locked == UINT32_C(0x00000010),
+          "vendor init brackets WT bit 0 without clobbering other bits");
+    check((plan.peconf_final & (NTASI_GLI9755_PECONF_LFCLK_MASK |
+                                NTASI_GLI9755_PECONF_DMACLK)) == 0u,
+          "vendor init clears LFCLK and DMACLK");
+    check((plan.peconf_final & (NTASI_GLI9755_PECONF_INVERT_CD |
+                                NTASI_GLI9755_PECONF_INVERT_WP)) ==
+              (NTASI_GLI9755_PECONF_INVERT_CD |
+               NTASI_GLI9755_PECONF_INVERT_WP),
+          "vendor init sets inverted CD and WP bits");
+    check((plan.peconf_final & UINT32_C(0x00000fff)) == UINT32_C(0x00000abc),
+          "vendor init preserves unrelated PECONF bits");
+    check((plan.serdes_final & NTASI_GLI9755_SERDES_SCP_DIS) == 0u &&
+              plan.serdes_final == UINT32_C(0x12300456),
+          "vendor init clears SCP_DIS without disturbing other SerDes bits");
+
+    check(ntasi_gli9755_plan_vendor_init(&plan, &snapshot, 0u, 0u) ==
+              NTASI_GLI9755_PLL_OK &&
+              (plan.peconf_final & (NTASI_GLI9755_PECONF_INVERT_CD |
+                                    NTASI_GLI9755_PECONF_INVERT_WP)) == 0u,
+          "vendor init can clear CD/WP inversion when requested");
+
+    snapshot.write_protect = UINT32_C(0xFFFFFFFF);
+    check(ntasi_gli9755_plan_vendor_init(&plan, &snapshot, 1u, 1u) ==
+              NTASI_GLI9755_PLL_ERR_ARGUMENT,
+          "vendor init rejects dead all-ones extended config space");
+}
+
 int main(void)
 {
     test_50mhz();
     test_ssc_off_and_ordinary_clock();
     test_205mhz_and_rejections();
+    test_vendor_init();
     if (failures != 0)
         return 1;
     puts("AppleSdHostGliCore: PASS");

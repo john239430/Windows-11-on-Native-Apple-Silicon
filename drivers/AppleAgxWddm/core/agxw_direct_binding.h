@@ -195,6 +195,11 @@ int agxw_read_range_certificate_lookup(
     struct agxw_read_range_certificate_table *table,
     uint64_t gpu_va, uint64_t length, uint64_t *page_count);
 
+int agxw_read_range_certificate_lookup_prefix(
+    struct agxw_read_range_certificate_table *table,
+    uint64_t gpu_va, uint64_t max_length,
+    uint64_t *covered_length, uint64_t *page_count);
+
 int agxw_read_range_certificate_publish(
     struct agxw_read_range_certificate_table *table,
     uint64_t gpu_va, uint64_t length, uint64_t page_count,

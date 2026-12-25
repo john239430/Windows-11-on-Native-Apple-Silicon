@@ -601,7 +601,27 @@ enum apple_bcm_wifi_bss_security {
     APPLE_BCM_WIFI_BSS_SECURITY_WPA2_PSK,
     APPLE_BCM_WIFI_BSS_SECURITY_WPA3_SAE,
     APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN,
+    APPLE_BCM_WIFI_BSS_SECURITY_WPA2_ENTERPRISE,
+    APPLE_BCM_WIFI_BSS_SECURITY_WPA3_ENTERPRISE,
 };
+
+#define APPLE_BCM_WIFI_RSN_AKM_1X          (1u << 0) /* 00-0F-AC:01 */
+#define APPLE_BCM_WIFI_RSN_AKM_PSK         (1u << 1) /* 00-0F-AC:02 */
+#define APPLE_BCM_WIFI_RSN_AKM_1X_SHA256   (1u << 2) /* 00-0F-AC:05 */
+#define APPLE_BCM_WIFI_RSN_AKM_PSK_SHA256  (1u << 3) /* 00-0F-AC:06 */
+#define APPLE_BCM_WIFI_RSN_AKM_SAE         (1u << 4) /* 00-0F-AC:08 */
+#define APPLE_BCM_WIFI_RSN_AKM_SUITE_B_192 (1u << 5) /* 00-0F-AC:0C */
+
+struct apple_bcm_wifi_rsn_info {
+    uint32_t akm_mask;
+    uint16_t rsn_caps; /* bit 6 = MFPR (0x0040), bit 7 = MFPC (0x0080) */
+    uint8_t has_rsn_caps;
+    uint8_t has_bip;
+    uint8_t bip_suite[4];
+};
+
+int AppleBcmWifiParseRsnBody(const uint8_t *Body, size_t BodyLength,
+                             struct apple_bcm_wifi_rsn_info *Out);
 
 enum apple_bcm_wifi_bss_security AppleBcmWifiClassifyBssSecurity(
     const struct apple_bcm_wifi_bss *Bss);

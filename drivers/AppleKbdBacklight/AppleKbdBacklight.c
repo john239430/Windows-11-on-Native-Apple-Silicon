@@ -167,6 +167,20 @@ AppleKblApplyBrightness(
     return STATUS_SUCCESS;
 }
 
+/* The level to show: dark while the display is off or the keyboard is idle.
+ * Caller holds StateLock. */
+static
+ULONG
+AppleKblEffectiveTarget(
+    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context
+    )
+{
+    if (Context->DisplayOff || Context->Idle)
+        return 0u;
+    return apple_kbl_la_target_brightness(
+        &Context->LampArray, Context->AutonomousBrightness);
+}
+
 /*
  * Recompute the level from the LampArray state and the driver-owned level,
  * and program it when powered; otherwise D0 entry programs it.  Caller
@@ -178,14 +192,106 @@ AppleKblRefreshLocked(
     _In_ PAPPLE_KBL_DEVICE_CONTEXT Context
     )
 {
-    ULONG target = apple_kbl_la_target_brightness(
-        &Context->LampArray, Context->AutonomousBrightness);
+    ULONG target = AppleKblEffectiveTarget(Context);
 
     if (!Context->PoweredOn) {
         Context->Brightness = target;
         return STATUS_SUCCESS;
     }
     return AppleKblApplyBrightness(Context, target);
+}
+
+/* (Re)start the idle countdown; a running timer is restarted. */
+static
+VOID
+AppleKblRestartIdleTimer(
+    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context
+    )
+{
+    if (Context->IdleTimer != NULL && Context->IdleOffSeconds != 0u)
+        (VOID)WdfTimerStart(Context->IdleTimer,
+                            WDF_REL_TIMEOUT_IN_SEC(Context->IdleOffSeconds));
+}
+
+/* Input seen, or the display came back: light up again if idle. */
+static
+VOID
+AppleKblUserActive(
+    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context
+    )
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Context->StateLock, &irql);
+    if (Context->Idle) {
+        Context->Idle = FALSE;
+        (VOID)AppleKblRefreshLocked(Context);
+    }
+    KeReleaseSpinLock(&Context->StateLock, irql);
+    AppleKblRestartIdleTimer(Context);
+}
+
+VOID
+AppleKblEvtIdleTimer(
+    WDFTIMER Timer
+    )
+{
+    PAPPLE_KBL_DEVICE_CONTEXT context =
+        AppleKblGetDeviceContext(WdfTimerGetParentObject(Timer));
+    KIRQL irql;
+
+    KeAcquireSpinLock(&context->StateLock, &irql);
+    if (!context->Idle) {
+        context->Idle = TRUE;
+        (VOID)AppleKblRefreshLocked(context);
+        KBL_LOG(DPFLTR_INFO_LEVEL, "idle %lus: off\n", context->IdleOffSeconds);
+    }
+    KeReleaseSpinLock(&context->StateLock, irql);
+}
+
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kConsoleDisplayStateGuid = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static
+NTSTATUS
+AppleKblDisplayPowerCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_KBL_DEVICE_CONTEXT context = (PAPPLE_KBL_DEVICE_CONTEXT)Context;
+    ULONG displayState;
+    BOOLEAN displayOff;
+    KIRQL irql;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kConsoleDisplayStateGuid))
+        return STATUS_SUCCESS;
+
+    displayState = *(const ULONG *)Value;
+    displayOff = (displayState == 0u) ? TRUE : FALSE;
+
+    KeAcquireSpinLock(&context->StateLock, &irql);
+    if (context->DisplayOff != displayOff) {
+        context->DisplayOff = displayOff;
+        (VOID)AppleKblRefreshLocked(context);
+    }
+    KeReleaseSpinLock(&context->StateLock, irql);
+    KBL_LOG(DPFLTR_INFO_LEVEL, "display-state=%lu backlight=%s\n",
+            displayState, displayOff ? "off" : "restored");
+    if (displayOff) {
+        if (context->IdleTimer != NULL)
+            (VOID)WdfTimerStop(context->IdleTimer, FALSE);
+    } else {
+        AppleKblUserActive(context);
+    }
+    return STATUS_SUCCESS;
 }
 
 static
@@ -325,12 +431,36 @@ AppleKblEvtDeviceCleanup(
 {
     PAPPLE_KBL_DEVICE_CONTEXT context = AppleKblGetDeviceContext(Object);
 
+    if (context->IdleTimer != NULL)
+        (VOID)WdfTimerStop(context->IdleTimer, TRUE);
+
     /* Synchronous delete at PASSIVE from device cleanup, as documented for
      * VHF source drivers; the VHF child is already removed by PnP here. */
     if (context->Vhf != NULL) {
         VhfDelete(context->Vhf, TRUE);
         context->Vhf = NULL;
     }
+}
+
+static
+ULONG
+AppleKblReadIdleOffSeconds(
+    VOID
+    )
+{
+    DECLARE_CONST_UNICODE_STRING(name, APPLE_KBL_IDLE_PARAMETER_NAME);
+    ULONG value = APPLE_KBL_DEFAULT_IDLE_OFF_SECONDS;
+    ULONG stored = 0u;
+    WDFKEY key = NULL;
+
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &stored)) &&
+            stored <= APPLE_KBL_MAX_IDLE_OFF_SECONDS)
+            value = stored;
+        WdfRegistryClose(key);
+    }
+    return value;
 }
 
 static
@@ -401,6 +531,19 @@ AppleKblEvtDeviceAdd(
     context->AutonomousBrightness = AppleKblReadDefaultBrightness();
     context->Brightness = context->AutonomousBrightness;
     apple_kbl_la_init(&context->LampArray);
+    context->IdleOffSeconds = AppleKblReadIdleOffSeconds();
+    {
+        WDF_TIMER_CONFIG timerConfig;
+        WDF_OBJECT_ATTRIBUTES timerAttributes;
+
+        WDF_TIMER_CONFIG_INIT(&timerConfig, AppleKblEvtIdleTimer);
+        WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
+        timerAttributes.ParentObject = device;
+        status = WdfTimerCreate(&timerConfig, &timerAttributes,
+                                &context->IdleTimer);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     status = WdfDeviceCreateDeviceInterface(
         device, &GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT, NULL);
@@ -482,6 +625,20 @@ AppleKblEvtPrepareHardware(
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto Exit;
     }
+    if (context->DisplayPowerCallback == NULL) {
+        NTSTATUS cbStatus = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &kConsoleDisplayStateGuid,
+            AppleKblDisplayPowerCallback,
+            context,
+            &context->DisplayPowerCallback);
+        if (!NT_SUCCESS(cbStatus)) {
+            context->DisplayPowerCallback = NULL;
+            KBL_LOG(DPFLTR_WARNING_LEVEL,
+                    "PoRegisterPowerSettingCallback(DISPLAY_STATE) failed: %08lx\n",
+                    cbStatus);
+        }
+    }
     return STATUS_SUCCESS;
 
 Exit:
@@ -501,6 +658,10 @@ AppleKblEvtReleaseHardware(
     KIRQL irql;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    if (context->DisplayPowerCallback != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(context->DisplayPowerCallback);
+        context->DisplayPowerCallback = NULL;
+    }
     /* VHF callbacks can still run; fence them off the mappings first. */
     KeAcquireSpinLock(&context->StateLock, &irql);
     context->PoweredOn = FALSE;
@@ -555,10 +716,10 @@ AppleKblEvtD0Entry(
      * is otherwise healthy and controllable through the IOCTL path. */
     KeAcquireSpinLock(&context->StateLock, &irql);
     context->PoweredOn = TRUE;
-    (VOID)AppleKblApplyBrightness(
-        context, apple_kbl_la_target_brightness(
-                     &context->LampArray, context->AutonomousBrightness));
+    (VOID)AppleKblRefreshLocked(context);
     KeReleaseSpinLock(&context->StateLock, irql);
+    if (!context->DisplayOff)
+        AppleKblRestartIdleTimer(context);
     return STATUS_SUCCESS;
 }
 
@@ -573,6 +734,9 @@ AppleKblEvtD0Exit(
     KIRQL irql;
 
     UNREFERENCED_PARAMETER(TargetState);
+
+    if (context->IdleTimer != NULL)
+        (VOID)WdfTimerStop(context->IdleTimer, TRUE);
 
     KeAcquireSpinLock(&context->StateLock, &irql);
     wasPoweredOn = context->PoweredOn;
@@ -642,8 +806,19 @@ AppleKblEvtIoDeviceControl(
         }
         KeAcquireSpinLock(&context->StateLock, &irql);
         context->AutonomousBrightness = payload->Brightness;
+        /* Explicit manual control (F5/F6 or AuroraControl) reclaims autonomous
+         * ownership so Dynamic Lighting cannot silently swallow manual steps. */
+        context->LampArray.Autonomous = true;
+        /* F5/F6 is input too: show the new level now. */
+        context->Idle = FALSE;
         status = AppleKblRefreshLocked(context);
         KeReleaseSpinLock(&context->StateLock, irql);
+        AppleKblRestartIdleTimer(context);
+        break;
+
+    case IOCTL_APPLE_KBL_ACTIVITY:
+        AppleKblUserActive(context);
+        status = STATUS_SUCCESS;
         break;
 
     default:

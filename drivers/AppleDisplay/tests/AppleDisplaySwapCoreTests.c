@@ -132,6 +132,60 @@ static void test_unknown_completion_never_retires(void)
           "a protocol-divergent completion closes further presents");
 }
 
+/* A foreign D589 remains in the totals after a firmware restart. The
+ * watchdog must keep polling until the new epoch's own swap completes. */
+static void test_polling_after_foreign_completion(void)
+{
+    struct asi_disp_swap_tracker t;
+
+    check(asi_disp_swap_tracker_init(&t, FRAME) == ASI_DISP_SWAP_OK, "init");
+    (void)asi_disp_swap_completed(&t, 4242, 5000000, NULL);
+    check(asi_disp_swap_begin_epoch(&t, FRAME) == ASI_DISP_SWAP_OK,
+          "new epoch after foreign completion");
+    check(asi_disp_swap_submitted(&t, 7, 0, 6000000) == ASI_DISP_SWAP_OK &&
+              t.completed_count == t.submitted_count &&
+              asi_disp_swap_has_pending(&t),
+          "equal lifetime counters must not cancel the new poll");
+    check(asi_disp_swap_completed(&t, 7, 7000000, NULL) == ASI_DISP_SWAP_OK &&
+              !asi_disp_swap_has_pending(&t),
+          "exact completion stops polling");
+}
+
+/* Failure modes for external-ownership checks during failed StartDevice
+ * cleanup:
+ *  1. NULL tracker must fail closed (true).
+ *  2. Pending inherited-only boot swap (surface_token == 0) must return false
+ *     so failed-start quiesce can stop DCP and fall back to iBoot.
+ *  3. Pending or uncertain swap with external surface_token != 0 must return
+ *     true so external pages are never released before a physical barrier.
+ *  4. Active non-retired external surface must return true until retired. */
+static void test_external_ownership_query(void)
+{
+    struct asi_disp_swap_tracker t;
+
+    check(asi_disp_swap_has_external_ownership(NULL),
+          "null tracker fails closed for external ownership");
+    check(asi_disp_swap_tracker_init(&t, FRAME) == ASI_DISP_SWAP_OK, "init");
+    check(!asi_disp_swap_has_external_ownership(&t),
+          "fresh tracker has no external ownership");
+    check(asi_disp_swap_submitted(&t, 10, 0, 1000) == ASI_DISP_SWAP_OK &&
+              asi_disp_swap_has_live_ownership(&t) &&
+              !asi_disp_swap_has_external_ownership(&t),
+          "inherited-only boot swap does not count as external ownership");
+    check(asi_disp_swap_submitted(&t, 11, 0xCAFEu, 2000) == ASI_DISP_SWAP_OK &&
+              asi_disp_swap_has_external_ownership(&t),
+          "pending external swap counts as external ownership");
+    check(asi_disp_swap_completed(&t, 11, 3000, NULL) == ASI_DISP_SWAP_OK &&
+              asi_disp_swap_has_external_ownership(&t),
+          "latched external surface remains externally owned until displaced");
+    check(asi_disp_swap_submitted(&t, 12, 0, 4000) == ASI_DISP_SWAP_OK &&
+              asi_disp_swap_has_external_ownership(&t),
+          "displacing swap holds external old_surface_token until completed");
+    check(asi_disp_swap_completed(&t, 12, 5000, NULL) == ASI_DISP_SWAP_OK &&
+              !asi_disp_swap_has_external_ownership(&t),
+          "retired external surface clears external ownership");
+}
+
 /* ---- The dead-swap edge ---- */
 
 static void test_abandonment(void)
@@ -742,6 +796,8 @@ int main(void)
     test_flip_estimate();
     test_surface_retirement();
     test_unknown_completion_never_retires();
+    test_polling_after_foreign_completion();
+    test_external_ownership_query();
     test_abandonment();
     test_capacity_protects_pending();
     test_reentrant_exact_transactions();

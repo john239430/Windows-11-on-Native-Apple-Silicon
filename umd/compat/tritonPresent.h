@@ -48,6 +48,9 @@ void tritonPresentEnsureKernelContext(PTRITON_DEVICE pD);
  * process (the same query the Vulkan driver's bridge makes per device);
  * creates nothing. */
 void tritonPresentLookIdentity(PTRITON_DEVICE pD);
+/* The kernel identity's gpu_generation for this adapter, 0 when the adapter
+ * gives no valid identity. */
+unsigned tritonAdapterGpuGeneration(PTRITON_ADAPTER pAdapter);
 
 /* Deliberately absent, and the absence is the substitution:
  *

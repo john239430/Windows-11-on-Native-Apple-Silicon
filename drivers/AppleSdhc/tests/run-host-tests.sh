@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SPDX-License-Identifier: MIT
 #
 # Host tests for AppleSdhc: the start-filter's rewrite policy plus the ADT
@@ -7,10 +7,10 @@
 # executed as a hardware tool (only imported as a library for ADT struct
 # decoding, which is the sanctioned use documented in this repo's
 # investigation notes).
-set -euo pipefail
+set -eu
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-driver_dir="$(dirname "$here")"
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+driver_dir=$(dirname "$here")
 
 echo "== AppleSdhc host tests =="
 echo "-- Raw interrupt descriptor rewrite policy (AppleSdhcCore) --"
@@ -32,8 +32,8 @@ if command -v clang >/dev/null 2>&1; then
   build_and_run_core clang sdhc-core-sanitize -fsanitize=address,undefined
 fi
 
-repo_root="$(cd "$driver_dir/../.." && pwd)"
-workspace_root="$(dirname "$repo_root")"
+repo_root=$(CDPATH= cd -- "$driver_dir/../.." && pwd)
+workspace_root=$(dirname "$repo_root")
 m1n1_proxyclient="${AURORA_M1N1_PROXYCLIENT:-$workspace_root/m1n1/proxyclient}"
 adt="${AURORA_ADT_PATH:-}"
 

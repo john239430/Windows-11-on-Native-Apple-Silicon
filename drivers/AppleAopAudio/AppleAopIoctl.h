@@ -12,8 +12,8 @@
  * produces the answer whether or not the audio endpoint ever works.
  *
  * There is deliberately no IOCTL that writes a register, starts DMA, or
- * changes the boot policy.  The boot policy lives in the service's registry
- * key (BootPolicy) and is read once, in AddDevice.
+ * changes the boot policy. PrepareHardware reads the device's BootPolicy
+ * value, or J316sBootPolicy for the J316s resource layout.
  */
 
 #ifndef CTL_CODE
@@ -162,7 +162,7 @@ typedef enum _NTASI_AOP_DATAPATH_STATE {
     NtasiAopDataPathBypass = 1,        /* aop_dart streams bypass: DVA == PA  */
     NtasiAopDataPathBlockedTranslate = 2, /* DART is translating; refused     */
     NtasiAopDataPathBlockedStreamOff = 3, /* neither translate nor bypass     */
-    NtasiAopDataPathBlockedParams = 4,    /* PARAMS did not match T8110/16 KiB */
+    NtasiAopDataPathBlockedParams = 4,    /* DART geometry or bypass unsupported */
     NtasiAopDataPathBlockedNoDart = 5,    /* DART window absent                */
 } NTASI_AOP_DATAPATH_STATE;
 
@@ -304,8 +304,34 @@ typedef struct _NTASI_AOP_PDM_PARAM_REPORT {
     UCHAR Coefficients[NTASI_AOP_IOCTL_COEFF_BYTES];
 } NTASI_AOP_PDM_PARAM_REPORT, *PNTASI_AOP_PDM_PARAM_REPORT;
 
-#define NTASI_AOP_T8152_STATUS_VERSION   1u
+/* V2 appends the board fields below; V1 consumers pass the V1 size and get
+ * the V1 prefix (NTASI_AOP_T8152_STATUS_V1_SIZE). V3 appends render-stream
+ * diagnostics; V2 consumers pass NTASI_AOP_T8152_STATUS_V2_SIZE. */
+#define NTASI_AOP_T8152_STATUS_VERSION   3u
 #define NTASI_AOP_T8152_STATUS_SIGNATURE 0x38353154u /* "T158" */
+
+/* One ACX render stream as the DMA pump sees it (status V3 RenderDiag). */
+typedef struct _NTASI_AOP_RENDER_DIAG {
+    UCHAR     Present;           /* an ACX stream object exists */
+    UCHAR     Running;           /* between EvtAcxStreamRun and Pause */
+    UCHAR     ClientPacketValid; /* the OS has called SetRenderPacket */
+    UCHAR     EosSeen;
+    ULONG     RunCount;
+    LONG      RunStatus;         /* NTSTATUS of the newest Run */
+    ULONG     PacketCount;
+    ULONG     PacketSize;
+    ULONG     FrameBytes;
+    ULONG     CurrentPacket;     /* advances with playback */
+    ULONG     LastClientPacket;
+    ULONG     SetPacketCalls;
+    ULONG     SetPacketLast;
+    LONG      SetPacketLastStatus;
+    ULONG     LastFetchFrames;   /* frames the newest DMA period took */
+    ULONGLONG FetchCalls;
+    ULONGLONG FramesTransferred; /* the position the OS sees */
+    ULONGLONG UnderrunFrames;    /* played as silence: packet not released */
+    ULONGLONG DmaPeriods;        /* hardware TX periods completed */
+} NTASI_AOP_RENDER_DIAG, *PNTASI_AOP_RENDER_DIAG;
 
 typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
     ULONG Version;
@@ -373,7 +399,37 @@ typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
     ULONG     BaseNsTxOwner;
     ULONG     BaseNsRxOwner;
     ULONG     PmgrBaseNsWord;
+
+    /* ---- V2 ---- */
+    ULONG     Board;              /* 0 = J804 (T8152), 1 = J813 (T8142) */
+    ULONG     AmpCount;
+    ULONGLONG AuraMediaCaps;      /* J813: J8MEDCAP x1 (bit 0 audio); high word set = no ack */
+    ULONG     MboxStatus;         /* counted FIFO status / ASC v4 I2A>>16 | A2I&0xffff0000 */
+    ULONG     SetupMboxStatus;
+    ULONG     SetupApState;       /* setup-port AP power (0x20 = on) */
+    ULONG     SetupEpCount;       /* J813: endpoints the setup EPMAP named */
+    ULONG     SetupEpReadyMask;   /* bit k: SetupEps[k] got its rings */
+    UCHAR     SetupEps[16];
+    ULONG     McaRefCount;
+    UCHAR     LeapUp;
+    UCHAR     SpeakerOutputPermitted; /* J813: always 0 */
+    UCHAR     Reserved4[2];
+    ULONG     HandoffExtMagic;
+    ULONG     HandoffDartMappedMask;  /* J813 Aura: bit n = stream n of {0, 1, 8, 11} */
+    ULONG     HandoffDartProtect;
+    ULONG     HandoffDartTcr[4];
+    ULONG     HandoffDartTtbr[4];
+    ULONGLONG HandoffLeapDva;
+    ULONG     StreamDiag[8];
+
+    /* ---- V3 ---- */
+    NTASI_AOP_RENDER_DIAG RenderDiag[2]; /* 0 speakers, 1 headphones (both boards) */
 } NTASI_AOP_T8152_STATUS_REPORT, *PNTASI_AOP_T8152_STATUS_REPORT;
+
+#define NTASI_AOP_T8152_STATUS_V1_SIZE \
+    ((ULONG)FIELD_OFFSET(NTASI_AOP_T8152_STATUS_REPORT, Board))
+#define NTASI_AOP_T8152_STATUS_V2_SIZE \
+    ((ULONG)FIELD_OFFSET(NTASI_AOP_T8152_STATUS_REPORT, RenderDiag))
 
 /* ---- T8152 AOP Sensor Broker payloads (0x804..0x806) -------------------- */
 
@@ -391,7 +447,7 @@ typedef struct _NTASI_AOP_SENSOR_SVC_ENTRY {
     UCHAR Ep;
     UCHAR Reserved[3];
     ULONG Chan;
-    CHAR  Name[32];
+    char  Name[32];
 } NTASI_AOP_SENSOR_SVC_ENTRY, *PNTASI_AOP_SENSOR_SVC_ENTRY;
 
 typedef struct _NTASI_AOP_SENSOR_CAL_ENTRY {
@@ -417,7 +473,7 @@ typedef struct _NTASI_AOP_SENSOR_BROKER_INFO {
 typedef struct _NTASI_AOP_SENSOR_EPIC_REQ {
     UCHAR  Ep;
     UCHAR  Reserved0;
-    USHORT Subtype;
+    unsigned short Subtype;
     ULONG  Chan;
     ULONG  RetLen;
     ULONG  BodyLen;
@@ -433,7 +489,7 @@ typedef struct _NTASI_AOP_SENSOR_EPIC_RESP {
 typedef struct _NTASI_AOP_SENSOR_REPORT_ENTRY {
     UCHAR  Ep;
     UCHAR  Reserved0;
-    USHORT Subtype;
+    unsigned short Subtype;
     ULONG  Chan;
     ULONG  Len;
     UCHAR  Data[NTASI_AOP_BROKER_REPORT_MAX_BYTES];

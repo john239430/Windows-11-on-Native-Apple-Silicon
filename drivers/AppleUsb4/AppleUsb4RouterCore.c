@@ -257,7 +257,7 @@ ntasi_usb4_find_switch_vse(ntasi_usb4_cfg_read_fn read, void *context,
 
         if (cap == NTASI_USB4_SWITCH_CAP_VSE) {
             uint8_t vsec = (header[0] >> 16) & 0xff;
-            uint8_t short_length = (header[0] >> 24) & 0xff;
+            uint8_t short_length = (uint8_t)((header[0] >> 24) & 0xffu);
             if (vsec == vendor_capability) {
                 *offset = current;
                 return NTASI_USB4_CFG_OK;

@@ -105,6 +105,17 @@ AppleTrackpadPrecisionReset(
     APPLE_TRACKPAD_PRECISION_STATE *State
     );
 
+void
+AppleTrackpadPrecisionResetContacts(
+    APPLE_TRACKPAD_PRECISION_STATE *State
+    );
+
+void
+AppleTrackpadPrecisionApplyProductDefaults(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    uint16_t ProductId
+    );
+
 APPLE_TRACKPAD_PRECISION_STATUS
 AppleTrackpadPrecisionSetDimensions(
     APPLE_TRACKPAD_PRECISION_STATE *State,

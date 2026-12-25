@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #ifndef APPLE_TSO_MAX_AUTO_PIDS
-#define APPLE_TSO_MAX_AUTO_PIDS 64
+#define APPLE_TSO_MAX_AUTO_PIDS 512
 #endif
 
 typedef enum _APPLE_TSO_TRANSITION {
@@ -55,10 +55,20 @@ apple_tso_state_init(APPLE_TSO_STATE *s, uint32_t auto_watch_enabled)
     }
 }
 
+static inline void
+apple_tso_state_sync_hw(APPLE_TSO_STATE *s, uint32_t hw_tso_enabled)
+{
+    s->EffectiveTso = hw_tso_enabled ? 1u : 0u;
+}
+
 static inline APPLE_TSO_TRANSITION
 apple_tso_state_recompute(APPLE_TSO_STATE *s)
 {
-    uint32_t want = (s->ManualPin || s->HandleSessions > 0 || s->AutoSessions > 0) ? 1u : 0u;
+    /* Fail-safe: if AutoTableOverflow > 0, an untracked emulated process may
+     * still be running with barrier-free Prism JIT code, so keep TSO pinned ON
+     * until a full rescan or explicit clear resets the overflow latch. */
+    uint32_t want = (s->ManualPin || s->HandleSessions > 0 ||
+                     s->AutoSessions > 0 || s->AutoTableOverflow > 0) ? 1u : 0u;
     if (want == s->EffectiveTso) {
         return APPLE_TSO_TRANSITION_NONE;
     }
@@ -130,7 +140,7 @@ apple_tso_state_auto_add(APPLE_TSO_STATE *s, uint64_t pid)
     }
     if (free_slot == APPLE_TSO_MAX_AUTO_PIDS) {
         s->AutoTableOverflow++;
-        return APPLE_TSO_TRANSITION_NONE;
+        return apple_tso_state_recompute(s);
     }
     s->AutoPids[free_slot] = pid;
     s->AutoSessions++;
@@ -172,7 +182,15 @@ apple_tso_state_auto_clear_all(APPLE_TSO_STATE *s)
         }
     }
     s->AutoSessions = 0;
+    s->AutoTableOverflow = 0;
     return apple_tso_state_recompute(s);
+}
+
+static inline int
+apple_tso_is_emulated_machine(uint16_t machine)
+{
+    /* IMAGE_FILE_MACHINE_I386 (0x014c) or IMAGE_FILE_MACHINE_AMD64 (0x8664) */
+    return (machine == 0x014cu || machine == 0x8664u) ? 1 : 0;
 }
 
 static inline uint16_t
@@ -245,4 +263,54 @@ apple_tso_layers_has_token_u16(const uint16_t *layers, size_t char_count,
         }
     }
     return 0;
+}
+
+static inline int
+apple_tso_u16_eq_ascii_ci(const uint16_t *s, size_t len, const char *ascii)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        if (ascii[i] == '\0') {
+            return 0;
+        }
+        if (apple_tso_ascii_upper16(s[i]) !=
+            apple_tso_ascii_upper16((uint16_t)(unsigned char)ascii[i])) {
+            return 0;
+        }
+    }
+    return ascii[len] == '\0' ? 1 : 0;
+}
+
+/*
+ * Check whether an image path's basename is a Windows Prism x86/x64 JIT DLL
+ * (xtajit64se.dll, xtajit64.dll, xtajit.dll, xtajitse.dll). Used by the kernel
+ * image-load callback to catch ARM64EC/hybrid processes loading x64 modules
+ * before translated code executes.
+ */
+static inline int
+apple_tso_is_prism_image_u16(const uint16_t *path, size_t char_count)
+{
+    size_t len = 0;
+    size_t base = 0;
+    size_t i;
+
+    if (!path || char_count == 0) {
+        return 0;
+    }
+    while (len < char_count && path[len] != 0) {
+        len++;
+    }
+    for (i = 0; i < len; i++) {
+        if (path[i] == (uint16_t)'\\' || path[i] == (uint16_t)'/') {
+            base = i + 1;
+        }
+    }
+    size_t blen = len - base;
+    if (blen < 10 || blen > 14) {
+        return 0;
+    }
+    return apple_tso_u16_eq_ascii_ci(path + base, blen, "xtajit64se.dll") ||
+           apple_tso_u16_eq_ascii_ci(path + base, blen, "xtajit64.dll") ||
+           apple_tso_u16_eq_ascii_ci(path + base, blen, "xtajit.dll") ||
+           apple_tso_u16_eq_ascii_ci(path + base, blen, "xtajitse.dll");
 }

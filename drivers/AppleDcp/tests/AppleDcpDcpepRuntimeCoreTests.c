@@ -1572,6 +1572,37 @@ static void test_async_stale_ack_completes_nothing(void)
     fixture_stop(&f);
 }
 
+/* Boot A407/A408 must survive the steady-state timeout, stay bounded
+ * even if the caller clears the override, and leave later pushes alone. */
+static void test_boot_push_deadline(void)
+{
+    struct fixture f;
+    struct async_probe probe = {0};
+    uint8_t out[4] = {0};
+    uint64_t deadline;
+
+    fixture_start(&f, 1);
+    deadline = f.observer.now_us + UINT64_C(2500000);
+    f.dcpep.call_deadline_us = deadline;
+    check(asi_dcp_dcpep_runtime_push(
+              &f.dcpep, "A407", 0, 4, out, sizeof(out), NULL, NULL,
+              async_done, &probe) == ASI_DCP_DCPEP_RUNTIME_OK,
+          "boot push accepted");
+    f.dcpep.call_deadline_us = 0;
+    f.observer.now_us += ASI_DCP_DCPEP_ASYNC_TIMEOUT_US;
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE &&
+              asi_dcp_dcpep_runtime_async_deadline_us(&f.dcpep) == deadline,
+          "boot command still pending after 500 ms");
+    f.observer.now_us = deadline;
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT,
+          "boot command stops at its absolute deadline");
+    (void)asi_dcp_dcpep_runtime_fail_pending(
+        &f.dcpep, ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT);
+    fixture_stop(&f);
+}
+
 static void test_async_deadline_terminalizes_exact_owner(void)
 {
     struct fixture f;
@@ -1797,6 +1828,7 @@ int main(void)
     test_async_independent_top_level_overlap_is_refused();
     test_a407_ack_continuation_may_push_a408();
     test_async_stale_ack_completes_nothing();
+    test_boot_push_deadline();
     test_async_deadline_terminalizes_exact_owner();
     test_async_deadline_consumes_queued_ack_first();
     test_async_deadline_consumes_queued_d589_then_times_out();

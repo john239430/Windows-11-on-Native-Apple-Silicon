@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "../AppleDcpIomfbV26Core.h"
 #include "../AppleDcpIomfbV27Core.h"
 #include "V27LinuxReference.h"
 #include <assert.h>
@@ -204,6 +205,45 @@ static void test_replies(void)
     assert(asi_dcp_v27_completion_parse(594, &c, sizeof(c), &completion) == ASI_DCP_V27_ERR_WIRE);
 }
 
+static void test_h17g_scaling(void)
+{
+    struct asi_dcp_h17g_swap s;
+    uint8_t out[ASI_DCP_V27_SWAP_SIZE];
+
+    memset(&s, 0, sizeof(s));
+    s.swap_id = 7u;
+    s.enabled = ASI_DCP_V27_BACKGROUND | (1u << 1);
+    s.planes[1].present = true;
+    s.planes[1].surface.width = 1920u;
+    s.planes[1].surface.height = 1200u;
+    s.planes[1].surface.stride = 1920u * 4u;
+    s.planes[1].surface.mapped_size = 1920u * 1200u * 4u;
+    s.planes[1].surface.iova = UINT64_C(0x10000000);
+    s.planes[1].surface.format = ASI_DCP_H17G_FORMAT_BGRA8;
+    s.planes[1].src.x = 0u;
+    s.planes[1].src.y = 0u;
+    s.planes[1].src.width = 1920u;
+    s.planes[1].src.height = 1200u;
+    s.planes[1].dst.x = 0u;
+    s.planes[1].dst.y = 37u;
+    s.planes[1].dst.width = 3024u;
+    s.planes[1].dst.height = 1890u;
+    assert(asi_dcp_v27_swap_pack_h17g(out, sizeof(out), &s) == 0);
+
+    /* Reject >4x upscale (700 -> 3024). */
+    s.planes[1].surface.width = 700u;
+    s.planes[1].surface.stride = ((700u * 4u) + 63u) & ~63u;
+    s.planes[1].src.width = 700u;
+    assert(asi_dcp_v27_swap_pack_h17g(out, sizeof(out), &s) == ASI_DCP_V27_ERR_RANGE);
+
+    /* Reject >2x downscale (1920 -> 900). */
+    s.planes[1].surface.width = 1920u;
+    s.planes[1].surface.stride = 1920u * 4u;
+    s.planes[1].src.width = 1920u;
+    s.planes[1].dst.width = 900u;
+    assert(asi_dcp_v27_swap_pack_h17g(out, sizeof(out), &s) == ASI_DCP_V27_ERR_RANGE);
+}
+
 int main(void)
 {
     uint16_t endian = 1;
@@ -211,6 +251,7 @@ int main(void)
     test_swap();
     test_invalid();
     test_replies();
+    test_h17g_scaling();
     assert(strcmp(asi_dcp_v27_method_tag(ASI_DCP_V27_SWAP_START), "A406") == 0);
     assert(strcmp(asi_dcp_v27_method_tag(ASI_DCP_V27_FIRST_CLIENT_OPEN), "A466") == 0);
     assert(asi_dcp_v27_method_tag((enum asi_dcp_v27_method)-1) == NULL);

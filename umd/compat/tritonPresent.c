@@ -53,6 +53,28 @@ tritonPresentUscBase(PTRITON_DEVICE pD)
                                                    : AGXW_VM_USER_START;
 }
 
+unsigned
+tritonAdapterGpuGeneration(PTRITON_ADAPTER pAdapter)
+{
+    struct agxw_adapter_identity identity;
+    D3DDDICB_QUERYADAPTERINFO query;
+
+    if (pAdapter == NULL || pAdapter->query_adapter_info == NULL ||
+        pAdapter->hRTAdapter.handle == NULL)
+        return 0u;
+    memset(&identity, 0, sizeof(identity));
+    memset(&query, 0, sizeof(query));
+    query.pPrivateDriverData = &identity;
+    query.PrivateDriverDataSize = sizeof(identity);
+    if (FAILED(pAdapter->query_adapter_info(pAdapter->hRTAdapter.handle,
+                                            &query)) ||
+        identity.magic != AGXW_ADAPTER_IDENTITY_MAGIC ||
+        identity.version != AGXW_ADAPTER_IDENTITY_VERSION ||
+        identity.struct_size != sizeof(identity))
+        return 0u;
+    return identity.gpu_generation;
+}
+
 void
 tritonPresentLookIdentity(PTRITON_DEVICE pD)
 {

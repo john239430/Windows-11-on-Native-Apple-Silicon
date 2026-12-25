@@ -58,6 +58,129 @@ append_property(struct builder *properties, const char *name,
                pair.bytes, (uint16_t)pair.length);
 }
 
+/* A property whose value is `length` raw bytes of `value_type`. */
+static void
+append_raw_property(struct builder *properties, const char *name,
+                    uint16_t value_type, const void *value, uint16_t length)
+{
+    struct builder pair = {0};
+
+    append_arg(&pair, NTASI_ACPI_ARGUMENT_STRING,
+               name, (uint16_t)(strlen(name) + 1u));
+    append_arg(&pair, value_type, value, length);
+    append_arg(properties, NTASI_ACPI_ARGUMENT_PACKAGE,
+               pair.bytes, (uint16_t)pair.length);
+}
+
+static void
+append_string_property(struct builder *properties, const char *name,
+                       const char *value)
+{
+    append_raw_property(properties, name, NTASI_ACPI_ARGUMENT_STRING, value,
+                        (uint16_t)(strlen(value) + 1u));
+}
+
+static struct builder
+wrap_properties(const struct builder *properties)
+{
+    static const uint8_t uuid[16] = {
+        0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d,
+        0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01,
+    };
+    struct builder result = {0};
+
+    append_arg(&result, NTASI_ACPI_ARGUMENT_BUFFER, uuid, sizeof(uuid));
+    append_arg(&result, NTASI_ACPI_ARGUMENT_PACKAGE,
+               properties->bytes, (uint16_t)properties->length);
+    return result;
+}
+
+static void
+test_named_string(void)
+{
+    static const char key[] = "ntasp,smc-gpio-key-format";
+    struct builder properties = {0};
+    struct builder dsd;
+    struct builder wrapped = {0};
+    char text[16];
+    uint32_t pin = 0;
+
+    /* The J514s SMCG shape: integers and strings side by side. */
+    append_property(&properties, "ntasp,smc-rtkit-endpoint",
+                    NTASI_ACPI_ARGUMENT_INTEGER, 0x20u);
+    append_string_property(&properties, key, "gp%02x");
+    append_property(&properties, "ntasp,smc-gpio-pin-afe-reset",
+                    NTASI_ACPI_ARGUMENT_INTEGER, 25u);
+    append_string_property(&properties, "ntasp,preboot-owner", "iBoot");
+    dsd = wrap_properties(&properties);
+    assert(ntasi_agx_dsd_parse_named_string(dsd.bytes, dsd.length, 2u, key,
+                                            text, sizeof(text)) ==
+           NTASI_AGX_DSD_OK);
+    assert(strcmp(text, "gp%02x") == 0);
+    /* String neighbours do not disturb the integer reader. */
+    assert(ntasi_agx_dsd_parse_named_u32(dsd.bytes, dsd.length, 2u,
+                                         "ntasp,smc-gpio-pin-afe-reset",
+                                         &pin) == NTASI_AGX_DSD_OK);
+    assert(pin == 25u);
+    /* An integer reader on a string property, and the reverse, fail. */
+    assert(ntasi_agx_dsd_parse_named_u32(dsd.bytes, dsd.length, 2u, key,
+                                         &pin) == NTASI_AGX_DSD_INVALID);
+    assert(ntasi_agx_dsd_parse_named_string(
+               dsd.bytes, dsd.length, 2u, "ntasp,smc-rtkit-endpoint", text,
+               sizeof(text)) == NTASI_AGX_DSD_INVALID);
+    assert(text[0] == '\0');
+
+    /* The single outer-package shape. */
+    append_arg(&wrapped, NTASI_ACPI_ARGUMENT_PACKAGE,
+               dsd.bytes, (uint16_t)dsd.length);
+    assert(ntasi_agx_dsd_parse_named_string(wrapped.bytes, wrapped.length,
+                                            1u, key, text, sizeof(text)) ==
+           NTASI_AGX_DSD_OK);
+    assert(strcmp(text, "gp%02x") == 0);
+
+    /* Absent, and a buffer one byte too small (the terminator counts). */
+    assert(ntasi_agx_dsd_parse_named_string(dsd.bytes, dsd.length, 2u,
+                                            "ntasp,absent", text,
+                                            sizeof(text)) ==
+           NTASI_AGX_DSD_MISSING);
+    assert(ntasi_agx_dsd_parse_named_string(dsd.bytes, dsd.length, 2u, key,
+                                            text, 6u) == NTASI_AGX_DSD_RANGE);
+    assert(text[0] == '\0');
+    assert(ntasi_agx_dsd_parse_named_string(dsd.bytes, dsd.length, 2u, key,
+                                            text, 7u) == NTASI_AGX_DSD_OK);
+
+    /* Malformed strings: empty data, embedded NUL, no terminator. */
+    properties = (struct builder){0};
+    append_raw_property(&properties, key, NTASI_ACPI_ARGUMENT_STRING, "", 0u);
+    dsd = wrap_properties(&properties);
+    assert(ntasi_agx_dsd_parse_named_string(dsd.bytes, dsd.length, 2u, key,
+                                            text, sizeof(text)) ==
+           NTASI_AGX_DSD_INVALID);
+    properties = (struct builder){0};
+    append_raw_property(&properties, key, NTASI_ACPI_ARGUMENT_STRING,
+                        "gp\0%02x", 8u);
+    dsd = wrap_properties(&properties);
+    assert(ntasi_agx_dsd_parse_named_string(dsd.bytes, dsd.length, 2u, key,
+                                            text, sizeof(text)) ==
+           NTASI_AGX_DSD_INVALID);
+    properties = (struct builder){0};
+    append_raw_property(&properties, key, NTASI_ACPI_ARGUMENT_STRING,
+                        "gp%02x", 6u);
+    dsd = wrap_properties(&properties);
+    assert(ntasi_agx_dsd_parse_named_string(dsd.bytes, dsd.length, 2u, key,
+                                            text, sizeof(text)) ==
+           NTASI_AGX_DSD_INVALID);
+
+    /* A duplicate fails like every other reader's. */
+    properties = (struct builder){0};
+    append_string_property(&properties, key, "gp%02x");
+    append_string_property(&properties, key, "gP%02x");
+    dsd = wrap_properties(&properties);
+    assert(ntasi_agx_dsd_parse_named_string(dsd.bytes, dsd.length, 2u, key,
+                                            text, sizeof(text)) ==
+           NTASI_AGX_DSD_DUPLICATE);
+}
+
 static struct builder
 make_dsd(uint32_t frequency, uint16_t frequency_type, int duplicate,
          int wrong_uuid)
@@ -219,6 +342,8 @@ main(void)
                    handoff.bytes, handoff.length, 2u, &present) ==
                NTASI_AGX_DSD_DUPLICATE);
     }
+
+    test_named_string();
 
     puts("agx-dsd-core tests passed");
     return 0;

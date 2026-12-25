@@ -10,26 +10,62 @@
  */
 
 #include "AppleSpi3Diag.h"
+#include "../AppleKbdBacklight/AppleKbdBacklightIoctl.h"
 
-#define APPLE_SPI3_PA       0x000000039b10c000ULL
-#define APPLE_AP_GPIO_PA    0x000000039b028000ULL
-#define APPLE_NUB_GPIO_PA   0x00000002921f0000ULL
+/* Byte-identical to GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT and
+ * GUID_DEVINTERFACE_APPLE_SPI3_KBD; kept local to avoid uuid.lib/INITGUID. */
+static const GUID kAppleSpi3KblInterfaceGuid = {
+    0x60950781U, 0x5aa4U, 0x40c0U,
+    { 0xa3U, 0xfeU, 0xe0U, 0x2dU, 0xeeU, 0xe1U, 0x0dU, 0x6eU }
+};
+
+static const GUID kAppleSpi3KbdInterfaceGuid = {
+    0xa6d37e40U, 0x8b21U, 0x4d7cU,
+    { 0x9eU, 0x14U, 0x2cU, 0x5bU, 0x8fU, 0x3aU, 0x10U, 0x92U }
+};
+
 #define APPLE_MMIO_LENGTH   0x4000U
+#define APPLE_SPI3_DIMENSIONS_MAX_ATTEMPTS 8U
+#define APPLE_SPI3_DIMENSIONS_SETTLE_US    10000ULL
+#define APPLE_SPI3_DIMENSIONS_RETRY_US     20000ULL
 
-#define APPLE_SPI_CLKREF_HZ 1068000000U
 #define APPLE_SPI_BUS_HZ    8000000U
-#define APPLE_SPI_ENABLE_PIN 194U
-#define APPLE_SPI_READY_PIN 6U
-#define APPLE_SPI_READY_INTERRUPT_GROUP 0U
 #define APPLE_SPI_INPUT_TIMEOUT_US 20000ULL
+
+static const APPLE_SPI3_BOARD_PROFILE AppleSpi3BoardProfiles[] = {
+    {
+        /* J316s / T6000: SPI3 ref clock is 24 MHz (CLKDIV=3 -> 8 MHz) and
+         * ipd@0 ready GPIO 6 routes to AIC interrupt group 6 per J316s DT. */
+        0x000000039b10c000ULL,
+        0x000000039b028000ULL,
+        0x00000002921f0000ULL,
+        APPLE_MMIO_LENGTH,
+        24000000U,
+        194U,
+        6U,
+        6U,
+    },
+    {
+        /* J313 / T8103 (MacBook Air M1) */
+        0x000000023510c000ULL,
+        0x000000023c100000ULL,
+        0x000000023d1f0000ULL,
+        0x1000U,
+        120000000U,
+        195U,
+        13U,
+        6U,
+    },
+};
 /*
- * Bound each deferred interrupt service pass to one complete HID report.
- * AppleSpiHidReadInputReport can consume multiple physical packets when a
- * fragmented message is in progress; exact packet-level parity is separate
- * follow-up work.
+ * Drain up to 8 queued HID reports per interrupt pass (matches 0.23.0.0) so
+ * multi-packet keyboard/trackpad bursts clear without re-arming storms, and
+ * tolerate up to 8 consecutive transient read errors before disabling input.
  */
-#define APPLE_SPI_MAX_REPORTS_PER_INTERRUPT 1U
-#define APPLE_SPI_MAX_CONSECUTIVE_READ_ERRORS 3U
+#define APPLE_SPI_MAX_REPORTS_PER_INTERRUPT 8U
+#define APPLE_SPI_MAX_CONSECUTIVE_READ_ERRORS 8U
+#define APPLE_SPI3_DRIVER_VERSION_DWORD 0x00190100U /* 0.25.1.0 */
+#define APPLE_SPI3_TRACKPAD_RESET_REPORT_ID 0x60U
 
 typedef enum _APPLE_SPI3_VHF_OPERATION_TYPE {
     AppleSpi3VhfGetFeature,
@@ -160,9 +196,10 @@ AppleSpi3IsReady(
 {
     PAPPLE_SPI3_DIAG_CONTEXT device = Context;
 
-    return !AppleGpioGetValue(&device->NubGpioIo, APPLE_SPI_READY_PIN);
+    return !AppleGpioGetValue(&device->NubGpioIo, device->Board->ReadyPin);
 }
 
+#if APPLE_SPI3_ENABLE_DIAGNOSTICS
 static const char *
 AppleSpi3DiscoveryStageName(
     APPLE_SPI_HID_DISCOVERY_STAGE Stage
@@ -191,6 +228,7 @@ AppleSpi3DiscoveryStageName(
         return "not-started";
     }
 }
+#endif
 
 static int
 AppleSpi3TransportTransfer(
@@ -230,10 +268,11 @@ AppleSpi3TransportGetTimeUs(
 static NTSTATUS
 AppleSpi3MapResource(
     PAPPLE_SPI3_MMIO_CONTEXT Mmio,
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor,
+    ULONG MinimumLength
     )
 {
-    if (Descriptor->u.Memory.Length < APPLE_MMIO_LENGTH)
+    if (Descriptor->u.Memory.Length < MinimumLength)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     Mmio->Length = Descriptor->u.Memory.Length;
@@ -546,6 +585,365 @@ AppleSpi3EvtVhfWorkItem(
     }
 }
 
+/* K1: translate only when the keyboard declares the Apple layout the core
+ * expects: Report ID 1 and the vendor Fn item (0x00FF:0x0003, 7 bits)
+ * right after the Consumer Eject bit (the J316c internal keyboard's
+ * descriptor). */
+static BOOLEAN
+AppleSpi3KeyboardHasAppleFn(
+    const UCHAR *Descriptor,
+    USHORT Length
+    )
+{
+    static const UCHAR reportId1[] = { 0x85, 0x01 };
+    static const UCHAR fnItem[] = {
+        0x05, 0xFF, 0x09, 0x03, 0x75, 0x07, 0x95, 0x01, 0x81, 0x02
+    };
+    BOOLEAN haveId = FALSE, haveFn = FALSE;
+    USHORT i;
+
+    for (i = 0; i + sizeof(reportId1) <= Length; i++) {
+        if (RtlCompareMemory(Descriptor + i, reportId1, sizeof(reportId1)) ==
+            sizeof(reportId1))
+            haveId = TRUE;
+        if (i + sizeof(fnItem) <= Length &&
+            RtlCompareMemory(Descriptor + i, fnItem, sizeof(fnItem)) ==
+                sizeof(fnItem))
+            haveFn = TRUE;
+    }
+    return haveId && haveFn;
+}
+
+static ULONG
+AppleSpi3ReadRegistryDword(
+    WDFKEY Key,
+    PCWSTR Name,
+    ULONG DefaultValue
+    )
+{
+    UNICODE_STRING valueName;
+    ULONG value = DefaultValue;
+
+    if (Key == NULL)
+        return DefaultValue;
+    RtlInitUnicodeString(&valueName, Name);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(Key, &valueName, &value)))
+        return DefaultValue;
+    return value;
+}
+
+static VOID
+AppleSpi3LoadKeyboardParameters(
+    PAPPLE_SPI3_DIAG_CONTEXT Context
+    )
+{
+    WDFKEY key = NULL;
+
+    /* Default: F1..F12 media/brightness first, Command=Alt, Option=Win,
+     * Control=Control, Fn=Fn. Users can override live via AppleSpi3Kbd IOCTL
+     * or persistently via Services\AppleSpi3Diag\Parameters. */
+    Context->FnMode = APPLE_KBD_FN_MODE_MEDIA_FIRST;
+    Context->SwapOptCmd = 1U;
+    Context->SwapFnCtrl = 0U;
+
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        ULONG fnMode = AppleSpi3ReadRegistryDword(
+            key, L"FnMode", Context->FnMode);
+        if (fnMode <= APPLE_KBD_FN_MODE_FKEYS_FIRST)
+            Context->FnMode = fnMode;
+        Context->SwapOptCmd = AppleSpi3ReadRegistryDword(
+            key, L"SwapOptCmd", Context->SwapOptCmd) ? 1U : 0U;
+        Context->SwapFnCtrl = AppleSpi3ReadRegistryDword(
+            key, L"SwapFnCtrl", Context->SwapFnCtrl) ? 1U : 0U;
+        WdfRegistryClose(key);
+        key = NULL;
+    }
+
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Context->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        ULONG fnMode = AppleSpi3ReadRegistryDword(
+            key, L"FnMode", Context->FnMode);
+        if (fnMode <= APPLE_KBD_FN_MODE_FKEYS_FIRST)
+            Context->FnMode = fnMode;
+        Context->SwapOptCmd = AppleSpi3ReadRegistryDword(
+            key, L"SwapOptCmd", Context->SwapOptCmd) ? 1U : 0U;
+        Context->SwapFnCtrl = AppleSpi3ReadRegistryDword(
+            key, L"SwapFnCtrl", Context->SwapFnCtrl) ? 1U : 0U;
+        WdfRegistryClose(key);
+    }
+    Context->KeyboardParamsLoaded = TRUE;
+}
+
+/* Caller holds Context->KblLock. */
+static VOID
+AppleSpi3CloseKblTargetLocked(
+    PAPPLE_SPI3_DIAG_CONTEXT Context
+    )
+{
+    if (Context->KblTarget != NULL) {
+        WdfIoTargetClose(Context->KblTarget);
+        WdfObjectDelete(Context->KblTarget);
+        Context->KblTarget = NULL;
+    }
+}
+
+static VOID
+AppleSpi3CloseKblTarget(
+    PAPPLE_SPI3_DIAG_CONTEXT Context
+    )
+{
+    WdfWaitLockAcquire(Context->KblLock, NULL);
+    AppleSpi3CloseKblTargetLocked(Context);
+    WdfWaitLockRelease(Context->KblLock);
+}
+
+/* Caller holds Context->KblLock. */
+static NTSTATUS
+AppleSpi3EnsureKblTargetLocked(
+    PAPPLE_SPI3_DIAG_CONTEXT Context
+    )
+{
+    PZZWSTR symbolicLinks = NULL;
+    UNICODE_STRING linkName;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    WDFIOTARGET target = NULL;
+    NTSTATUS status;
+
+    if (Context->KblTarget != NULL)
+        return STATUS_SUCCESS;
+
+    status = IoGetDeviceInterfaces(
+        &kAppleSpi3KblInterfaceGuid, NULL, 0U, &symbolicLinks);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (symbolicLinks == NULL || symbolicLinks[0] == L'\0') {
+        if (symbolicLinks != NULL)
+            ExFreePool(symbolicLinks);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    RtlInitUnicodeString(&linkName, symbolicLinks);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = Context->Device;
+    status = WdfIoTargetCreate(Context->Device, &attributes, &target);
+    if (NT_SUCCESS(status)) {
+        WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(
+            &openParams, &linkName, GENERIC_READ | GENERIC_WRITE);
+        openParams.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        status = WdfIoTargetOpen(target, &openParams);
+        if (NT_SUCCESS(status)) {
+            Context->KblTarget = target;
+        } else {
+            WdfObjectDelete(target);
+        }
+    }
+    ExFreePool(symbolicLinks);
+    return status;
+}
+
+VOID
+AppleSpi3EvtKblWorkItem(
+    WDFWORKITEM WorkItem
+    )
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PAPPLE_SPI3_DIAG_CONTEXT context = AppleSpi3GetContext(device);
+    WDF_REQUEST_SEND_OPTIONS options;
+
+    WDF_REQUEST_SEND_OPTIONS_INIT(
+        &options, WDF_REQUEST_SEND_OPTION_SYNCHRONOUS);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options, WDF_REL_TIMEOUT_IN_SEC(1));
+
+    WdfWaitLockAcquire(context->KblLock, NULL);
+    while (context->InputEnabled) {
+        LONG delta = InterlockedExchange(&context->KblPendingDelta, 0);
+        APPLE_KBL_BRIGHTNESS kbl;
+        WDF_MEMORY_DESCRIPTOR descriptor;
+        INT64 nextBrightness;
+        UINT32 maxBrightness;
+        NTSTATUS status;
+        ULONG attempt;
+
+        if (delta == 0)
+            break;
+
+        status = STATUS_DEVICE_NOT_READY;
+        for (attempt = 0U; attempt < 2U; attempt++) {
+            status = AppleSpi3EnsureKblTargetLocked(context);
+            if (!NT_SUCCESS(status))
+                break;
+            RtlZeroMemory(&kbl, sizeof(kbl));
+            WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor, &kbl, sizeof(kbl));
+            status = WdfIoTargetSendIoctlSynchronously(
+                context->KblTarget, NULL, IOCTL_APPLE_KBL_GET_BRIGHTNESS,
+                NULL, &descriptor, &options, NULL);
+            if (NT_SUCCESS(status))
+                break;
+            AppleSpi3CloseKblTargetLocked(context);
+        }
+        if (!NT_SUCCESS(status))
+            break;
+
+        maxBrightness = kbl.MaxBrightness != 0U ? kbl.MaxBrightness : 255U;
+        nextBrightness = (INT64)kbl.Brightness +
+            (INT64)delta * (INT64)APPLE_SPI3_KBL_STEP_SIZE;
+        if (nextBrightness < 0)
+            nextBrightness = 0;
+        else if (nextBrightness > (INT64)maxBrightness)
+            nextBrightness = (INT64)maxBrightness;
+        if ((UINT32)nextBrightness == kbl.Brightness)
+            continue;
+
+        kbl.Brightness = (UINT32)nextBrightness;
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor, &kbl, sizeof(kbl));
+        status = WdfIoTargetSendIoctlSynchronously(
+            context->KblTarget, NULL, IOCTL_APPLE_KBL_SET_BRIGHTNESS,
+            &descriptor, NULL, &options, NULL);
+        if (!NT_SUCCESS(status)) {
+            AppleSpi3CloseKblTargetLocked(context);
+            break;
+        }
+    }
+    WdfWaitLockRelease(context->KblLock);
+}
+
+VOID
+AppleSpi3EvtIoDeviceControl(
+    WDFQUEUE Queue,
+    WDFREQUEST Request,
+    size_t OutputBufferLength,
+    size_t InputBufferLength,
+    ULONG IoControlCode
+    )
+{
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    PAPPLE_SPI3_DIAG_CONTEXT context = AppleSpi3GetContext(device);
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t bytesReturned = 0;
+
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    if (IoControlCode == IOCTL_APPLE_SPI3_GET_KBD_CONFIG) {
+        PAPPLE_SPI3_KBD_CONFIG outCfg = NULL;
+
+        status = WdfRequestRetrieveOutputBuffer(
+            Request, sizeof(*outCfg), (PVOID *)&outCfg, NULL);
+        if (NT_SUCCESS(status)) {
+            WdfWaitLockAcquire(context->TransportLock, NULL);
+            outCfg->Version = APPLE_SPI3_KBD_CONFIG_VERSION;
+            outCfg->FnMode = context->FnMode;
+            outCfg->SwapOptCmd = context->SwapOptCmd;
+            outCfg->SwapFnCtrl = context->SwapFnCtrl;
+            WdfWaitLockRelease(context->TransportLock);
+            bytesReturned = sizeof(*outCfg);
+        }
+    } else if (IoControlCode == IOCTL_APPLE_SPI3_SET_KBD_CONFIG) {
+        PAPPLE_SPI3_KBD_CONFIG inCfg = NULL;
+
+        status = WdfRequestRetrieveInputBuffer(
+            Request, sizeof(*inCfg), (PVOID *)&inCfg, NULL);
+        if (NT_SUCCESS(status)) {
+            if (inCfg->Version != APPLE_SPI3_KBD_CONFIG_VERSION ||
+                inCfg->FnMode > APPLE_KBD_FN_MODE_FKEYS_FIRST) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                WdfWaitLockAcquire(context->TransportLock, NULL);
+                context->FnMode = inCfg->FnMode;
+                context->SwapOptCmd = inCfg->SwapOptCmd ? 1U : 0U;
+                context->SwapFnCtrl = inCfg->SwapFnCtrl ? 1U : 0U;
+                context->KeyboardParamsLoaded = TRUE;
+                AppleKeyboardFnSetMode(&context->KeyboardFn,
+                                       (uint8_t)context->FnMode);
+                AppleKeyboardFnSetModifierPolicy(
+                    &context->KeyboardFn,
+                    (uint8_t)context->SwapOptCmd,
+                    (uint8_t)context->SwapFnCtrl);
+                WdfWaitLockRelease(context->TransportLock);
+                status = STATUS_SUCCESS;
+            }
+        }
+    }
+
+    WdfRequestCompleteWithInformation(Request, status, bytesReturned);
+}
+
+static VOID
+AppleSpi3WriteStatusDword(
+    HANDLE Key,
+    PCWSTR Name,
+    ULONG Value
+    )
+{
+    UNICODE_STRING valueName;
+
+    RtlInitUnicodeString(&valueName, Name);
+    (void)ZwSetValueKey(Key, &valueName, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
+static VOID
+AppleSpi3WriteStatus(
+    PAPPLE_SPI3_DIAG_CONTEXT Context,
+    NTSTATUS ProbeStatus
+    )
+{
+    UNICODE_STRING keyPath;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE key = NULL;
+    NTSTATUS status;
+
+    if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+
+    RtlInitUnicodeString(
+        &keyPath,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleSpi3Diag\\Status");
+    InitializeObjectAttributes(&attributes, &keyPath,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    status = ZwCreateKey(&key, KEY_SET_VALUE, &attributes, 0, NULL,
+                         REG_OPTION_NON_VOLATILE, NULL);
+    if (!NT_SUCCESS(status))
+        return;
+
+    AppleSpi3WriteStatusDword(key, L"DriverVersion",
+                              APPLE_SPI3_DRIVER_VERSION_DWORD);
+    AppleSpi3WriteStatusDword(key, L"ProbeStatus", (ULONG)ProbeStatus);
+    if (Context->Board != NULL) {
+        AppleSpi3WriteStatusDword(key, L"ClkRefHz", Context->Board->ClkRefHz);
+        AppleSpi3WriteStatusDword(key, L"ReadyPin", Context->Board->ReadyPin);
+        AppleSpi3WriteStatusDword(key, L"ReadyInterruptGroup",
+                                  Context->Board->ReadyInterruptGroup);
+    }
+    AppleSpi3WriteStatusDword(key, L"ProductId", Context->Hid.ProductId);
+    AppleSpi3WriteStatusDword(key, L"FnEnabled",
+                              Context->KeyboardFnEnabled ? 1U : 0U);
+    AppleSpi3WriteStatusDword(key, L"FnMode", Context->FnMode);
+    AppleSpi3WriteStatusDword(key, L"SwapOptCmd", Context->SwapOptCmd);
+    AppleSpi3WriteStatusDword(key, L"SwapFnCtrl", Context->SwapFnCtrl);
+    AppleSpi3WriteStatusDword(key, L"TpWidthMm100",
+                              Context->TrackpadPrecision.WidthHundredthsMm);
+    AppleSpi3WriteStatusDword(key, L"TpHeightMm100",
+                              Context->TrackpadPrecision.HeightHundredthsMm);
+    AppleSpi3WriteStatusDword(key, L"TpRawMaxX",
+                              (ULONG)(LONG)Context->TrackpadPrecision.RawMaxX);
+    AppleSpi3WriteStatusDword(key, L"TpRawMaxY",
+                              (ULONG)(LONG)Context->TrackpadPrecision.RawMaxY);
+    AppleSpi3WriteStatusDword(key, L"InputEnabled",
+                              Context->InputEnabled ? 1U : 0U);
+    AppleSpi3WriteStatusDword(key, L"InterruptsHandled",
+                              Context->InterruptsHandled);
+    AppleSpi3WriteStatusDword(key, L"ReportsSubmitted",
+                              Context->ReportsSubmitted);
+    AppleSpi3WriteStatusDword(key, L"ReportErrors", Context->ReportErrors);
+    AppleSpi3WriteStatusDword(key, L"TrackpadResets", Context->TrackpadResets);
+    ZwClose(key);
+}
+
 static NTSTATUS
 AppleSpi3CreateVhfDevice(
     PAPPLE_SPI3_DIAG_CONTEXT Context,
@@ -554,6 +952,8 @@ AppleSpi3CreateVhfDevice(
     VHFHANDLE *Handle
     )
 {
+    static const WCHAR kKeyboardInstanceId[] = L"SPI3-KBD";
+    static const WCHAR kTrackpadInstanceId[] = L"SPI3-TP";
     APPLE_SPI_HID_INTERFACE *hidInterface = &Context->Hid.Interfaces[Interface];
     PUCHAR descriptor = hidInterface->ReportDescriptor;
     USHORT descriptorLength = hidInterface->ReportDescriptorLength;
@@ -563,12 +963,23 @@ AppleSpi3CreateVhfDevice(
     if (Interface == APPLE_SPI_DEVICE_TRACKPAD) {
         descriptor = Context->TrackpadDescriptor;
         descriptorLength = Context->TrackpadDescriptorLength;
+    } else if (Interface == APPLE_SPI_DEVICE_KEYBOARD &&
+               Context->KeyboardDescriptorLength != 0) {
+        descriptor = Context->KeyboardDescriptor;
+        descriptorLength = Context->KeyboardDescriptorLength;
     }
     VHF_CONFIG_INIT(&config, WdfDeviceWdmGetDeviceObject(Context->Device),
                     descriptorLength, descriptor);
     config.VendorID = Context->Hid.VendorId;
     config.ProductID = Context->Hid.ProductId;
     config.VersionNumber = Context->Hid.VersionNumber;
+    if (Interface == APPLE_SPI_DEVICE_KEYBOARD) {
+        config.InstanceID = (PWSTR)kKeyboardInstanceId;
+        config.InstanceIDLength = (USHORT)sizeof(kKeyboardInstanceId);
+    } else if (Interface == APPLE_SPI_DEVICE_TRACKPAD) {
+        config.InstanceID = (PWSTR)kTrackpadInstanceId;
+        config.InstanceIDLength = (USHORT)sizeof(kTrackpadInstanceId);
+    }
     VhfContext->Device = Context;
     VhfContext->Interface = (UCHAR)Interface;
     config.VhfClientContext = VhfContext;
@@ -605,6 +1016,18 @@ AppleSpi3StartVhf(
 
     AppleTrackpadMouseReset(&Context->TrackpadMouse);
     AppleTrackpadPrecisionReset(&Context->TrackpadPrecision);
+    AppleTrackpadPrecisionApplyProductDefaults(
+        &Context->TrackpadPrecision, Context->Hid.ProductId);
+    WdfWaitLockAcquire(Context->TransportLock, NULL);
+    if (!Context->KeyboardParamsLoaded)
+        AppleSpi3LoadKeyboardParameters(Context);
+    AppleKeyboardFnReset(&Context->KeyboardFn, (uint8_t)Context->FnMode);
+    AppleKeyboardFnSetModifierPolicy(
+        &Context->KeyboardFn, (uint8_t)Context->SwapOptCmd,
+        (uint8_t)Context->SwapFnCtrl);
+    WdfWaitLockRelease(Context->TransportLock);
+    Context->KeyboardDescriptorLength = 0;
+    Context->KeyboardFnEnabled = FALSE;
     {
         APPLE_SPI_HID_INTERFACE *keyboard =
             &Context->Hid.Interfaces[APPLE_SPI_DEVICE_KEYBOARD];
@@ -618,9 +1041,36 @@ AppleSpi3StartVhf(
                      (unsigned int)layoutStatus);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
+        if (keyboard->ReportDescriptorLength > 0 &&
+            keyboard->ReportDescriptorLength <=
+                sizeof(Context->KeyboardDescriptor)) {
+            size_t augmentedLength = 0;
+
+            RtlCopyMemory(Context->KeyboardDescriptor,
+                          keyboard->ReportDescriptor,
+                          keyboard->ReportDescriptorLength);
+            Context->KeyboardDescriptorLength =
+                keyboard->ReportDescriptorLength;
+            if (Context->KeyboardInputLayout.UsesReportIds &&
+                AppleSpi3KeyboardHasAppleFn(keyboard->ReportDescriptor,
+                                            keyboard->ReportDescriptorLength) &&
+                AppleKeyboardFnAugmentDescriptor(
+                    Context->KeyboardDescriptor,
+                    keyboard->ReportDescriptorLength,
+                    sizeof(Context->KeyboardDescriptor),
+                    &augmentedLength) &&
+                augmentedLength <= UINT16_MAX) {
+                Context->KeyboardDescriptorLength = (USHORT)augmentedLength;
+                Context->KeyboardFnEnabled = TRUE;
+            }
+        }
         SPI3_LOG(DPFLTR_INFO_LEVEL,
-                 "stage=keyboard-layout success report-ids=%u\n",
-                 Context->KeyboardInputLayout.UsesReportIds);
+                 "stage=keyboard-layout success report-ids=%u fn-enabled=%u "
+                 "fn-mode=%lu swap-opt-cmd=%lu swap-fn-ctrl=%lu desc=%u\n",
+                 Context->KeyboardInputLayout.UsesReportIds,
+                 Context->KeyboardFnEnabled ? 1U : 0U,
+                 Context->FnMode, Context->SwapOptCmd, Context->SwapFnCtrl,
+                 Context->KeyboardDescriptorLength);
     }
     AppleSpi3SetVhfOperationsAccepted(Context, TRUE);
     status = AppleSpi3CreateVhfDevice(Context, APPLE_SPI_DEVICE_KEYBOARD,
@@ -634,15 +1084,42 @@ AppleSpi3StartVhf(
         return status;
     }
 
+    dimensionsHidStatus = AppleSpiHidTimeout;
+    precisionStatus = AppleTrackpadPrecisionInvalidReport;
     WdfWaitLockAcquire(Context->TransportLock, NULL);
     hidStatus = AppleSpiHidSetFeature(
         &Context->Hid, APPLE_SPI_DEVICE_TRACKPAD,
         enableMultitouchReport[0], enableMultitouchReport,
         (uint16_t)sizeof(enableMultitouchReport));
-    dimensionsHidStatus = AppleSpiHidGetFeature(
-        &Context->Hid, APPLE_SPI_DEVICE_TRACKPAD,
-        APPLE_TRACKPAD_SENSOR_DIMENSIONS_REPORT_ID, dimensionsReport,
-        (uint16_t)sizeof(dimensionsReport), &dimensionsLength);
+    if (hidStatus != AppleSpiHidSuccess) {
+        AppleSpi3DelayUs(Context, APPLE_SPI3_DIMENSIONS_SETTLE_US);
+        hidStatus = AppleSpiHidSetFeature(
+            &Context->Hid, APPLE_SPI_DEVICE_TRACKPAD,
+            enableMultitouchReport[0], enableMultitouchReport,
+            (uint16_t)sizeof(enableMultitouchReport));
+    }
+    /* Give the trackpad MCU a short settle window after enabling multitouch,
+     * then retry Sensor Dimensions (0xD9) up to 8 times so a transient busy
+     * packet on warm reboot never silently falls back to smaller bounds. */
+    AppleSpi3DelayUs(Context, APPLE_SPI3_DIMENSIONS_SETTLE_US);
+    for (ULONG dimAttempt = 0; dimAttempt < APPLE_SPI3_DIMENSIONS_MAX_ATTEMPTS;
+         dimAttempt++) {
+        dimensionsLength = 0;
+        RtlZeroMemory(dimensionsReport, sizeof(dimensionsReport));
+        dimensionsReport[0] = APPLE_TRACKPAD_SENSOR_DIMENSIONS_REPORT_ID;
+        dimensionsHidStatus = AppleSpiHidGetFeature(
+            &Context->Hid, APPLE_SPI_DEVICE_TRACKPAD,
+            APPLE_TRACKPAD_SENSOR_DIMENSIONS_REPORT_ID, dimensionsReport,
+            (uint16_t)sizeof(dimensionsReport), &dimensionsLength);
+        if (dimensionsHidStatus == AppleSpiHidSuccess) {
+            precisionStatus = AppleTrackpadPrecisionSetDimensions(
+                &Context->TrackpadPrecision, dimensionsReport,
+                dimensionsLength);
+            if (precisionStatus == AppleTrackpadPrecisionSuccess)
+                break;
+        }
+        AppleSpi3DelayUs(Context, APPLE_SPI3_DIMENSIONS_RETRY_US);
+    }
     WdfWaitLockRelease(Context->TransportLock);
     status = AppleSpi3HidStatusToNtStatus(hidStatus);
     SPI3_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
@@ -651,8 +1128,6 @@ AppleSpi3StartVhf(
              enableMultitouchReport[0], enableMultitouchReport[1],
              (unsigned int)hidStatus, status);
 
-    precisionStatus = AppleTrackpadPrecisionSetDimensions(
-        &Context->TrackpadPrecision, dimensionsReport, dimensionsLength);
     SPI3_LOG(precisionStatus == AppleTrackpadPrecisionSuccess ?
                  DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
              "stage=trackpad-dimensions hid-status=%u parse-status=%u "
@@ -670,7 +1145,9 @@ AppleSpi3StartVhf(
         &Context->TrackpadPrecision, Context->TrackpadDescriptor,
         sizeof(Context->TrackpadDescriptor), &descriptorLength);
     if (precisionStatus != AppleTrackpadPrecisionSuccess ||
-        descriptorLength > UINT16_MAX) {
+        descriptorLength + AppleTrackpadMouseDescriptorLength >
+            sizeof(Context->TrackpadDescriptor) ||
+        descriptorLength + AppleTrackpadMouseDescriptorLength > UINT16_MAX) {
         SPI3_LOG(DPFLTR_ERROR_LEVEL,
                  "stage=trackpad-descriptor failed status=%u length=%Iu\n",
                  (unsigned int)precisionStatus, descriptorLength);
@@ -679,6 +1156,10 @@ AppleSpi3StartVhf(
         AppleSpi3DeleteVhfDevices(Context);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    RtlCopyMemory(Context->TrackpadDescriptor + descriptorLength,
+                  AppleTrackpadMouseDescriptor,
+                  AppleTrackpadMouseDescriptorLength);
+    descriptorLength += AppleTrackpadMouseDescriptorLength;
     Context->TrackpadDescriptorLength = (USHORT)descriptorLength;
 
     status = AppleSpi3CreateVhfDevice(Context, APPLE_SPI_DEVICE_TRACKPAD,
@@ -714,6 +1195,9 @@ AppleSpi3DrainInput(
         VHFHANDLE handle;
         NTSTATUS status;
         UCHAR translatedReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+        APPLE_KBD_FN_OUTPUT fnOut;
+        BOOLEAN submitConsumer = FALSE;
+        HID_XFER_PACKET consumerPacket;
 
         if (!Context->InputEnabled || !AppleSpi3IsReady(Context))
             break;
@@ -748,6 +1232,24 @@ AppleSpi3DrainInput(
         if (report.Device == APPLE_SPI_DEVICE_TRACKPAD) {
             unsigned int translationStatus;
 
+            if (report.Length >= 1U &&
+                report.Data[0] == APPLE_SPI3_TRACKPAD_RESET_REPORT_ID) {
+                static const uint8_t enableMultitouchReport[] = { 0x02, 0x01 };
+
+                Context->TrackpadResets++;
+                AppleTrackpadMouseReset(&Context->TrackpadMouse);
+                AppleTrackpadPrecisionResetContacts(
+                    &Context->TrackpadPrecision);
+                (void)AppleSpiHidSetFeature(
+                    &Context->Hid, APPLE_SPI_DEVICE_TRACKPAD,
+                    enableMultitouchReport[0], enableMultitouchReport,
+                    (uint16_t)sizeof(enableMultitouchReport));
+                SPI3_LOG(DPFLTR_WARNING_LEVEL,
+                         "stage=interrupt trackpad-reset count=%lu "
+                         "re-enabled-mt=1\n",
+                         Context->TrackpadResets);
+                continue;
+            }
             if (Context->TrackpadPrecision.InputMode == 3U) {
                 translationStatus = (unsigned int)AppleTrackpadPrecisionTranslate(
                     &Context->TrackpadPrecision, report.Data, report.Length,
@@ -788,10 +1290,37 @@ AppleSpi3DrainInput(
                          Context->KeyboardReportErrors);
                 continue;
             }
-            packet.reportBuffer = (PUCHAR)report.Data;
-            packet.reportBufferLen = report.Length;
+            if (Context->KeyboardFnEnabled &&
+                AppleKeyboardFnTranslateReport(
+                    &Context->KeyboardFn, report.Data, report.Length,
+                    &fnOut) != 0) {
+                packet.reportId = APPLE_KBD_FN_REPORT_ID_KEYBOARD;
+                packet.reportBuffer = fnOut.KeyboardReport;
+                packet.reportBufferLen = (ULONG)fnOut.KeyboardReportLength;
+                if (fnOut.EmitConsumer) {
+                    consumerPacket.reportId = APPLE_KBD_FN_REPORT_ID_CONSUMER;
+                    consumerPacket.reportBuffer = fnOut.ConsumerReport;
+                    consumerPacket.reportBufferLen =
+                        (ULONG)sizeof(fnOut.ConsumerReport);
+                    submitConsumer = TRUE;
+                }
+                if (fnOut.KblStepDelta != 0 && Context->KblWorkItem != NULL) {
+                    (void)InterlockedAdd(&Context->KblPendingDelta,
+                                         (LONG)fnOut.KblStepDelta);
+                    WdfWorkItemEnqueue(Context->KblWorkItem);
+                }
+            } else {
+                packet.reportBuffer = (PUCHAR)report.Data;
+                packet.reportBufferLen = report.Length;
+            }
         }
         status = VhfReadReportSubmit(handle, &packet);
+        if (NT_SUCCESS(status) && submitConsumer) {
+            if (NT_SUCCESS(VhfReadReportSubmit(handle, &consumerPacket)))
+                Context->KeyboardConsumerReports++;
+            else
+                Context->SubmitErrors++;
+        }
         if (!NT_SUCCESS(status)) {
             Context->ReportErrors++;
             Context->SubmitErrors++;
@@ -825,15 +1354,15 @@ AppleSpi3EvtInterruptIsr(
 
     UNREFERENCED_PARAMETER(MessageId);
     if (!AppleGpioInterruptIsPending(&context->NubGpioIo,
-                                     APPLE_SPI_READY_PIN)) {
+                                     context->Board->ReadyPin)) {
         context->SpuriousInterrupts++;
         return FALSE;
     }
 
     (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
-                                 APPLE_SPI_READY_PIN);
+                                 context->Board->ReadyPin);
     (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
-                                        APPLE_SPI_READY_PIN);
+                                        context->Board->ReadyPin);
     context->InterruptsHandled++;
 
     if (context->InputEnabled) {
@@ -889,18 +1418,31 @@ AppleSpi3EvtInterruptWorkItem(
     context->InterruptWorkItemsRun++;
 
     if (context->InputEnabled) {
+        ULONG prevReports = context->ReportsSubmitted;
+        ULONG prevResets = context->TrackpadResets;
+        BOOLEAN wasEnabled = context->InputEnabled;
+
         WdfWaitLockAcquire(context->TransportLock, NULL);
         AppleSpi3DrainInput(context);
         WdfWaitLockRelease(context->TransportLock);
+
+        if ((!context->StatusFirstReportLogged &&
+             context->ReportsSubmitted > prevReports) ||
+            context->TrackpadResets != prevResets ||
+            (wasEnabled && !context->InputEnabled)) {
+            if (context->ReportsSubmitted > 0U)
+                context->StatusFirstReportLogged = TRUE;
+            AppleSpi3WriteStatus(context, STATUS_SUCCESS);
+        }
     }
 
     WdfInterruptAcquireLock(Interrupt);
     if (context->InputEnabled) {
         (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
-                                            APPLE_SPI_READY_PIN);
+                                            context->Board->ReadyPin);
         (void)AppleGpioConfigureInterruptLevelLow(
-            &context->NubGpioIo, APPLE_SPI_READY_PIN,
-            APPLE_SPI_READY_INTERRUPT_GROUP);
+            &context->NubGpioIo, context->Board->ReadyPin,
+            context->Board->ReadyInterruptGroup);
     }
     WdfInterruptReleaseLock(Interrupt);
 }
@@ -916,10 +1458,14 @@ AppleSpi3EvtInterruptEnable(
 
     UNREFERENCED_PARAMETER(Interrupt);
     (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
-                                        APPLE_SPI_READY_PIN);
+                                        context->Board->ReadyPin);
     gpioStatus = AppleGpioConfigureInterruptLevelLow(
-        &context->NubGpioIo, APPLE_SPI_READY_PIN,
-        APPLE_SPI_READY_INTERRUPT_GROUP);
+        &context->NubGpioIo, context->Board->ReadyPin,
+        context->Board->ReadyInterruptGroup);
+    if (gpioStatus == AppleGpioSuccess) {
+        (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
+                                            context->Board->ReadyPin);
+    }
     SPI3_LOG(gpioStatus == AppleGpioSuccess ? DPFLTR_INFO_LEVEL :
              DPFLTR_ERROR_LEVEL,
              "stage=interrupt enabled gpio-status=%u\n",
@@ -939,9 +1485,9 @@ AppleSpi3EvtInterruptDisable(
     UNREFERENCED_PARAMETER(Interrupt);
     context->InputEnabled = FALSE;
     (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
-                                 APPLE_SPI_READY_PIN);
+                                 context->Board->ReadyPin);
     (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
-                                        APPLE_SPI_READY_PIN);
+                                        context->Board->ReadyPin);
     return STATUS_SUCCESS;
 }
 
@@ -1005,7 +1551,7 @@ AppleSpi3RunProbe(
 
     SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=nub-input begin\n");
     gpioStatus = AppleGpioConfigureInput(&Context->NubGpioIo,
-                                         APPLE_SPI_READY_PIN);
+                                         Context->Board->ReadyPin);
     if (gpioStatus != AppleGpioSuccess) {
         SPI3_LOG(DPFLTR_ERROR_LEVEL, "stage=nub-input failed status=%u\n",
                  (unsigned int)gpioStatus);
@@ -1014,7 +1560,7 @@ AppleSpi3RunProbe(
 
     SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=reset begin\n");
     gpioStatus = AppleSpiHidReset(&Context->ApGpioIo,
-                                  APPLE_SPI_ENABLE_PIN);
+                                  Context->Board->EnablePin);
     if (gpioStatus != AppleGpioSuccess) {
         SPI3_LOG(DPFLTR_ERROR_LEVEL, "stage=reset failed status=%u\n",
                  (unsigned int)gpioStatus);
@@ -1024,14 +1570,16 @@ AppleSpi3RunProbe(
 
     SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=spi-init begin\n");
     controllerStatus = AppleSpiControllerInitialize(&Context->SpiIo,
-                                                     APPLE_SPI_CLKREF_HZ,
+                                                     Context->Board->ClkRefHz,
                                                      APPLE_SPI_BUS_HZ);
     if (controllerStatus != AppleSpiControllerSuccess) {
         SPI3_LOG(DPFLTR_ERROR_LEVEL, "stage=spi-init failed status=%u\n",
                  (unsigned int)controllerStatus);
         return STATUS_IO_DEVICE_ERROR;
     }
-    SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=spi-init success divider=134\n");
+    SPI3_LOG(DPFLTR_INFO_LEVEL, "stage=spi-init success divider=%lu\n",
+             (ULONG)((Context->Board->ClkRefHz + APPLE_SPI_BUS_HZ - 1U) /
+                     APPLE_SPI_BUS_HZ));
 
     RtlZeroMemory(&transportIo, sizeof(transportIo));
     transportIo.Context = Context;
@@ -1172,9 +1720,40 @@ AppleSpi3EvtDeviceAdd(
         return status;
     WDF_OBJECT_ATTRIBUTES_INIT(&workItemAttributes);
     workItemAttributes.ParentObject = device;
+    WDF_WORKITEM_CONFIG_INIT(&workItemConfig, AppleSpi3EvtKblWorkItem);
+    status = WdfWorkItemCreate(&workItemConfig, &workItemAttributes,
+                               &context->KblWorkItem);
+    if (!NT_SUCCESS(status))
+        return status;
+    WDF_OBJECT_ATTRIBUTES_INIT(&workItemAttributes);
+    workItemAttributes.ParentObject = device;
+    status = WdfWaitLockCreate(&workItemAttributes, &context->KblLock);
+    if (!NT_SUCCESS(status))
+        return status;
+    WDF_OBJECT_ATTRIBUTES_INIT(&workItemAttributes);
+    workItemAttributes.ParentObject = device;
     status = WdfWaitLockCreate(&workItemAttributes, &context->TransportLock);
     if (!NT_SUCCESS(status))
         return status;
+    {
+        WDF_IO_QUEUE_CONFIG queueConfig;
+        WDF_OBJECT_ATTRIBUTES queueAttributes;
+        UNICODE_STRING symlinkName;
+
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
+            &queueConfig, WdfIoQueueDispatchParallel);
+        queueConfig.EvtIoDeviceControl = AppleSpi3EvtIoDeviceControl;
+        WDF_OBJECT_ATTRIBUTES_INIT(&queueAttributes);
+        queueAttributes.ExecutionLevel = WdfExecutionLevelPassive;
+        status = WdfIoQueueCreate(device, &queueConfig,
+                                  &queueAttributes, WDF_NO_HANDLE);
+        if (!NT_SUCCESS(status))
+            return status;
+        RtlInitUnicodeString(&symlinkName, APPLE_SPI3_KBD_SYMLINK_NAME);
+        (void)WdfDeviceCreateSymbolicLink(device, &symlinkName);
+        (void)WdfDeviceCreateDeviceInterface(
+            device, &kAppleSpi3KbdInterfaceGuid, NULL);
+    }
     WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, AppleSpi3EvtInterruptIsr,
                               NULL);
     interruptConfig.EvtInterruptEnable = AppleSpi3EvtInterruptEnable;
@@ -1230,6 +1809,7 @@ AppleSpi3EvtPrepareHardware(
     context->InterruptWorkItemsQueued = 0;
     context->InterruptWorkItemsCoalesced = 0;
     context->InterruptWorkItemsRun = 0;
+    context->Board = NULL;
     RtlZeroMemory(&context->Spi, sizeof(context->Spi));
     RtlZeroMemory(&context->ApGpio, sizeof(context->ApGpio));
     RtlZeroMemory(&context->NubGpio, sizeof(context->NubGpio));
@@ -1238,10 +1818,37 @@ AppleSpi3EvtPrepareHardware(
     RtlZeroMemory(&context->NubGpioIo, sizeof(context->NubGpioIo));
     RtlZeroMemory(&context->Hid, sizeof(context->Hid));
 
+    for (index = 0; index < count && context->Board == NULL; index++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor;
+        ULONGLONG address;
+        ULONG profileIndex;
+
+        descriptor = WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
+        if (descriptor == NULL || descriptor->Type != CmResourceTypeMemory)
+            continue;
+
+        address = (ULONGLONG)descriptor->u.Memory.Start.QuadPart;
+        for (profileIndex = 0;
+             profileIndex < RTL_NUMBER_OF(AppleSpi3BoardProfiles);
+             profileIndex++) {
+            if (address == AppleSpi3BoardProfiles[profileIndex].SpiPa) {
+                context->Board = &AppleSpi3BoardProfiles[profileIndex];
+                break;
+            }
+        }
+    }
+
+    if (context->Board == NULL) {
+        SPI3_LOG(DPFLTR_ERROR_LEVEL, "%s", "unsupported SPI3 board resources\n");
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto Exit;
+    }
+
     for (index = 0; index < count; index++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor;
         ULONGLONG address;
         PAPPLE_SPI3_MMIO_CONTEXT target = NULL;
+        ULONG minimumLength = APPLE_MMIO_LENGTH;
 
         descriptor = WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
         if (descriptor == NULL)
@@ -1254,16 +1861,18 @@ AppleSpi3EvtPrepareHardware(
             continue;
 
         address = (ULONGLONG)descriptor->u.Memory.Start.QuadPart;
-        if (address == APPLE_SPI3_PA)
+        if (address == context->Board->SpiPa) {
             target = &context->Spi;
-        else if (address == APPLE_AP_GPIO_PA)
+        } else if (address == context->Board->ApGpioPa) {
             target = &context->ApGpio;
-        else if (address == APPLE_NUB_GPIO_PA)
+            minimumLength = context->Board->ApGpioMinLength;
+        } else if (address == context->Board->NubGpioPa) {
             target = &context->NubGpio;
-        else
+        } else {
             continue;
+        }
 
-        status = AppleSpi3MapResource(target, descriptor);
+        status = AppleSpi3MapResource(target, descriptor, minimumLength);
         SPI3_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
                  "resource PA=%08lx:%08lx length=0x%lx status=%08lx\n",
                  descriptor->u.Memory.Start.HighPart,
@@ -1307,6 +1916,7 @@ AppleSpi3EvtD0Entry(
     UNREFERENCED_PARAMETER(PreviousState);
     status = AppleSpi3RunProbe(context);
     if (!NT_SUCCESS(status)) {
+        AppleSpi3WriteStatus(context, status);
         AppleSpi3SetVhfOperationsAccepted(context, FALSE);
         WdfWorkItemFlush(context->VhfWorkItem);
         AppleSpi3DeleteVhfDevices(context);
@@ -1318,9 +1928,12 @@ AppleSpi3EvtD0Entry(
     context->ConsecutiveReadErrors = 0;
     context->KeyboardReportErrors = 0;
     context->TrackpadReportErrors = 0;
+    context->TrackpadResets = 0;
     context->SubmitErrors = 0;
+    context->StatusFirstReportLogged = FALSE;
     context->InputEnabled = TRUE;
     AppleSpi3SetVhfOperationsAccepted(context, TRUE);
+    AppleSpi3WriteStatus(context, STATUS_SUCCESS);
     SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=interrupt ready\n");
     return STATUS_SUCCESS;
 }
@@ -1335,16 +1948,26 @@ AppleSpi3EvtD0Exit(
 
     UNREFERENCED_PARAMETER(TargetState);
     context->InputEnabled = FALSE;
-    (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
-                                 APPLE_SPI_READY_PIN);
+    (void)InterlockedExchange(&context->KblPendingDelta, 0);
+    if (context->Board != NULL) {
+        (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
+                                     context->Board->ReadyPin);
+    }
+    WdfWaitLockAcquire(context->TransportLock, NULL);
+    context->InputEnabled = FALSE;
+    context->SpiIo.ResetCompletion = NULL;
+    context->SpiIo.WaitForCompletion = NULL;
+    WdfWaitLockRelease(context->TransportLock);
     AppleSpi3SetVhfOperationsAccepted(context, FALSE);
     WdfWorkItemFlush(context->VhfWorkItem);
+    WdfWorkItemFlush(context->KblWorkItem);
+    AppleSpi3CloseKblTarget(context);
     AppleSpi3DeleteVhfDevices(context);
     SPI3_LOG(DPFLTR_INFO_LEVEL,
              "stage=interrupt stopped irqs=%lu spurious=%lu queued=%lu "
              "coalesced=%lu work=%lu spi-irqs=%lu spi-waits=%lu "
              "spi-timeouts=%lu submitted=%lu errors=%lu keyboard=%lu "
-             "trackpad=%lu submit=%lu\n",
+             "trackpad=%lu resets=%lu submit=%lu\n",
              context->InterruptsHandled, context->SpuriousInterrupts,
              context->InterruptWorkItemsQueued,
              context->InterruptWorkItemsCoalesced,
@@ -1354,7 +1977,7 @@ AppleSpi3EvtD0Exit(
              context->SpiInterruptTimeouts,
              context->ReportsSubmitted, context->ReportErrors,
              context->KeyboardReportErrors, context->TrackpadReportErrors,
-             context->SubmitErrors);
+             context->TrackpadResets, context->SubmitErrors);
     return STATUS_SUCCESS;
 }
 
@@ -1367,10 +1990,12 @@ AppleSpi3EvtD0EntryPostInterruptsEnabled(
     PAPPLE_SPI3_DIAG_CONTEXT context = AppleSpi3GetContext(Device);
 
     UNREFERENCED_PARAMETER(PreviousState);
+    WdfWaitLockAcquire(context->TransportLock, NULL);
     AppleSpiControllerDisableInterrupts(&context->SpiIo);
     KeClearEvent(&context->SpiCompletion);
     context->SpiIo.ResetCompletion = AppleSpi3ResetSpiCompletion;
     context->SpiIo.WaitForCompletion = AppleSpi3WaitForSpiCompletion;
+    WdfWaitLockRelease(context->TransportLock);
     SPI3_LOG(DPFLTR_INFO_LEVEL, "%s",
              "stage=spi-completion bootstrap=polling runtime=interrupt\n");
     return STATUS_SUCCESS;
@@ -1386,10 +2011,20 @@ AppleSpi3EvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     context->InputEnabled = FALSE;
-    (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
-                                 APPLE_SPI_READY_PIN);
+    (void)InterlockedExchange(&context->KblPendingDelta, 0);
+    if (context->Board != NULL) {
+        (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
+                                     context->Board->ReadyPin);
+    }
+    WdfWaitLockAcquire(context->TransportLock, NULL);
+    context->InputEnabled = FALSE;
+    context->SpiIo.ResetCompletion = NULL;
+    context->SpiIo.WaitForCompletion = NULL;
+    WdfWaitLockRelease(context->TransportLock);
     AppleSpi3SetVhfOperationsAccepted(context, FALSE);
     WdfWorkItemFlush(context->VhfWorkItem);
+    WdfWorkItemFlush(context->KblWorkItem);
+    AppleSpi3CloseKblTarget(context);
     AppleSpi3DeleteVhfDevices(context);
     AppleSpi3UnmapResource(&context->NubGpio);
     AppleSpi3UnmapResource(&context->ApGpio);

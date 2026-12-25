@@ -415,6 +415,7 @@ struct asi_dcp_iomfb_client {
      * exactly as Asahi's dcp->panel.has_mini_led does
      * (iomfb_template.c:219-239). */
     uint8_t has_mini_led;
+    uint8_t panel_16;
 
     struct asi_dcp_iomfb_memdesc memdesc[ASI_DCP_IOMFB_MAX_MEMDESC];
     struct asi_dcp_iomfb_reg_mapping
@@ -508,6 +509,11 @@ int asi_dcp_iomfb_pack_set_digital_out_mode(uint32_t color_mode_id,
 int asi_dcp_iomfb_client_set_digital_out_mode(
     struct asi_dcp_iomfb_client *client, uint32_t color_mode_id,
     uint32_t timing_mode_id, uint32_t *firmware_result);
+
+/* A472 set_power_state: the only way to blank or wake the panel once the client
+ * is open.  The iBoot endpoint's SET_POWER is for the time before that. */
+int asi_dcp_iomfb_client_set_power_state(struct asi_dcp_iomfb_client *client,
+                                         bool on, uint32_t *firmware_result);
 
 /*
  * Release every resource the storm allocated (memdescs, register mappings,

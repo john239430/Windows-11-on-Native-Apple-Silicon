@@ -52,10 +52,15 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 4040u,
-          "the v75 record appends cipher-key sequencing at 3976");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 75u,
-          "the record version is 75");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 4104u,
+          "the v76 record appends the D0-exit/BAR-gate receipt at 4040");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 76u,
+          "the record version is 76");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d0_exit_count) == 4040u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       reserved_v76_pad) == 4100u,
+          "the v76 D0-exit receipt appends at 4040");
     CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                    key_requests_seen) == 3976u &&
               offsetof(struct apple_bcm_wifi_start_telemetry_v1,
@@ -1523,7 +1528,7 @@ TestRecordRoundTripsThroughBytes(void)
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 4040u, "size decodes at +24 as 4040");
+    CHECK(LoadLe32(&bytes[24]) == 4104u, "size decodes at +24 as 4104");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");
@@ -2111,6 +2116,65 @@ TestDatapathStepsAreOrdered(void)
           "host-ready precedes completion");
 }
 
+/*
+ * v76, the D0-exit and BAR-gate receipt. Appends at 4040.
+ *
+ * MEASURED on the J514s: a PASSIVE_LEVEL BAR0 read took an external abort
+ * about 200 s into a boot. These offsets are what an operator reads to tell
+ * "the framework took the device out of D0 and something kept reading" from
+ * "the function stopped decoding while still in D0".
+ */
+static void
+TestVersion76AppendsAt4040(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    CHECK_OFFSET(d0_exit_count, 4040);
+    CHECK_OFFSET(d0_exit_target_state, 4044);
+    CHECK_OFFSET(d0_exit_plan, 4048);
+    CHECK_OFFSET(d0_exit_steps, 4052);
+    CHECK_OFFSET(d0_exit_pnp_state, 4056);
+    CHECK_OFFSET(d0_exit_power_policy_state, 4060);
+    CHECK_OFFSET(d0_exit_uptime_100ns, 4064);
+    CHECK_OFFSET(hw_gate_refusals, 4072);
+    CHECK_OFFSET(release_decode_verdict, 4076);
+    CHECK_OFFSET(release_decode_command_status, 4080);
+    CHECK_OFFSET(release_decode_pmcsr, 4084);
+    CHECK_OFFSET(release_quiesce_site, 4088);
+    CHECK_OFFSET(release_gate_state, 4092);
+    CHECK_OFFSET(d0_gate_reopen_count, 4096);
+    CHECK_OFFSET(reserved_v76_pad, 4100);
+    CHECK(sizeof(record.d0_exit_uptime_100ns) == 8u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       d0_exit_uptime_100ns) % 8u == 0u,
+          "the v76 uptime is a naturally aligned 64-bit field");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) != 4040u,
+          "v76 must not share v75's 4040-byte size");
+
+    CHECK((APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NOT_D0 &
+           (APPLE_BCM_WIFI_RELEASE_QUIESCE_ATTEMPTED |
+            APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_CHIP |
+            APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BAR0 |
+            APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BUS |
+            APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_RAN |
+            APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_FAILED)) == 0u &&
+              APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NOT_D0 == 0x40u &&
+              APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NOT_DECODING == 0x80u,
+          "the v76 quiesce refusals append above the v46 bits");
+    CHECK(APPLE_BCM_WIFI_QUIESCE_SITE_RELEASE_HARDWARE != 0u &&
+              APPLE_BCM_WIFI_QUIESCE_SITE_D0_EXIT != 0u &&
+              APPLE_BCM_WIFI_QUIESCE_SITE_D0_ENTRY_FAILED != 0u &&
+              APPLE_BCM_WIFI_QUIESCE_SITE_D0_POST_FAILED != 0u &&
+              APPLE_BCM_WIFI_QUIESCE_SITE_RELEASE_HARDWARE !=
+                  APPLE_BCM_WIFI_QUIESCE_SITE_D0_EXIT,
+          "zero stays \"never attempted\" and the quiesce sites differ");
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.d0_exit_count == 0u && record.release_gate_state == 0u &&
+              record.release_quiesce_site == 0u,
+          "a zeroed record says pre-0.149: no D0Exit receipt at all");
+}
+
 /* Publish sites must be distinct, or two call sites become one answer. */
 static void
 TestPublishSitesAreDistinct(void)
@@ -2134,6 +2198,10 @@ TestPublishSitesAreDistinct(void)
         APPLE_BCM_WIFI_PUBLISH_SITE_TCM_APERTURE_PROBE,
         APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_ENTRY,
         APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_ENTRY_STEP,
+        APPLE_BCM_WIFI_PUBLISH_SITE_GETVER_VERDICT,
+        APPLE_BCM_WIFI_PUBLISH_SITE_WDI_DISPATCH,
+        APPLE_BCM_WIFI_PUBLISH_SITE_CIPHER_KEYS,
+        APPLE_BCM_WIFI_PUBLISH_SITE_D0_EXIT,
     };
     size_t i;
     size_t j;
@@ -2859,6 +2927,7 @@ main(void)
     TestTeardownStagesAreOrdered();
     TestCleanUnwindRecordShape();
     TestWarmRestartReceiptShape();
+    TestVersion76AppendsAt4040();
     TestTcmGateEnumIsStable();
     TestPostedProbeIsRefuted();
     TestApertureRecordAnswersWithoutWriting();

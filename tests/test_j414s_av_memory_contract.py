@@ -234,6 +234,40 @@ class SpeakerSafetyContractTests(unittest.TestCase):
         self.assertIn("AllowSpeakerRender, %REG_DWORD%, 0", inf)
         self.assertNotIn("AllowSpeakerRender, %REG_DWORD%, 1", inf)
 
+    def test_atsp_provision_checks_stereo_and_blocks_live_replacement(self) -> None:
+        text = (self.MCA / "AppleMcaAudio.c").read_text(encoding="utf-8")
+        provision = text.split("case IOCTL_NTASI_MCA_SGV2_PROVISION_ATSP:", 1)[1]
+        provision = provision.split("case IOCTL_NTASI_MCA_SGV2_SET_CROSSOVER:", 1)[0]
+        replace = provision.index("adapter->Atsp = nextAtsp;")
+        for guard in (
+            "prov->Channels != NTASI_MCA_RENDER_ENDPOINT_CHANNELS",
+            "WdfSpinLockAcquire(adapter->CaptureLock);",
+            "WdfSpinLockAcquire(adapter->HwLock);",
+            "adapter->Sgv2.lease_active",
+            "adapter->Telemetry.RenderPortConnected",
+            "adapter->Telemetry.AmpsOutputActive",
+            "status = STATUS_SHARING_VIOLATION;",
+        ):
+            self.assertLess(provision.index(guard), replace, guard)
+
+    def test_orderly_stop_revokes_grant_without_latching_fault(self) -> None:
+        text = (self.MCA / "AppleMcaSpeakerSafety.c").read_text(encoding="utf-8")
+        stop = text.split("VOID AppleMcaSafetyStop(", 1)[1]
+        stop = stop.split("VOID AppleMcaSafetySubmitSenseBlock(", 1)[0]
+        self.assertIn("ntasi_sgv2_on_resume(&Adapter->Sgv2);", stop)
+        self.assertIn("AppleMcaDmaDisconnectRenderPortT8103(Adapter);", stop)
+        self.assertIn("AppleMcaSafetyApplyLocked(Adapter);", stop)
+        self.assertNotIn("AppleMcaSafetyPanic(", stop)
+        self.assertNotIn("ntasi_sgv2_on_hard_fault(", stop)
+
+    def test_watchdog_restarts_on_resource_rebalance(self) -> None:
+        text = (self.MCA / "AppleMcaSpeakerSafety.c").read_text(encoding="utf-8")
+        start = text.split("NTSTATUS AppleMcaSafetyStart(", 1)[1]
+        start = start.split("VOID AppleMcaSafetyStop(", 1)[0]
+        reuse = start.split("if (Adapter->SafetyTimer != NULL) {", 1)[1]
+        reuse = reuse.split("}", 1)[0]
+        self.assertIn("WdfTimerStart(Adapter->SafetyTimer,", reuse)
+
     def test_only_one_function_writes_pwr_ctrl_active(self) -> None:
         """Taking an amplifier out of mute must have exactly one origin.
 

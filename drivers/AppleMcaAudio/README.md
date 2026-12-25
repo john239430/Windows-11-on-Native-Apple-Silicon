@@ -1,16 +1,31 @@
 # Apple MCA audio driver
 
-ARM64 KMDF/ACX driver for the Apple MCA audio complex (`ACPI\NTAS0080`). It
-brings up clocks, MCA/ADMAC, the CS42L84 headset codec, and six TAS2764-class
-speaker amplifiers, and publishes a headset microphone capture endpoint and an
-internal speaker render endpoint.
+ARM64 KMDF/ACX driver for the Apple MCA audio complex (`ACPI\NTAS0080`).
+The J316s profile supports the CS42L84 on I2C2 and the J414s profile retains
+the existing speaker bring-up path.
 
-> **This build cannot make a sound, and that is not a configuration.** It is
-> compiled at bring-up phase 1: the write that connects the transmit SERDES to
-> the amplifier pins is not in the binary. See "The two phases" below.
->
-> Do not attempt to work around it by playing audio through the internal
-> speakers. Incorrect amplifier programming can permanently damage them.
+## J316s (T6000)
+
+- ACX publishes stereo headphones at 48 kHz and a mono headset microphone after
+  the codec and both SIO DART banks initialize. Both circuits report plug
+  presence. Only one direction can use the shared codec and clock at a time.
+- Headphone playback uses MCA2 TXA and ADMAC channel 8. The CS42L84 DAC starts
+  muted and uses fixed -24 dB hardware attenuation. Unmute requires a detected
+  plug, a live stream, and readback of the speaker shutdown GPIO.
+- The driver holds the six internal amplifiers in hardware shutdown on AP
+  GPIO 178. This profile exposes no speaker endpoint and does not use J414s
+  amplifier and I/V calibration. Headphone authorization is bound to the fixed
+  MCA2 route and cannot authorize a speaker plan.
+- The SID-2 DMA domain needs two available T6000 SIO DART banks. The driver
+  refuses any bank with a locked or preconfigured SID and withholds playback and
+  capture if it cannot establish translation.
+- The host tests and ARM64 cross-build verify the software contract. Windows
+  device start, jack events, and audio on the hardware require a runtime test.
+
+## J414s (T6020)
+
+The speaker path is compiled at bring-up phase 1. The hardware transmit path
+to the speaker amplifiers stays disconnected and the thermal clamps stay active.
 
 ## Status
 
@@ -26,7 +41,6 @@ internal speaker render endpoint.
 - Interrupts: not used; the target's relevant AIC lines exceed the Windows GIC
   carrier range, so capture, render and jack detection use bounded polling.
 - Portable register, clock, DMA, codec, render and safety logic is host-tested.
-- None of it has executed on the target.
 
 ## The two phases
 
@@ -104,8 +118,9 @@ The driver fails closed and preserves these invariants:
   exceeds the compiled ceiling.
 - Safety clamps are the first writes after amplifier reset.
 - Every amplifier/codec script is audited before it reaches I2C.
-- No memory-to-device ADMAC channel or transmit SERDES is started without a
-  live authorisation token; the calls that stop them require none.
+- The speaker ADMAC channel and transmit SERDES require the thermal
+  authorization token. J316s headphone transmission requires its dedicated
+  hardware shutdown check and route authorization.
 - `PORT_ENABLES_TX_DATA`, the bit that connects the SERDES to the pins, is
   emitted from exactly one function in the tree.
 - The SIO DART translates only the driver's own arena; bypass is not a

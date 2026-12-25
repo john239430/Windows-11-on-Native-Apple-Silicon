@@ -30,14 +30,25 @@ static BOOLEAN LeaseValid(CEN_PROVIDER_LEASE *Lease) {
         Lease==&Lease->Provider->Leases[Lease->Function-1] && Lease->Live;
 }
 static NTSTATUS Acquire(PVOID Context,WDFDEVICE Device,ULONG Function,PVOID *Lease) {
-    CEN_PLATFORM_PROVIDER *p=Context;NTSTATUS result;
+    CEN_PLATFORM_PROVIDER *p=Context;NTSTATUS result;BOOLEAN reuse=FALSE;
     if(!p || !Device || !Lease || Function<1 || Function>2)return STATUS_INVALID_PARAMETER;
     *Lease=NULL;
     if(WdfDeviceWdmGetPhysicalDevice(Device)!=p->RadioPdo[Function-1])return STATUS_NO_SUCH_DEVICE;
     WdfWaitLockAcquire(p->Lock,NULL);
     result=p->Closing?STATUS_DELETE_PENDING:Status(cen_core_acquire(&p->Core,Function));
     if(NT_SUCCESS(result)) {p->Leases[Function-1].Live=TRUE;*Lease=&p->Leases[Function-1];}
-    p->LastStatus=result;WdfWaitLockRelease(p->Lock);return result;
+    /* The firmware takes one IPC start per load, so a radio that is disabled and
+     * enabled, restarted or given a new driver cannot start again until the
+     * owner reloads the firmware. Without this it stayed at Code 10 until a
+     * reboot. This start still fails; the owner's restart enumerates both
+     * radios again. Any phase: a function that could not be quieted when its
+     * last driver left has put the core in CEN_FAILED, and only the owner's
+     * restart clears that too. A network key may have been staged: no crash
+     * capture. */
+    else reuse=!p->Closing && (p->Core.used&(1u<<Function))!=0;
+    p->LastStatus=result;WdfWaitLockRelease(p->Lock);
+    if(reuse && p->Recover)p->Recover(p->RecoverContext,Function,CEN_RECOVERY_REUSE,FALSE);
+    return result;
 }
 static NTSTATUS Allocate(PVOID Lease,SIZE_T Length,SIZE_T Alignment,CEN_DMA *Buffer) {
     CEN_PROVIDER_LEASE *l=Lease;CEN_PLATFORM_PROVIDER *p;struct cen_dma dma;NTSTATUS result;

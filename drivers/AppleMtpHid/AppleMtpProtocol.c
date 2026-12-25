@@ -164,12 +164,16 @@ AppleMtpParseMessage(
     uint16_t payloadLength;
     size_t paddedLength;
     size_t requiredLength;
+    size_t timestampLength;
     size_t index;
 
     if (Packet == NULL || View == NULL || Packet->Body == NULL)
         return AppleMtpInvalidArgument;
+    timestampLength =
+        Packet->Channel == APPLE_DOCKCHANNEL_CHANNEL_SCM_REPORT ?
+            APPLE_DOCKCHANNEL_SCM_TIMESTAMP_SIZE : 0U;
     memset(View, 0, sizeof(*View));
-    if (Packet->BodyLength < APPLE_MTP_SUBHEADER_SIZE)
+    if (Packet->BodyLength < APPLE_MTP_SUBHEADER_SIZE + timestampLength)
         return AppleMtpInvalidLength;
 
     flags = Packet->Body[0];
@@ -183,7 +187,7 @@ AppleMtpParseMessage(
 
     payloadLength = AppleMtpReadLe16(Packet->Body + 2);
     paddedLength = ((size_t)payloadLength + 3U) & ~(size_t)3U;
-    requiredLength = APPLE_MTP_SUBHEADER_SIZE + paddedLength;
+    requiredLength = APPLE_MTP_SUBHEADER_SIZE + timestampLength + paddedLength;
     if (requiredLength != Packet->BodyLength)
         return AppleMtpInvalidLength;
     /*
@@ -206,7 +210,7 @@ AppleMtpParseMessage(
      */
     (void)index;
 
-    if (Packet->Channel == APPLE_DOCKCHANNEL_CHANNEL_REPORT) {
+    if (AppleDockChannelIsReportChannel(Packet->Channel)) {
         if (group != (unsigned int)AppleMtpInputReport ||
             request != (unsigned int)AppleMtpSetReport)
             return AppleMtpInvalidFlags;
@@ -223,7 +227,7 @@ AppleMtpParseMessage(
     View->RequestType = (APPLE_MTP_REQUEST_TYPE)request;
     View->PayloadLength = payloadLength;
     View->ReturnCode = AppleMtpReadLe32(Packet->Body + 4);
-    View->Payload = Packet->Body + APPLE_MTP_SUBHEADER_SIZE;
+    View->Payload = Packet->Body + APPLE_MTP_SUBHEADER_SIZE + timestampLength;
     View->PaddedPayloadLength = paddedLength;
     return AppleMtpSuccess;
 }
@@ -455,9 +459,11 @@ AppleMtpBuildGpioAckPacket(
     size_t *OutputLength
     )
 {
-    uint8_t payload[10];
+    uint8_t payload[5U + APPLE_MTP_MAX_GPIO_EVENT_SIZE];
 
-    if (Event == NULL || Event->WireData == NULL || Event->WireLength != 5U)
+    if (Event == NULL || Event->WireData == NULL ||
+        Event->WireLength < APPLE_MTP_MIN_GPIO_EVENT_SIZE ||
+        Event->WireLength > APPLE_MTP_MAX_GPIO_EVENT_SIZE)
         return AppleMtpInvalidArgument;
     if (Event->WireData[0] != APPLE_MTP_EVENT_GPIO_COMMAND ||
         Event->WireData[1] != Event->Interface ||
@@ -471,7 +477,7 @@ AppleMtpBuildGpioAckPacket(
     return AppleMtpBuildMessagePacket(
         APPLE_DOCKCHANNEL_CHANNEL_COMMAND, Sequence,
         APPLE_MTP_INTERFACE_COMM, AppleMtpFeatureReport,
-        AppleMtpSetReport, 0U, payload, sizeof(payload), Output,
+        AppleMtpSetReport, 0U, payload, 5U + Event->WireLength, Output,
         OutputCapacity, OutputLength);
 }
 
@@ -541,7 +547,8 @@ AppleMtpParseControlCommand(
         return AppleMtpSuccess;
 
     case APPLE_MTP_COMMAND_ACK_GPIO:
-        if (Message->PayloadLength != 10U ||
+        if (Message->PayloadLength < 5U + APPLE_MTP_MIN_GPIO_EVENT_SIZE ||
+            Message->PayloadLength > 5U + APPLE_MTP_MAX_GPIO_EVENT_SIZE ||
             payload[5] != APPLE_MTP_EVENT_GPIO_COMMAND ||
             payload[6] >= APPLE_MTP_MAX_INTERFACES ||
             payload[8] != 0U || payload[9] != 3U)
@@ -550,7 +557,7 @@ AppleMtpParseControlCommand(
         View->TargetInterface = payload[6];
         View->GpioReturnCode = AppleMtpReadLe32(payload + 1);
         View->EmbeddedGpioCommand = payload + 5;
-        View->EmbeddedGpioCommandLength = 5U;
+        View->EmbeddedGpioCommandLength = Message->PayloadLength - 5U;
         return AppleMtpSuccess;
 
     case APPLE_MTP_COMMAND_SEND_FIRMWARE:
@@ -624,7 +631,7 @@ AppleMtpParseControlEvent(
         Message->Payload == NULL)
         return AppleMtpInvalidArgument;
     memset(View, 0, sizeof(*View));
-    if (Message->Packet->Channel != APPLE_DOCKCHANNEL_CHANNEL_REPORT)
+    if (!AppleDockChannelIsReportChannel(Message->Packet->Channel))
         return AppleMtpInvalidChannel;
     if (Message->Packet->Interface != APPLE_MTP_INTERFACE_COMM)
         return AppleMtpInvalidInterface;
@@ -674,7 +681,8 @@ AppleMtpParseControlEvent(
         return AppleMtpSuccess;
 
     case APPLE_MTP_EVENT_GPIO_COMMAND:
-        if (Message->PayloadLength != 5U)
+        if (Message->PayloadLength < APPLE_MTP_MIN_GPIO_EVENT_SIZE ||
+            Message->PayloadLength > APPLE_MTP_MAX_GPIO_EVENT_SIZE)
             return AppleMtpInvalidLength;
         if (payload[1] >= APPLE_MTP_MAX_INTERFACES)
             return AppleMtpInvalidInterface;

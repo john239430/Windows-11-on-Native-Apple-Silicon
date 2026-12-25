@@ -31,6 +31,23 @@ static const uint8_t ntasi_smcbtn_hid_report_descriptor[] = {
     0x29, 0x65,       /*   USAGE_MAXIMUM (0x65)                              */
     0x81, 0x00,       /*   INPUT (Data,Ary,Abs)                              */
     0xC0,             /* END_COLLECTION                                      */
+    /* System Control: Windows' HID system-controller driver turns
+     * these into power-button / sleep-button / wake events for the power
+     * manager, the same path a PC keyboard's Power and Sleep keys take. */
+    0x05, 0x01,       /* USAGE_PAGE (Generic Desktop)                        */
+    0x09, 0x80,       /* USAGE (System Control)                       0x80   */
+    0xA1, 0x01,       /* COLLECTION (Application)                            */
+    0x85, NTASI_SMCBTN_HID_REPORT_ID_SYSTEM, /* REPORT_ID (2)                */
+    0x19, 0x81,       /*   USAGE_MINIMUM (System Power Down)          0x81   */
+    0x29, 0x83,       /*   USAGE_MAXIMUM (System Wake Up)             0x83   */
+    0x15, 0x00,       /*   LOGICAL_MINIMUM (0)                               */
+    0x25, 0x01,       /*   LOGICAL_MAXIMUM (1)                               */
+    0x75, 0x01,       /*   REPORT_SIZE (1)                                   */
+    0x95, 0x03,       /*   REPORT_COUNT (3)                                  */
+    0x81, 0x02,       /*   INPUT (Data,Var,Abs)                              */
+    0x95, 0x05,       /*   REPORT_COUNT (5)  -- padding                      */
+    0x81, 0x01,       /*   INPUT (Cnst)                                      */
+    0xC0,             /* END_COLLECTION                                      */
 };
 
 /*

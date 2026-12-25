@@ -85,6 +85,13 @@ struct agxw_kernel_uat_table {
     uint8_t owned;
     uint8_t transaction_existing;
     uint8_t transaction_deferred_free;
+    /* Consumes existing 3-byte tail padding (sizeof stays 32 B, preserving
+     * AGXW_ADAPTER crash-snapshot layout):
+     *   lookup_hint/lookup_valid: 256-slot direct-mapped table index cache.
+     *   batch_flags (tables[0] only): bit 0 = batch active, bit 1 = TLBI pending. */
+    uint8_t lookup_hint;
+    uint8_t lookup_valid;
+    uint8_t batch_flags;
 };
 
 /* Packed 8-byte ownership record so AGXW_KERNEL_UAT_MAX_MAPPINGS=512 keeps
@@ -119,7 +126,7 @@ struct agxw_kernel_uat_mapper {
      * recorded with owned=0 and must not be freed without external recovery. */
     uint8_t recovery_required;
     /* Consumes existing tail padding; embedded adapter offsets stay stable. */
-    uint8_t geometry_id; /* 0 = legacy G14, 1 = J813 42/42 */
+    uint8_t geometry_id; /* 0 = legacy G14, 1 = 42/42, 2 = 39/40, 3 = 39/42 */
 };
 
 void agxw_kernel_uat_init(struct agxw_kernel_uat_mapper *mapper,
@@ -191,6 +198,12 @@ int agxw_kernel_uat_unmap_pages(
     struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
     uint32_t page_count, struct ntasi_agx_uat_path_snapshot *journal,
     size_t journal_count);
+
+/* Optional batched-TLBI scope: while active, commits that do not release
+ * deferred-free tables defer ops.sync_tlbi until agxw_kernel_uat_batch_end().
+ * Rollbacks and deferred-free commits always flush immediately. */
+void agxw_kernel_uat_batch_begin(struct agxw_kernel_uat_mapper *mapper);
+void agxw_kernel_uat_batch_end(struct agxw_kernel_uat_mapper *mapper);
 
 #if defined(__cplusplus)
 }

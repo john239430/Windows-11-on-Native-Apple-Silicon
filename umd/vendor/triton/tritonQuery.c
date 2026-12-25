@@ -480,8 +480,16 @@ tritonDiscard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE HandleType,
     TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !hResourceOrView) return;
-    /* D3D11.1 DiscardView/Resource ignore the rect array. */
-    (void)pRects; (void)NumRects;
+    /*
+     * Discard is only a hint, so skipping it is always correct.  A discard
+     * with rects covers part of the resource only: D2D/DComp discard one
+     * atlas slot at a time before refilling it.  Widening that to the whole
+     * resource or view throws away every other slot in the atlas, and those
+     * slots then show stale or missing glyphs and icons.
+     */
+    (void)pRects;
+    if (NumRects != 0)
+        return;
     if (HandleType == D3D10DDI_HT_RESOURCE) {
         PTRITON_RESOURCE r = (PTRITON_RESOURCE)(hResourceOrView);
         if (r && r->pResource)
@@ -577,6 +585,7 @@ tritonCheckDirectFlipSupport(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D
     if (pD == NULL || a == NULL || b == NULL)
         return;
     if (a->IsPresentable && b->IsPresentable &&
+        a->IsLinearScanout && b->IsLinearScanout &&
         a->hKMAllocation != 0u && b->hKMAllocation != 0u &&
         a->Width == b->Width && a->Height == b->Height &&
         a->Format == b->Format)

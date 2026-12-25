@@ -71,8 +71,7 @@ Wireless1,Wifi5GLPhyTrim
 
 The `Wireless1,` prefix, and the absence of any `Wireless0,`, is DERIVED to mean
 a single wireless die. Contrast J704 (Mac17,2) — the **same T8142 SoC** — which
-ships BCM4387 instead; see
-`OtherResources/Windows On Silicon/platform-data/t8142-nodes.json`.
+has a Broadcom BCM4388 instead (PCI `14E4:4434` Wi-Fi, `14E4:5F72` Bluetooth).
 
 Pinned payload:
 

@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 07/23/2026,0.21.0.0
+DriverVer = 12/13/2026,0.25.1.0
 CatalogFile = AppleSpi3Diag.cat
 PnpLockdown = 1
 
@@ -45,6 +45,21 @@ ServiceType = 1
 StartType = 3
 ErrorControl = 1
 ServiceBinary = %13%\AppleSpi3Diag.sys
+AddReg = AppleSpi3Diag_Parameters
+
+[AppleSpi3Diag_Parameters]
+; FnMode: 0 = raw F1-F12 always, 1 = media/brightness first (Fn+F1..F12 for F-keys), 2 = F-keys first
+HKR,"Parameters","FnMode",0x00010003,1
+; SwapOptCmd: 1 = Windows layout (Command=Alt, Option=Win), 0 = Mac physical (Option=Alt, Command=Win)
+HKR,"Parameters","SwapOptCmd",0x00010003,1
+; SwapFnCtrl: 0 = normal (Control=Control, Fn=Fn), 1 = swapped (Fn=Left Control, Left Control=Fn)
+HKR,"Parameters","SwapFnCtrl",0x00010003,0
+
+[AppleSpi3Diag_Install.NT.Wdf]
+KmdfService = AppleSpi3Diag, AppleSpi3Diag_wdfsect
+
+[AppleSpi3Diag_wdfsect]
+KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002

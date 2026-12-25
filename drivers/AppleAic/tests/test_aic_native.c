@@ -174,7 +174,7 @@ static void test_alias_rejects_malformed_or_over_long(void)
     struct ntasi_aic_native_alias sentinel_physical[1] = {
         {37, NTASI_AIC_LINE_FAST_IPI}};
     struct ntasi_aic_native_alias zero_published[1] = {{0, 1274}};
-    uint8_t tail[16 + 65 * 8];
+    uint8_t tail[16 + 65 * 8] = {0};
     size_t tail_length;
 
     /* Too short to even hold the header. */

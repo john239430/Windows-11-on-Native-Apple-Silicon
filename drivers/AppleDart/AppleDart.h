@@ -191,6 +191,7 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD AppleDartEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleDartEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AppleDartEvtReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY         AppleDartEvtD0Entry;
 
 /*
  * Write the REG_BINARY start-telemetry record under PLUGPLAY_REGKEY_DRIVER.

@@ -1,11 +1,12 @@
 ; SPDX-License-Identifier: MIT
-; Requires Mu's exclusive J813 N1 controller handoff. No PCI-root filter install.
+; Exclusive ACPI N1 bus owner (canonical ACPI\AURA8130 across M5/M6 N1 Macs;
+; ACPI\AURA8040 retained as backward-compatible alias for legacy J804 SSDTs).
 [Version]
 Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
-DriverVer = 12/07/2026,0.2.0.1
+DriverVer = 12/23/2026,0.2.5.0
 CatalogFile = AppleCentauriBus.cat
 PnpLockdown = 1
 [Manufacturer]

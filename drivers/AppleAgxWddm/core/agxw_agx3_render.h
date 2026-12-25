@@ -25,12 +25,16 @@
 #define AGXW_G17_P_SOURCE_BG_PIPELINE UINT64_C(0x0000010001990240)
 #define AGXW_G17_P_SOURCE_EOT_PIPELINE UINT64_C(0x0000010001990640)
 
-/* render.rs (M5) */
+/* render.rs (M5 & G17P) */
 #define AGXW_G17_TA_REGISTER_COUNT 82u
+#define AGXW_G17_G17P_TA_REGISTER_COUNT 76u
 #define AGXW_G17_FRAGMENT_REGISTER_COUNT 90u
 #define AGXW_G17_PARTIAL_STORE_REGISTER_COUNT 18u
+#define AGXW_G17_G17P_PARTIAL_STORE_REGISTER_COUNT 16u
 #define AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT 25u
+#define AGXW_G17_G17P_PARTIAL_RESUME_REGISTER_COUNT 23u
 #define AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT 12u
+#define AGXW_G17_G17P_PARTIAL_LOAD_REGISTER_COUNT 10u
 
 /* render_target.rs */
 #define AGXW_G17_TARGET_PAGE_BYTES 0x4000u
@@ -200,6 +204,11 @@ struct agxw_g17_render_controls
     uint64_t partial_store_pipeline_2_bind;
     uint64_t partial_store_pipeline_2;
     uint64_t partial_tile_flags;
+    /* Multi-SoC extensions (zero preserves J813 G17G 1-cluster M5 behavior):
+     *   g17p_regs:    nonzero for T8140 A18 Pro G17P HAL200 register layout
+     *   num_clusters: GPU cluster count (>4 adds 0x9c topology dispatch term) */
+    uint32_t g17p_regs;
+    uint32_t num_clusters;
 };
 
 /* M5RenderUscState */
@@ -312,7 +321,10 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
 int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t layers,
                                   uint8_t utile_width, uint8_t utile_height, uint32_t clusters,
                                   struct agxw_g17_target_layout *layout);
-/* initialize_deflake; page_len must be 0x4000. Refusal leaves page unchanged. */
+/* initialize_deflake; page_len must be a positive multiple of 0x4000. Refusal leaves page unchanged. */
 int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t width, uint32_t height);
+/* Tiler context store offsets (Linux g17/fw/m5/render_registers.rs ContextStore::of(N)). */
+void agxw_g17_context_store_offsets(uint32_t clusters, uint32_t *aux_off,
+                                    uint32_t *stream_off, uint32_t *extent);
 
 #endif

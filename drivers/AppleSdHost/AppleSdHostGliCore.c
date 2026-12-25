@@ -8,6 +8,39 @@ static uint32_t field(uint32_t value, uint32_t mask, uint32_t shift)
     return (value << shift) & mask;
 }
 
+int ntasi_gli9755_plan_vendor_init(
+    struct ntasi_gli9755_vendor_plan *plan,
+    const struct ntasi_gli9755_vendor_snapshot *snapshot,
+    uint8_t invert_cd,
+    uint8_t invert_wp)
+{
+    uint32_t peconf;
+
+    if (plan == NULL || snapshot == NULL ||
+        snapshot->write_protect == UINT32_C(0xFFFFFFFF) ||
+        snapshot->peconf == UINT32_C(0xFFFFFFFF) ||
+        snapshot->serdes == UINT32_C(0xFFFFFFFF))
+        return NTASI_GLI9755_PLL_ERR_ARGUMENT;
+
+    memset(plan, 0, sizeof(*plan));
+    plan->write_protect_unlocked =
+        snapshot->write_protect | NTASI_GLI9755_WT_ENABLE;
+    plan->write_protect_locked =
+        plan->write_protect_unlocked & ~NTASI_GLI9755_WT_ENABLE;
+
+    peconf = snapshot->peconf & ~(NTASI_GLI9755_PECONF_LFCLK_MASK |
+                                  NTASI_GLI9755_PECONF_DMACLK |
+                                  NTASI_GLI9755_PECONF_INVERT_CD |
+                                  NTASI_GLI9755_PECONF_INVERT_WP);
+    if (invert_cd != 0u)
+        peconf |= NTASI_GLI9755_PECONF_INVERT_CD;
+    if (invert_wp != 0u)
+        peconf |= NTASI_GLI9755_PECONF_INVERT_WP;
+    plan->peconf_final = peconf;
+    plan->serdes_final = snapshot->serdes & ~NTASI_GLI9755_SERDES_SCP_DIS;
+    return NTASI_GLI9755_PLL_OK;
+}
+
 int ntasi_gli9755_plan_clock(
     struct ntasi_gli9755_pll_plan *plan,
     const struct ntasi_gli9755_pll_snapshot *snapshot,

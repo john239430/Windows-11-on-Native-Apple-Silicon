@@ -11,6 +11,7 @@
 #include "AppleAgxWddm.h"
 
 #define AGXW_ARM64_TLBI_ASIDE1OS ARM64_SYSINSTR(1, 0, 8, 1, 2)
+#define AGXW_ARM64_TLBI_VMALLE1OS ARM64_SYSINSTR(1, 0, 8, 1, 0)
 #define AGXW_KERNEL_UAT_JOURNAL_TAG 'JKWA'
 #define AGXW_USER_UAT_STATE_TAG 'SUWA'
 #define AGXW_USER_UAT_JOURNAL_TAG 'JUWA'
@@ -279,7 +280,6 @@ NTSTATUS AgxwReplayRetainedUatEpochLocked(PAGXW_ADAPTER Adapter)
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
-        !Adapter->GpuPower.committed || !Adapter->GpuPower.auto_enabled ||
         Adapter->GpuPower.recovery_required ||
         Adapter->AscCpuStarted || Adapter->FirmwareBooted ||
         InterlockedCompareExchange(
@@ -748,9 +748,26 @@ static int32_t AgxwContext0Unpublish(void *Context)
     return 0;
 }
 
+/* agxw_kernel_policy emits global leaves (nG=0) in the shared TTBR1.
+ * ASIDE1OS for ASID zero can leave those translations live across page
+ * reuse. Finish the broadcast before returning pages to the allocator. */
+VOID AgxwUatInvalidateGlobalMappings(VOID)
+{
+    __dsb(_ARM64_BARRIER_SY);
+    (VOID)__sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+    __dsb(_ARM64_BARRIER_SY);
+    __isb(_ARM64_BARRIER_SY);
+}
+
 static VOID AgxwContext0Tlbi(void *Context)
 {
-    AgxwUatTlbiAsid(Context, 0u);
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter != NULL &&
+        adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION)
+        AgxwUatInvalidateGlobalMappings();
+    else
+        AgxwUatTlbiAsid(Context, 0u);
 }
 
 static int32_t AgxwContext0ConfigureUsers(
@@ -895,11 +912,6 @@ static int32_t AgxwKernelUatWrite64(
     return 0;
 }
 
-static VOID AgxwKernelUatSync(void *Context)
-{
-    AgxwUatTlbiAsid(Context, 0u);
-}
-
 _Use_decl_annotations_
 VOID AgxwInitializeContext0(PAGXW_ADAPTER Adapter)
 {
@@ -922,7 +934,7 @@ VOID AgxwInitializeContext0(PAGXW_ADAPTER Adapter)
     Adapter->KernelUatOps.free_page = AgxwKernelUatFreePage;
     Adapter->KernelUatOps.read64 = AgxwKernelUatRead64;
     Adapter->KernelUatOps.write64 = AgxwKernelUatWrite64;
-    Adapter->KernelUatOps.sync_tlbi = AgxwKernelUatSync;
+    Adapter->KernelUatOps.sync_tlbi = AgxwContext0Tlbi;
     agxw_kernel_uat_init(&Adapter->KernelUatMapper,
                          &Adapter->KernelUatOps);
 }
@@ -1888,6 +1900,54 @@ NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
         Device->Adapter, FlushRun, certified_pages);
     if (!NT_SUCCESS(status))
         return status;
+    *PageCount = certified_pages;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatReadRangeCertificateReplayPrefixLocked(
+    PAGXW_DEVICE Device,
+    uint64_t GpuVa,
+    uint64_t MaxLength,
+    PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    uint64_t *CoveredLength,
+    uint64_t *PageCount)
+{
+    PAGXW_USER_UAT_STATE state;
+    uint64_t covered = 0u;
+    uint64_t certified_pages = 0u;
+    int result;
+    NTSTATUS status;
+
+    if (CoveredLength != NULL)
+        *CoveredLength = 0u;
+    if (PageCount != NULL)
+        *PageCount = 0u;
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        Device->Adapter == NULL || FlushRun == NULL ||
+        CoveredLength == NULL || PageCount == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = (PAGXW_USER_UAT_STATE)Device->UserUatState;
+    if (!AgxwUserUatStateIsConfiguredLocked(state) ||
+        !state->ReadRangeCertificateKeyValid ||
+        state->ReadRangeCertificateTable.entries == NULL)
+        return STATUS_NOT_FOUND;
+    result = agxw_read_range_certificate_lookup_prefix(
+        &state->ReadRangeCertificateTable, GpuVa, MaxLength,
+        &covered, &certified_pages);
+    if (result == AGXW_DIRECT_BINDING_STALE) {
+        AgxwUserUatInvalidateReadRangeCertificateLocked(state);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (result != AGXW_DIRECT_BINDING_OK)
+        return STATUS_NOT_FOUND;
+    status = AgxwDirectFlushRunNoteReplayedWriteCombined(
+        Device->Adapter, FlushRun, certified_pages);
+    if (!NT_SUCCESS(status))
+        return status;
+    *CoveredLength = covered;
     *PageCount = certified_pages;
     return STATUS_SUCCESS;
 }

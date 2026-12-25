@@ -95,6 +95,20 @@ struct j804_audio_handoff {
     uint32_t reserved1;
     struct j804_aop_cal_slot accel_cal[3];
     struct j804_aop_cal_slot gyro_cal[3];
+    /*
+     * Board extension (offset 1008). J804's Aura zero-fills the page and never
+     * writes it; the J813 Aura (hv_audio_j813.c) sets ext_magic to
+     * J813_AUDIO_EXT_MAGIC. Layout is append-only and mirrored there.
+     */
+    uint32_t ext_magic;
+    uint32_t ext_board_id;
+    uint64_t ext_dva_leap_base;     /* admac-leap-s stream DVA; 0 = dva_sid0_base */
+    uint32_t ext_amp_count;
+    uint8_t  ext_amp_dcblk[4];      /* ADT amp-dcblocker-config: DC_BLK0, DC_BLK1 */
+    uint32_t ext_dart_mapped_mask;  /* bit n: the n-th Aura stream got the arena */
+    uint32_t ext_dart_protect;
+    uint32_t ext_dart_tcr[4];
+    uint32_t ext_dart_ttbr[4];
 };
 
 /* Validate the handoff block. Fails closed on bad magic/version/arena/floor. */
@@ -389,6 +403,8 @@ void ntasi_t8152_arbiter_release(struct ntasi_t8152_base_ns_arbiter *arb, uint32
 #define NTASI_T8152_DC_BLK1_VALUE        0x41u
 #define NTASI_T8152_TDM_CFG4_VALUE       0x13u /* TX_KEEPEN | TX_OFFSET=1 | TX_FALLING */
 #define NTASI_T8152_AMP_MAX_INIT_WRITES  112u
+#define NTASI_T8152_TAS2764_REG_CLK_CFG  0x60u        /* fixed BCLK/FS ratio code */
+#define NTASI_T8152_TDM_CFG0_FIXED_RATIO 0x40u        /* TDM_CFG0 bit 6 */
 
 /* Exact J804 6-amp descriptor table (I2C3: 0x38, 0x3b, 0x39, 0x3c, 0x3a, 0x3d). */
 extern const struct ntasi_tas2764_amp_desc
@@ -423,6 +439,26 @@ struct ntasi_t8152_amp_init_params {
 int ntasi_t8152_build_amp_init_script(const struct ntasi_t8152_amp_init_params *params,
                                       struct ntasi_tas2764_write *out,
                                       size_t capacity, size_t *out_count);
+
+/*
+ * Board-neutral form of the builder above: the amp descriptor, its default
+ * SDOUT zero mask, its DC blockers and an optional fixed BCLK ratio code
+ * (TAS2764 CLK_CFG, with TDM_CFG0 FIXED_RATIO) are the caller's. The J804
+ * entry point is this with J804's table, DC_BLK1 = 0x41 and no fixed ratio.
+ */
+struct ntasi_t8152_amp_script_opts {
+    const struct ntasi_tas2764_amp_desc *amp;
+    const uint8_t *default_tx_zd;   /* 8 bytes */
+    uint8_t dc_blk0;
+    uint8_t dc_blk1;
+    bool    fixed_ratio;
+    uint8_t clk_cfg;                /* written to page 0 reg 0x60 when fixed_ratio */
+};
+
+int ntasi_t8152_build_amp_init_script_ex(const struct ntasi_t8152_amp_script_opts *opts,
+                                         const struct ntasi_t8152_amp_init_params *params,
+                                         struct ntasi_tas2764_write *out,
+                                         size_t capacity, size_t *out_count);
 
 /* Clamp DVC enforcing BOTH the compiled floor (40) AND handoff floor. */
 uint8_t ntasi_t8152_clamp_dvc(unsigned int requested, uint32_t handoff_dvc_floor);
@@ -503,11 +539,16 @@ void ntasi_t8152_convert_hpai_frames(const uint32_t *src_3ch_f32, uint8_t *dst,
 void ntasi_t8152_convert_cin_frames(const int32_t *src_1ch_s32, uint8_t *dst,
                                     size_t frames, uint32_t dst_bits);
 
-/* Convert host stereo PCM (16/24/32-bit) to 2-ch s32 (cout DMA, MSB-aligned). */
+/* Convert host stereo PCM (16/24/32-bit) to 2-ch S24_LE words (cout DMA):
+ * the sample's top 24 bits, sign-extended, in the low 24 bits of each word,
+ * which is what the AOP-run serializers send. */
 void ntasi_t8152_convert_to_cout_frames(const uint8_t *src, int32_t *dst_2ch_s32,
                                         size_t frames, uint32_t src_bits);
 
-/* Convert host stereo PCM (16/24/32-bit) to J804 6-ch s32 TDM (spkr DMA):
+/* The 24-bit sample a serializer sends for one DMA word (low 24 bits). */
+int32_t ntasi_t8152_s24_word_value(int32_t word);
+
+/* Convert host stereo PCM (16/24/32-bit) to J804 6-ch S24_LE words (spkr DMA):
  *   slot 0 LW1=L, slot 1 RW1=R, slot 2 LW2=L, slot 3 RW2=R, slot 4 LT=L, slot 5 RT=R. */
 void ntasi_t8152_convert_to_spkr_frames(const uint8_t *src, int32_t *dst_6ch_s32,
                                         size_t frames, uint32_t src_bits);
@@ -529,5 +570,38 @@ enum ntasi_t8152_render_packet_verdict {
 enum ntasi_t8152_render_packet_verdict
 ntasi_t8152_render_packet_verdict(uint32_t current_packet, uint32_t packet_count,
                                   bool eos_seen, uint32_t client_packet, uint32_t flags);
+
+/*
+ * The render cursor: what the DMA pump may take from the ACX packet ring now.
+ *
+ * The ring is FREE-RUNNING, as WaveRT hardware and Microsoft's ACX sample are:
+ * the OS pre-fills the first packets before Run and only writes (and calls
+ * EvtAcxStreamSetRenderPacket for) the next packet after the driver signals a
+ * packet complete. A cursor that waits for SetRenderPacket before consuming
+ * anything therefore deadlocks the audio engine at Run: no packet completes,
+ * position never moves, GetCurrentPadding never drains (J813, 0.1.342.840).
+ *
+ * Once the client has released a packet (packet mode), a packet it has not
+ * released yet is rendered as SILENCE while the cursor keeps moving: the
+ * clock and notifications never stall, and stale ring contents are never
+ * replayed. EOS limits the EOS packet to its valid bytes and then stops.
+ */
+struct ntasi_t8152_render_cursor {
+    uint32_t packet_count;
+    uint32_t packet_size;      /* bytes, a multiple of frame_bytes */
+    uint32_t frame_bytes;
+    uint32_t byte_offset;      /* into the ring */
+    uint32_t current_packet;   /* monotonic */
+    uint32_t last_client_packet;
+    bool     client_packet_valid;
+    bool     eos_seen;
+    uint32_t eos_packet;
+    uint32_t eos_length;
+};
+
+/* Frames to take from the current packet now (<= max_frames), 0 = stop.
+ * *silence: render them as zeros (client has not released this packet). */
+uint32_t ntasi_t8152_render_next_chunk(const struct ntasi_t8152_render_cursor *c,
+                                       uint32_t max_frames, bool *silence);
 
 #endif /* NTASI_APPLE_AOP_T8152_CORE_H */

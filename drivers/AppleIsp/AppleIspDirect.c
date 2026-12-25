@@ -12,6 +12,7 @@
 /* ----------------------------------------------------- Backend Registry */
 
 static const NTASI_ISP_DIRECT_BACKEND *const g_DirectBackends[] = {
+    &g_AppleIspBackendT6030,
     &g_AppleIspBackendT6031,
     &g_AppleIspBackendT8142,
 };
@@ -119,6 +120,63 @@ NTSTATUS AppleIspDirectPmgrSet(_In_z_ const CHAR *Tag,
     return STATUS_DEVICE_POWER_FAILURE;
 }
 
+static VOID DirectSubDomainsGate(_In_z_ const CHAR *Tag,
+                                 _In_ PUCHAR Pmgr,
+                                 _In_reads_(Count) const ULONG *Domains,
+                                 _In_ ULONG Count)
+{
+    for (ULONG i = Count; i > 0u; --i)
+        (VOID)AppleIspDirectPmgrSet(Tag, Pmgr, Domains[i - 1u], NTASI_ISP_PMGR_PS_PWRGATE);
+}
+
+NTSTATUS AppleIspDirectSubDomainsUp(_Inout_ PNTASI_ISP_DEVICE Device,
+                                    _In_z_ const CHAR *Tag,
+                                    _In_ PUCHAR Pmgr,
+                                    _In_reads_(Count) const ULONG *Domains,
+                                    _In_ ULONG Count)
+{
+    for (ULONG i = 0; i < Count; ++i) {
+        NTSTATUS st = AppleIspDirectPmgrSet(Tag, Pmgr, Domains[i], NTASI_ISP_PMGR_PS_ACTIVE);
+        if (!NT_SUCCESS(st)) {
+            DirectSubDomainsGate(Tag, Pmgr, Domains, i + 1u);
+            return st;
+        }
+    }
+    Device->Direct.PmgrSubUp = TRUE;
+    return STATUS_SUCCESS;
+}
+
+VOID AppleIspDirectSubDomainsDown(_Inout_ PNTASI_ISP_DEVICE Device,
+                                  _In_z_ const CHAR *Tag,
+                                  _In_ PUCHAR Pmgr,
+                                  _In_reads_(Count) const ULONG *Domains,
+                                  _In_ ULONG Count)
+{
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
+    KIRQL irql;
+
+    if (!s->PmgrSubUp || Pmgr == NULL)
+        return;
+
+    /*
+     * Say the registers are gone before they are.  The service thread reads the
+     * mailbox under CommandLock (it keeps running through a cold restart) and
+     * the ISR reads it under the interrupt's lock; either one touching a gated
+     * mailbox is an SError.
+     */
+    (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
+    if (Device->InterruptConnected) {
+        irql = KeAcquireInterruptSpinLock(Device->Interrupt);
+        s->PmgrSubUp = FALSE;
+        KeReleaseInterruptSpinLock(Device->Interrupt, irql);
+    } else {
+        s->PmgrSubUp = FALSE;
+    }
+    (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
+
+    DirectSubDomainsGate(Tag, Pmgr, Domains, Count);
+}
+
 NTSTATUS AppleIspDirectPollGpio(_In_z_ const CHAR *Tag,
                                 _In_ PUCHAR Gpio,
                                 _In_ ULONG Idx,
@@ -140,6 +198,7 @@ NTSTATUS AppleIspDirectLoadAdtAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     const NTASI_ISP_DIRECT_BACKEND *b = Device->Backend;
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
+    ULONG adtBytes = AppleAdtMapBytesForChip(b->ChipId);
     PHYSICAL_ADDRESS adtPa;
 
     if (s->Adt.Valid && s->Adt.IspFound && s->PristineData != NULL)
@@ -147,15 +206,15 @@ NTSTATUS AppleIspDirectLoadAdtAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
 
     /* ARM64: map EL2 ADT cacheable (PAGE_READONLY) to avoid alignment faults */
     adtPa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    PUCHAR adtMap = (PUCHAR)MmMapIoSpaceEx(adtPa, b->AdtMapBytes, PAGE_READONLY);
+    PUCHAR adtMap = (PUCHAR)MmMapIoSpaceEx(adtPa, adtBytes, PAGE_READONLY);
     if (adtMap == NULL) {
         NTASI_ISP_ERR("%s: failed to map Aura EL2 ADT at 0x%I64x", b->Name, APPLE_ADT_AURA_EL2_PA);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     RtlZeroMemory(&s->Adt, sizeof(s->Adt));
-    int ok = AppleAdtParseBuffer(adtMap, b->AdtMapBytes, APPLE_ADT_AURA_EL2_PA, &s->Adt);
-    MmUnmapIoSpace(adtMap, b->AdtMapBytes);
+    int ok = AppleAdtParseBuffer(adtMap, adtBytes, APPLE_ADT_AURA_EL2_PA, &s->Adt);
+    MmUnmapIoSpace(adtMap, adtBytes);
 
     if (!ok || !s->Adt.Valid || !s->Adt.IspFound) {
         NTASI_ISP_ERR("%s: live ADT missing /arm-io/isp0 segment-ranges", b->Name);
@@ -324,6 +383,10 @@ VOID AppleIspDirectFreeChunkList(_Inout_ APPLE_ISP_CHUNK_LIST *List)
         ExFreePoolWithTag(List->Alloc, NTASI_ISP_POOL_TAG);
     if (List->AllocSize)
         ExFreePoolWithTag(List->AllocSize, NTASI_ISP_POOL_TAG);
+    if (List->Phys)
+        ExFreePoolWithTag(List->Phys, NTASI_ISP_POOL_TAG);
+    if (List->MappedSize)
+        ExFreePoolWithTag(List->MappedSize, NTASI_ISP_POOL_TAG);
     RtlZeroMemory(List, sizeof(*List));
 }
 
@@ -348,7 +411,13 @@ NTSTATUS AppleIspDirectAllocChunkedAtIova(_Inout_ PNTASI_ISP_DEVICE Device,
     Chunks->AllocSize = (SIZE_T *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                                   maxChunks * sizeof(SIZE_T),
                                                   NTASI_ISP_POOL_TAG);
-    if (!Chunks->Alloc || !Chunks->AllocSize) {
+    Chunks->Phys = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                maxChunks * sizeof(ULONGLONG),
+                                                NTASI_ISP_POOL_TAG);
+    Chunks->MappedSize = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                      maxChunks * sizeof(ULONGLONG),
+                                                      NTASI_ISP_POOL_TAG);
+    if (!Chunks->Alloc || !Chunks->AllocSize || !Chunks->Phys || !Chunks->MappedSize) {
         AppleIspDirectFreeChunkList(Chunks);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -398,6 +467,8 @@ NTSTATUS AppleIspDirectAllocChunkedAtIova(_Inout_ PNTASI_ISP_DEVICE Device,
 
         Chunks->Alloc[Chunks->Count] = raw;
         Chunks->AllocSize[Chunks->Count] = allocSz;
+        Chunks->Phys[Chunks->Count] = alignedPa;
+        Chunks->MappedSize[Chunks->Count] = want;
         Chunks->Count++;
         mapped += want;
     }
@@ -429,7 +500,7 @@ NTSTATUS AppleIspDirectSurfaceCreateChunked(_Inout_ PNTASI_ISP_DEVICE Device,
     RtlZeroMemory(Surface, sizeof(*Surface));
     RtlZeroMemory(Chunks, sizeof(*Chunks));
 
-    if (!ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova))
+    if (ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova) != NTASI_ISP_IOVA_OK)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     NTSTATUS st = AppleIspDirectAllocChunkedAtIova(Device, iova, alignedSize, Chunks);
@@ -454,7 +525,7 @@ NTSTATUS AppleIspDirectSurfaceCreate(_Inout_ PNTASI_ISP_DEVICE Device,
     ULONGLONG iova = 0;
 
     RtlZeroMemory(Surface, sizeof(*Surface));
-    if (!ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova))
+    if (ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova) != NTASI_ISP_IOVA_OK)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     low.QuadPart = 0;
@@ -594,6 +665,29 @@ static VOID DirectHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
     if (Req->arg[0] != 0ULL) {
+        /*
+         * A release.  The firmware frees what it allocated for a stream when
+         * the stream is set up again.  The surface is only marked here, so
+         * the ANE no longer looks it up; it is freed with the device, as on
+         * the base.  Freeing released surfaces once a stream has stopped is
+         * left to a later change.
+         */
+        ULONGLONG iova = DirectFwIova(Device->Backend, Req->arg[0]);
+        KIRQL irql;
+        KeAcquireSpinLock(&s->PeerSurfLock, &irql);
+        for (ULONG i = 0; i < Device->SharedSurfaceCount; ++i) {
+            const NTASI_ISP_SURFACE *sf = &Device->SharedSurface[i];
+            if (!sf->Mapped || DirectFwIova(Device->Backend, sf->Iova) != iova)
+                continue;
+            if (sf->Iova == s->LogIova || sf->Iova == s->BtIova)
+                break;
+            if (!s->SharedReleased[i]) {
+                s->SharedReleased[i] = TRUE;
+                s->SharedReleasedCount++;
+            }
+            break;
+        }
+        KeReleaseSpinLock(&s->PeerSurfLock, irql);
         ntasi_isp_sm_reply_ack(Rsp, Req->arg[0]);
         return;
     }
@@ -609,16 +703,18 @@ static VOID DirectHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
         return;
     }
 
-    ULONG idx = Device->SharedSurfaceCount;
     NTASI_ISP_SURFACE surf;
+    APPLE_ISP_CHUNK_LIST chunks;
     NTSTATUS st;
     BOOLEAN needsCpuVa = (reqType == 0x4c4f47ULL) ||
                          (reqType == 0x4d495343ULL && reqSize <= 0x100000ULL) ||
                          (reqSize <= 0x100000ULL);
+    RtlZeroMemory(&surf, sizeof(surf));
+    RtlZeroMemory(&chunks, sizeof(chunks));
     if (needsCpuVa)
         st = AppleIspDirectSurfaceCreate(Device, reqSize, &surf);
     else
-        st = AppleIspDirectSurfaceCreateChunked(Device, reqSize, &surf, &s->SharedChunks[idx]);
+        st = AppleIspDirectSurfaceCreateChunked(Device, reqSize, &surf, &chunks);
     if (!NT_SUCCESS(st)) {
         AppleIspDirectLogStr(s, "SM_FAIL t=0x"); AppleIspDirectLogHex(s, reqType);
         AppleIspDirectLogStr(s, " sz=0x"); AppleIspDirectLogHex(s, reqSize);
@@ -630,8 +726,32 @@ static VOID DirectHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
         return;
     }
 
-    Device->SharedSurface[idx] = surf;
-    Device->SharedSurfaceCount++;
+    ULONG surfId = 0u;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->PeerSurfLock, &irql);
+    ULONG idx = Device->SharedSurfaceCount;
+    if (idx < NTASI_ISP_DIRECT_SHARED_MAX) {
+        if (Device->Backend->PeerDoorbell != 0ULL) {
+            surfId = ++s->NextSharedId;
+            if (surfId == 0u)
+                surfId = ++s->NextSharedId;
+        }
+        Device->SharedSurface[idx] = surf;
+        s->SharedChunks[idx] = chunks;
+        s->SharedId[idx] = surfId;
+        s->SharedAneRef[idx] = 0u;
+        s->SharedReleased[idx] = FALSE;
+        Device->SharedSurfaceCount++;
+    }
+    KeReleaseSpinLock(&s->PeerSurfLock, irql);
+    if (idx >= NTASI_ISP_DIRECT_SHARED_MAX) {
+        AppleIspDirectSurfaceDestroy(Device, &surf);
+        AppleIspDirectFreeChunkList(&chunks);
+        ntasi_isp_sm_reply_ack(Rsp, Req->arg[0]);
+        return;
+    }
+
+    s->SmAllocCount++;
     if (reqType == 0x4c4f47ULL) { /* "LOG" */
         s->LogVirt = surf.Virtual;
         s->LogIova = surf.Iova;
@@ -642,7 +762,7 @@ static VOID DirectHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
         s->BtSize = surf.Size;
     }
 
-    ntasi_isp_sm_reply_allocated(Rsp, surf.Iova);
+    ntasi_isp_sm_reply_allocated_id(Rsp, surf.Iova, surfId);
     AppleIspDirectLogStr(s, "SM t=0x"); AppleIspDirectLogHex(s, reqType);
     AppleIspDirectLogStr(s, " sz=0x"); AppleIspDirectLogHex(s, surf.Size);
     AppleIspDirectLogStr(s, " -> 0x"); AppleIspDirectLogHex(s, surf.Iova);
@@ -727,12 +847,13 @@ static VOID DirectHandleBufReturn(_Inout_ PNTASI_ISP_DEVICE Device,
             continue;
         }
 
-        if (!rendered) {
+        if (!rendered || !Device->Streaming) {
             KeAcquireSpinLock(&Device->StateLock, &irql);
             Device->FrameSlot[idx].submitted = false;
             Device->FrameSlot[idx].held = false;
             KeReleaseSpinLock(&Device->StateLock, irql);
-            Device->Telemetry.FramesDropped++;
+            if (!rendered)
+                Device->Telemetry.FramesDropped++;
             woke = TRUE;
             continue;
         }
@@ -778,7 +899,7 @@ static VOID DirectHandleBufReturn(_Inout_ PNTASI_ISP_DEVICE Device,
         }
     }
 
-    if (woke) {
+    if (woke && Device->Streaming) {
         InterlockedExchange(&Device->ResubmitPending, 1);
         if (Device->CapturePin != NULL)
             (VOID)KsPinAttemptProcessing(Device->CapturePin, TRUE);
@@ -845,7 +966,16 @@ VOID AppleIspDirectServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
 
     (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
 
-    if (s->Mbox && s->Mbox2 && (!b->RequirePmgrSubUpForMbox || s->PmgrSubUp)) {
+    /*
+     * While the firmware is down (cold restart or teardown) isp_sys is gated
+     * and the IPC rings are freed: a late wake must touch neither.
+     */
+    if (!s->PmgrSysUp || Device->IpcSurface.Virtual == NULL) {
+        (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
+        return;
+    }
+
+    if (s->Mbox && s->Mbox2 && s->PmgrSubUp) {
         ULONG pending = AppleIspRd32(s->Mbox, b->MboxIrqIntOff);
         if (pending != 0u)
             AppleIspWr32(s->Mbox2, b->Mbox2AckOff, pending);
@@ -1124,7 +1254,8 @@ NTSTATUS AppleIspDirectStreamSubmit(_Inout_ PNTASI_ISP_DEVICE Device,
 
     ULONG slot = mut->cursor;
     struct ntasi_isp_message req, rsp;
-    ntasi_isp_stream_submit_request(&req, Device->CommandIova, written);
+    ntasi_isp_stream_submit_request(&req, Device->CommandIova,
+                                    ntasi_isp_buflist_request_length(written));
     AppleIspDirectWriteMsg(Device, mut, slot, &req);
     AppleIspDirectRingDoorbell(Device, mut);
 
@@ -1167,41 +1298,99 @@ NTSTATUS AppleIspDirectStreamSubmit(_Inout_ PNTASI_ISP_DEVICE Device,
     return status;
 }
 
-VOID AppleIspDirectStreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
+static ULONG DirectCountSubmittedLocked(_In_ PNTASI_ISP_DEVICE Device)
 {
     const NTASI_ISP_DIRECT_BACKEND *b = Device->Backend;
+    ULONG out = 0u;
+    for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i)
+        out += Device->FrameSlot[i].submitted ? 1u : 0u;
+    for (ULONG i = 0; i < NTASI_ISP_META_BUFFERS; ++i)
+        out += Device->MetaSlot[i].submitted ? 1u : 0u;
+    if (b && b->HasCapMeta) {
+        for (ULONG i = 0; i < b->CapMetaBuffers; ++i)
+            out += Device->CapMetaSlot[i].submitted ? 1u : 0u;
+    }
+    return out;
+}
+
+VOID AppleIspDirectStreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
+{
+    KIRQL irql;
+    BOOLEAN wasStreaming;
+    ULONG out;
 
     AppleIspPollStop(Device);
-    if (!Device->Streaming)
-        return;
+
+    wasStreaming = Device->Streaming;
     Device->Streaming = FALSE;
+    InterlockedExchange(&Device->ResubmitPending, 0);
+
+    KeAcquireSpinLock(&Device->StateLock, &irql);
+    out = DirectCountSubmittedLocked(Device);
+    KeReleaseSpinLock(&Device->StateLock, irql);
+
+    if (!wasStreaming && out == 0u)
+        return;
 
     if (Device->CommandBlock) {
-        size_t len = ntasi_isp_cmd_ch_stop(Device->CommandBlock, (size_t)Device->Layout.cmd_space, 0u);
-        if (len)
-            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
+        size_t len;
+        if (wasStreaming) {
+            len = ntasi_isp_cmd_ch_stop(Device->CommandBlock, (size_t)Device->Layout.cmd_space, 0u);
+            if (len && !NT_SUCCESS(AppleIspDirectCommandSend(Device, (ULONG)len, 0u)))
+                Device->Direct.NeedColdRestart = TRUE;
+        }
 
         len = ntasi_isp_cmd_ch_buffer_return(Device->CommandBlock, (size_t)Device->Layout.cmd_space, 0u);
-        if (len)
-            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
+        if (len && !NT_SUCCESS(AppleIspDirectCommandSend(Device, (ULONG)len, 0u)))
+            Device->Direct.NeedColdRestart = TRUE;
     }
 
     for (ULONG w = 0; w < NTASI_ISP_STREAM_DRAIN_MS; ++w) {
-        ULONG out = 0;
-        KIRQL irql;
         AppleIspDirectServiceChannels(Device);
         KeAcquireSpinLock(&Device->StateLock, &irql);
-        for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i)
-            out += Device->FrameSlot[i].submitted ? 1u : 0u;
-        for (ULONG i = 0; i < NTASI_ISP_META_BUFFERS; ++i)
-            out += Device->MetaSlot[i].submitted ? 1u : 0u;
-        if (b->HasCapMeta) {
-            for (ULONG i = 0; i < b->CapMetaBuffers; ++i)
-                out += Device->CapMetaSlot[i].submitted ? 1u : 0u;
-        }
+        out = DirectCountSubmittedLocked(Device);
         KeReleaseSpinLock(&Device->StateLock, irql);
         if (out == 0u)
             return;
         AppleIspDelayMs(1);
     }
+
+    /* Firmware still holds in-flight buffers after CH_BUFFER_RETURN; force a
+     * clean cold restart on the next ConfigureCapture so CH_OUTPUT_CONFIG_SET
+     * cannot trip CDSControllerBase ASSERT(hPoolMan->InFlight == 0). */
+    Device->Direct.NeedColdRestart = TRUE;
+    AppleIspDirectLogStr(&Device->Direct, "HALT_LEAK out=0x");
+    AppleIspDirectLogHex(&Device->Direct, out);
+    AppleIspDirectLogStr(&Device->Direct, "\n");
+    NTASI_ISP_ERR("direct halt: firmware still holds %lu buffers %u ms after CH_BUFFER_RETURN; scheduling cold restart",
+                  out, NTASI_ISP_STREAM_DRAIN_MS);
+}
+
+NTSTATUS AppleIspDirectColdRestart(_Inout_ PNTASI_ISP_DEVICE Device)
+{
+    const NTASI_ISP_DIRECT_BACKEND *b = Device->Backend;
+    PKSPIN savedPin;
+    KIRQL irql;
+    NTSTATUS st;
+
+    if (b == NULL)
+        return STATUS_INVALID_DEVICE_REQUEST;
+    /* Out of D0: SetPower brings the firmware back, not a capture client. */
+    if (!Device->RuntimeUp)
+        return STATUS_DEVICE_NOT_READY;
+
+    savedPin = Device->CapturePin;
+    b->Teardown(Device);
+
+    KeAcquireSpinLock(&Device->StateLock, &irql);
+    Device->CapturePin = savedPin;
+    KeReleaseSpinLock(&Device->StateLock, irql);
+
+    Device->Direct.NeedColdRestart = FALSE;
+    Device->Telemetry.Phase = (ULONG)NtasiIspPhaseResourcesMapped;
+    Device->Telemetry.FailureStatus = STATUS_SUCCESS;
+    Device->Telemetry.CommandTimeouts = 0u;
+
+    st = b->Bring(Device);
+    return st;
 }

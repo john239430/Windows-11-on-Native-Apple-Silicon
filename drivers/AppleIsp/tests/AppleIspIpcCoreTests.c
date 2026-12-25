@@ -425,6 +425,9 @@ static void test_sharedmalloc_classification(void)
     ntasi_isp_sm_reply_allocated(&rsp, 0x1234000);
     check(rsp.arg[0] == (0x1234000ull | NTASI_ISP_IPC_FLAG_ACK));
     check(rsp.arg[1] == 0 && rsp.arg[2] == 0);
+    ntasi_isp_sm_reply_allocated_id(&rsp, 0x1234000, 42u);
+    check(rsp.arg[0] == (0x1234000ull | NTASI_ISP_IPC_FLAG_ACK));
+    check(rsp.arg[1] == 0 && rsp.arg[2] == 42u);
     ntasi_isp_sm_reply_ack(&rsp, 0x5550);
     check(rsp.arg[0] == (0x5550ull | NTASI_ISP_IPC_FLAG_ACK));
     ntasi_isp_tm_reply(&rsp);

@@ -66,17 +66,21 @@ static void test_ttbr_encoding(void)
     uint32_t ttbr = 0;
 
     /*
-     * The field holds (paddr >> 12) << 2 in bits [29:2], so it can express
-     * physical addresses below 2^40.  T8110 reports pa_width 42, and an
-     * address above the field's reach must be rejected rather than truncated
-     * into a plausible-looking table pointer somewhere else in RAM.
+     * On T8110 DART, the TTBR field holds (paddr >> 14) << 2 in bits [29:2],
+     * covering the full 42-bit physical address space [0, 2^42), including
+     * Apple Silicon DRAM above 0x100_0000_0000.  Addresses at or above 2^42
+     * must be rejected rather than truncated.
      */
     check(ntasi_mca_dart_encode_ttbr(0x0000040000000000ull, &ttbr) ==
           NTASI_MCA_DMA_ERR_RANGE);
+    check(ntasi_mca_dart_encode_ttbr(0x0000010000000000ull, &ttbr) == NTASI_MCA_DMA_OK);
+    check((ttbr & NTASI_MCA_DART_TTBR_VALID) != 0u);
+    check((ttbr & NTASI_MCA_DART_TTBR_ADDRESS_MASK) ==
+          (uint32_t)((0x0000010000000000ull >> 14) << 2));
     check(ntasi_mca_dart_encode_ttbr(0x0000000800000000ull, &ttbr) == NTASI_MCA_DMA_OK);
     check(ntasi_mca_dart_encode_ttbr(0x800000ull, &ttbr) == NTASI_MCA_DMA_OK);
     check((ttbr & NTASI_MCA_DART_TTBR_VALID) != 0u);
-    check((ttbr & NTASI_MCA_DART_TTBR_ADDRESS_MASK) == ((0x800000u >> 12) << 2));
+    check((ttbr & NTASI_MCA_DART_TTBR_ADDRESS_MASK) == ((0x800000u >> 14) << 2));
 
     /* Misalignment is refused, not rounded: a table pointer that is off by a
      * page points at somebody else's memory. */
@@ -409,10 +413,61 @@ static void test_hw_position_matches_the_upstream_formula(void)
                                      &offset) == NTASI_MCA_DMA_ERR_ACCOUNTING);
 }
 
+static void test_t6000_dart_bypass_and_ttbr0_l1_geometry(void)
+{
+    const uint32_t params_16k = (14u << 24);
+    const uint32_t params_4k = (12u << 24);
+    const uint32_t zero_ttbr[4] = { 0u, 0u, 0u, 0u };
+    const uint32_t live_ttbr[4] = {
+        0x00800000u | NTASI_MCA_T6000_DART_TTBR_VALID, 0u, 0u, 0u
+    };
+    const uint32_t stale_ttbr[4] = { 0x00800000u, 0u, 0u, 0u };
+    uint32_t first_nz = 0u;
+    uint32_t ttbr = 0u;
+
+    /* 16-KiB dart,t6000 spans 64 GiB per TTBR; 0x40000000 (1 GiB) uses TTBR0 L1[32]. */
+    check(ntasi_mca_t6000_dart_ttbr_index(NTASI_MCA_DMA_IOVA_BASE) == 0u);
+    check(ntasi_mca_t6000_dart_l1_index(NTASI_MCA_DMA_IOVA_BASE) == 32u);
+    check(ntasi_mca_t6000_dart_ttbr_index(UINT64_C(0x1000000000)) == 1u);
+
+    /* iBoot / Project Mu AppleDartIoMmuDxe leaves dart-sio streams in bypass
+     * (TCR = BYPASS_DART | BYPASS_DAPF = 0x1100 or 0x100, TTBR[0..3] = 0). */
+    check(ntasi_mca_t6000_dart_validate_bank(
+              params_16k, 0u,
+              NTASI_MCA_T6000_DART_BYPASS_DART | NTASI_MCA_T6000_DART_BYPASS_DAPF,
+              zero_ttbr, &first_nz) == NTASI_MCA_T6000_DART_OK);
+    check(first_nz == 0u);
+    check(ntasi_mca_t6000_dart_validate_bank(
+              params_16k, 0u, NTASI_MCA_T6000_DART_BYPASS_DART,
+              stale_ttbr, &first_nz) == NTASI_MCA_T6000_DART_OK);
+    check(first_nz == 0x00800000u);
+
+    /* Active foreign translation, locked CONFIG, and wrong page granule refuse. */
+    check(ntasi_mca_t6000_dart_validate_bank(
+              params_16k, 0u, NTASI_MCA_T6000_DART_TRANSLATE,
+              live_ttbr, &first_nz) == NTASI_MCA_T6000_DART_ERR_BUSY);
+    check(ntasi_mca_t6000_dart_validate_bank(
+              params_16k, NTASI_MCA_T6000_DART_LOCKED, 0u,
+              zero_ttbr, &first_nz) == NTASI_MCA_T6000_DART_ERR_LOCKED);
+    check(ntasi_mca_t6000_dart_validate_bank(
+              params_4k, 0u, 0u,
+              zero_ttbr, &first_nz) == NTASI_MCA_T6000_DART_ERR_PAGE_SIZE);
+
+    /* T6000 TTBR encoding: (l1_pa >> 12) | BIT(31), 43-bit PA limit, 16-KiB aligned. */
+    check(ntasi_mca_t6000_dart_encode_ttbr(UINT64_C(0x812344000), &ttbr) ==
+          NTASI_MCA_DMA_OK);
+    check(ttbr == (0x00812344u | NTASI_MCA_T6000_DART_TTBR_VALID));
+    check(ntasi_mca_t6000_dart_encode_ttbr(UINT64_C(0x812342000), &ttbr) ==
+          NTASI_MCA_DMA_ERR_GEOMETRY);
+    check(ntasi_mca_t6000_dart_encode_ttbr(UINT64_C(1) << 43, &ttbr) ==
+          NTASI_MCA_DMA_ERR_RANGE);
+}
+
 int main(void)
 {
     test_dart_offsets_agree_with_the_shipped_sid1_constants();
     test_ttbr_encoding();
+    test_t6000_dart_bypass_and_ttbr0_l1_geometry();
     test_iova_window_fits_one_l2_table();
     test_init_rejects_playback_channels();
     test_init_direction_is_symmetric();

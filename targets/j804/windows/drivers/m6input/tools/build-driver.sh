@@ -39,8 +39,6 @@ if [ -z "$CERTS" ] && [ -n "${WDK_ROOT:-}" ] && [ -f "$WDK_ROOT/tools/certificat
 	CERTS="$WDK_ROOT/tools/certificates"
 elif [ -z "$CERTS" ] && [ -n "${AURORA_ASAHI_WORKSPACE:-}" ] && [ -f "$AURORA_ASAHI_WORKSPACE/build/deps/wdk-arm64-26100.6584/package/c/tools/certificates/OEM_Test_Cert_2017.pfx" ]; then
 	CERTS="$AURORA_ASAHI_WORKSPACE/build/deps/wdk-arm64-26100.6584/package/c/tools/certificates"
-elif [ -z "$CERTS" ] && [ -f "/Users/Shared/wm6/deps/microsoft.windows.wdk.arm64.10.0.26100.6584/package/c/tools/certificates/OEM_Test_Cert_2017.pfx" ]; then
-	CERTS="/Users/Shared/wm6/deps/microsoft.windows.wdk.arm64.10.0.26100.6584/package/c/tools/certificates"
 fi
 
 rm -f "$OUT/m6input.sys"

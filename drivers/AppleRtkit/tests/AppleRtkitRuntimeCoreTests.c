@@ -27,6 +27,13 @@ struct fake_runtime {
      */
     bool boot_on_release;
     bool boot_armed;
+    /*
+     * Warm restart runs the COLD boot shape, which drains I2A before it
+     * releases the core.  A pre-queued fixture would be eaten by that drain,
+     * so the warm sequence is armed from the release write like the cold
+     * tests do.
+     */
+    bool warm_epmap_boot;
     struct ntasi_asc_message incoming[MESSAGE_CAPACITY];
     unsigned int incoming_count;
     unsigned int incoming_head;
@@ -111,6 +118,7 @@ static uint64_t fake_mailbox_read64(void *opaque, uint32_t offset)
 
 static void prepare_successful_boot(struct fake_runtime *fake);
 static void prepare_successful_boot_without_crashlog(struct fake_runtime *fake);
+static void prepare_warm_epmap_boot(struct fake_runtime *fake);
 
 static void fake_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
 {
@@ -122,7 +130,10 @@ static void fake_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
     if (fake->boot_on_release && !fake->boot_armed &&
         (value & NTASI_ASC_CPU_CONTROL_START) != 0) {
         fake->boot_armed = true;
-        prepare_successful_boot(fake);
+        if (fake->warm_epmap_boot)
+            prepare_warm_epmap_boot(fake);
+        else
+            prepare_successful_boot(fake);
     }
 }
 
@@ -272,6 +283,35 @@ static void prepare_successful_boot_with_options(struct fake_runtime *fake,
 static void prepare_successful_boot(struct fake_runtime *fake)
 {
     prepare_successful_boot_with_options(fake, true);
+}
+
+/*
+ * WARM RESTART EPMAP, the contract that broke every S2R resume.
+ *
+ * base == 0 arrives with DONE clear: the reply must echo the advertised map
+ * with the MORE flag (bit 0) set AND force CRASHLOG (bit 1) on.  J813
+ * firmware does not advertise endpoint 1 in EPMAP, so a reply built from
+ * started_endpoints[0] drops it and the coprocessor stalls waiting for the
+ * crashlog it was told to expect.  0x51d -> 0x51f is the hardware-verified
+ * shape.
+ *
+ * base == 1 arrives WITH DONE set.  Bit 0 there is endpoint 0x20 -- the
+ * first application endpoint -- not a MORE flag, so a client that started it
+ * must not fail the boot.
+ */
+static void prepare_warm_epmap_boot(struct fake_runtime *fake)
+{
+    uint64_t hello = typed(NTASI_RTKIT_MGMT_HELLO) |
+                     NTASI_RTKIT_MIN_VERSION |
+                     (uint64_t)NTASI_RTKIT_MAX_VERSION << 16;
+
+    enqueue(fake, NTASI_RTKIT_EP_MGMT, hello);
+    enqueue(fake, NTASI_RTKIT_EP_MGMT, epmap_at(0, 0x51du, false));
+    enqueue(fake, NTASI_RTKIT_EP_MGMT,
+            epmap_at(1, UINT32_C(1) << 0, true));
+    enqueue(fake, NTASI_RTKIT_EP_MGMT, power(7, NTASI_RTKIT_POWER_ON));
+    enqueue(fake, NTASI_RTKIT_EP_MGMT,
+            power(0x0b, NTASI_RTKIT_POWER_ON));
 }
 
 static void prepare_successful_boot_without_crashlog(struct fake_runtime *fake)
@@ -1191,6 +1231,75 @@ static void test_linux_dcp_t8142_startep_order(void)
     }
 }
 
+static void test_warm_restart_epmap_reply(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    const uint32_t ep0_map = 0x51du;
+    const uint32_t ep1_map = UINT32_C(1) << 0;
+    unsigned int hello_ack = 0;
+    unsigned int epmap_replies = 0;
+    uint64_t first_epmap = 0;
+    uint64_t second_epmap = 0;
+
+    memset(&fake, 0, sizeof(fake));
+    fake.boot_on_release = true;
+    fake.warm_epmap_boot = true;
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0,
+          "warm EPMAP ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) ==
+              0, "warm EPMAP runtime init");
+    /* Model a client that already started application endpoint 0x20. */
+    runtime.started_endpoints[1] = ep1_map;
+
+    check(ntasi_rtkit_runtime_warm_restart(&runtime) == 0,
+          "warm restart succeeds with base=0 !done and base=1 endpoint 0x20");
+    check(runtime.booted, "warm restart leaves the runtime booted");
+
+    /*
+     * Pick the two EPMAP replies out of the outgoing stream rather than
+     * indexing blindly: the cold path's exact preamble is somebody else's
+     * contract and this test is only about the EPMAP words.
+     */
+    for (unsigned int i = 0; i < fake.outgoing_count; ++i) {
+        const struct ntasi_asc_message *m = &fake.outgoing[i];
+
+        if (m->endpoint != NTASI_RTKIT_EP_MGMT)
+            continue;
+        if (ntasi_rtkit_mgmt_type(m->payload) ==
+            NTASI_RTKIT_MGMT_HELLO_ACK && hello_ack == 0) {
+            hello_ack = i + 1u;
+        }
+        if (ntasi_rtkit_mgmt_type(m->payload) == NTASI_RTKIT_MGMT_EPMAP) {
+            if (epmap_replies == 0)
+                first_epmap = m->payload;
+            else if (epmap_replies == 1)
+                second_epmap = m->payload;
+            epmap_replies++;
+        }
+    }
+    check(hello_ack != 0, "warm restart acked HELLO");
+    check(epmap_replies == 2, "warm restart answered both EPMAP parts");
+
+    /* base == 0, DONE clear: MORE set, and bit 1 forced on. */
+    check(((first_epmap >> NTASI_RTKIT_EPMAP_BASE_SHIFT) & 0x7u) == 0u,
+          "first EPMAP reply carries base 0");
+    check((first_epmap & NTASI_RTKIT_EPMAP_DONE) == 0,
+          "first EPMAP reply is not the final part");
+    check((first_epmap & UINT64_C(0xffffffff)) ==
+              (UINT64_C(1) | (uint64_t)ep0_map | (UINT64_C(1) << 1)),
+          "base=0 !done echoes 0x51d | (1<<1) = 0x51f with MORE set");
+
+    /* base == 1, DONE set: started mask, endpoint 0x20 does NOT fail it. */
+    check(((second_epmap >> NTASI_RTKIT_EPMAP_BASE_SHIFT) & 0x7u) == 1u,
+          "second EPMAP reply carries base 1");
+    check((second_epmap & NTASI_RTKIT_EPMAP_DONE) != 0,
+          "second EPMAP reply is the final part");
+    check((second_epmap & UINT64_C(0xffffffff)) == (uint64_t)ep1_map,
+          "base=1 done echoes started_endpoints[1] & bitmap (endpoint 0x20)");
+}
+
 int main(void)
 {
     test_the_first_management_message_is_byte_exact();
@@ -1209,6 +1318,7 @@ int main(void)
     test_inherited_buffer_request_is_acknowledged();
     test_linux_dcp_t8142_compat();
     test_linux_dcp_t8142_startep_order();
+    test_warm_restart_epmap_reply();
     puts("apple-rtkit-runtime: boot/system-buffer/service/sleep contract passed");
     return 0;
 }

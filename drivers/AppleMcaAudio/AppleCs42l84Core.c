@@ -185,10 +185,83 @@ int ntasi_cs42l84_audit_script(const struct ntasi_cs42l84_write *writes,
             }
             break;
         case NTASI_CS42L84_REG_DAC_CTL2:
+        case NTASI_CS42L84_REG_DAC_A_VOL_LOW:
+        case NTASI_CS42L84_REG_DAC_A_VOL_HIGH:
+        case NTASI_CS42L84_REG_DAC_B_VOL_LOW:
+        case NTASI_CS42L84_REG_DAC_B_VOL_HIGH:
             return NTASI_CS42L84_ERR_SAFETY;
         default:
             break;
         }
+    }
+
+    return NTASI_CS42L84_OK;
+}
+
+#define CS42L84_HEADPHONE_DAC_ROUTE \
+    ((uint8_t)((NTASI_CS42L84_SRC_ASP_RX_CH2 << 4u) | NTASI_CS42L84_SRC_ASP_RX_CH1))
+#define CS42L84_HEADPHONE_POWER \
+    ((uint8_t)(NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS | \
+               NTASI_CS42L84_MSM_BLOCK_EN2_DAC))
+/* Signed 9-bit 0.5 dB/step DAC volume: 0x000 = 0.0 dB unity gain (no digital boost). */
+#define CS42L84_HEADPHONE_VOLUME_LOW  0x00u
+#define CS42L84_HEADPHONE_VOLUME_HIGH 0x00u
+
+int ntasi_cs42l84_audit_headphone_script(const struct ntasi_cs42l84_write *writes,
+                                         size_t count)
+{
+    size_t i;
+
+    if (writes == NULL && count != 0u) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+
+    for (i = 0; i < count; i++) {
+        const struct ntasi_cs42l84_write *w = &writes[i];
+
+        if (ntasi_cs42l84_audit_script(w, 1u) == NTASI_CS42L84_OK) {
+            continue;
+        }
+        switch (w->reg) {
+        case NTASI_CS42L84_REG_DAC_CTL1:
+            if (w->mask == NTASI_CS42L84_DAC_CTL1_UNMUTE &&
+                w->value == NTASI_CS42L84_DAC_CTL1_UNMUTE) {
+                continue;
+            }
+            break;
+        case NTASI_CS42L84_REG_MSM_BLOCK_EN2:
+            if ((w->mask == CS42L84_HEADPHONE_POWER ||
+                 w->mask == NTASI_CS42L84_MSM_BLOCK_EN2_DAC) &&
+                w->value == w->mask) {
+                continue;
+            }
+            break;
+        case NTASI_CS42L84_REG_ASP_RX_EN:
+            if (w->mask == NTASI_CS42L84_ASP_RX_STEREO && w->value == w->mask) {
+                continue;
+            }
+            break;
+        case NTASI_CS42L84_REG_BUS_DAC_SRC:
+            if (w->mask == 0xFFu && w->value == CS42L84_HEADPHONE_DAC_ROUTE) {
+                continue;
+            }
+            break;
+        case NTASI_CS42L84_REG_DAC_A_VOL_LOW:
+        case NTASI_CS42L84_REG_DAC_B_VOL_LOW:
+            if (w->mask == 0xFFu && w->value == CS42L84_HEADPHONE_VOLUME_LOW) {
+                continue;
+            }
+            break;
+        case NTASI_CS42L84_REG_DAC_A_VOL_HIGH:
+        case NTASI_CS42L84_REG_DAC_B_VOL_HIGH:
+            if (w->mask == 0x01u && w->value == CS42L84_HEADPHONE_VOLUME_HIGH) {
+                continue;
+            }
+            break;
+        default:
+            break;
+        }
+        return NTASI_CS42L84_ERR_SAFETY;
     }
 
     return NTASI_CS42L84_OK;
@@ -429,8 +502,8 @@ uint8_t ntasi_cs42l84_int_mask_value(bool mask_ring_sense)
                : 0u;
 }
 
-int ntasi_cs42l84_build_capture_start(const struct ntasi_cs42l84_capture_params *p,
-                                      struct ntasi_cs42l84_write *out,
+static int cs42l84_build_stream_start(const struct ntasi_cs42l84_capture_params *p,
+                                      bool headphones, struct ntasi_cs42l84_write *out,
                                       size_t capacity, size_t *out_count,
                                       size_t *out_split)
 {
@@ -473,38 +546,59 @@ int ntasi_cs42l84_build_capture_start(const struct ntasi_cs42l84_capture_params 
     EMIT(NTASI_CS42L84_REG_ASP_FSYNC_CTL3,
          NTASI_CS42L84_ASP_FSYNC_CTL3_PERIOD_HI_MASK, fsync_hi);
     EMIT(NTASI_CS42L84_REG_CCM_SAMP_RATE, 0xFFu, rate_code);
-    /* The width registers hold "bits - 1". */
-    EMIT(NTASI_CS42L84_REG_ASP_TX_CH1_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
-    EMIT(NTASI_CS42L84_REG_ASP_TX_CH2_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
+    if (headphones) {
+        /* Keep muted while latching stereo DAC volume atomically under FRZ_CTL. */
+        EMIT(NTASI_CS42L84_REG_DAC_CTL1, NTASI_CS42L84_DAC_CTL1_UNMUTE, 0x00u);
+        EMIT(NTASI_CS42L84_REG_FRZ_CTL, NTASI_CS42L84_FRZ_CTL_ENGAGE,
+             NTASI_CS42L84_FRZ_CTL_ENGAGE);
+        EMIT(NTASI_CS42L84_REG_DAC_A_VOL_LOW, 0xFFu, CS42L84_HEADPHONE_VOLUME_LOW);
+        EMIT(NTASI_CS42L84_REG_DAC_A_VOL_HIGH, 0x01u, CS42L84_HEADPHONE_VOLUME_HIGH);
+        EMIT(NTASI_CS42L84_REG_DAC_B_VOL_LOW, 0xFFu, CS42L84_HEADPHONE_VOLUME_LOW);
+        EMIT(NTASI_CS42L84_REG_DAC_B_VOL_HIGH, 0x01u, CS42L84_HEADPHONE_VOLUME_HIGH);
+        EMIT(NTASI_CS42L84_REG_FRZ_CTL, NTASI_CS42L84_FRZ_CTL_ENGAGE, 0x00u);
 
-    /* --- the analogue capture chain -------------------------------------- */
+        EMIT(NTASI_CS42L84_REG_ASP_RX_CH1_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
+        EMIT(NTASI_CS42L84_REG_ASP_RX_CH2_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
+        EMIT(NTASI_CS42L84_REG_BUS_DAC_SRC, 0xFFu, CS42L84_HEADPHONE_DAC_ROUTE);
+        EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2, CS42L84_HEADPHONE_POWER,
+             CS42L84_HEADPHONE_POWER);
+        EMIT(NTASI_CS42L84_REG_ASP_CTL, NTASI_CS42L84_ASP_CTL_BCLK_EN,
+             NTASI_CS42L84_ASP_CTL_BCLK_EN);
+        EMIT(NTASI_CS42L84_REG_ASP_RX_EN, NTASI_CS42L84_ASP_RX_STEREO,
+             NTASI_CS42L84_ASP_RX_STEREO);
+    } else {
+        /* The width registers hold "bits - 1". */
+        EMIT(NTASI_CS42L84_REG_ASP_TX_CH1_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
+        EMIT(NTASI_CS42L84_REG_ASP_TX_CH2_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
 
-    EMIT(NTASI_CS42L84_REG_ADC_CTL1,
-         NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_MASK | NTASI_CS42L84_ADC_CTL1_PGA_GAIN_MASK,
-         (uint8_t)(cs42l84_field(cs42l84_clamp(p->preamp_gain,
-                                               NTASI_CS42L84_ADC_PREAMP_GAIN_MAX),
-                                 NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_MASK,
-                                 NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_SHIFT) |
-                   cs42l84_clamp(p->pga_gain, NTASI_CS42L84_ADC_PGA_GAIN_MAX)));
-    EMIT(NTASI_CS42L84_REG_ADC_CTL4, NTASI_CS42L84_ADC_CTL4_HPF_EN,
-         p->hpf_enable ? NTASI_CS42L84_ADC_CTL4_HPF_EN : 0u);
+        /* --- the analogue capture chain ---------------------------------- */
 
-    EMIT(NTASI_CS42L84_REG_BUS_ASP_TX_SRC, 0xFFu,
-         (uint8_t)(NTASI_CS42L84_SRC_ADC << NTASI_CS42L84_BUS_ASP_TX_SRC_CH1_SHIFT));
+        EMIT(NTASI_CS42L84_REG_ADC_CTL1,
+             NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_MASK | NTASI_CS42L84_ADC_CTL1_PGA_GAIN_MASK,
+             (uint8_t)(cs42l84_field(cs42l84_clamp(p->preamp_gain,
+                                                   NTASI_CS42L84_ADC_PREAMP_GAIN_MAX),
+                                     NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_MASK,
+                                     NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_SHIFT) |
+                       cs42l84_clamp(p->pga_gain, NTASI_CS42L84_ADC_PGA_GAIN_MAX)));
+        EMIT(NTASI_CS42L84_REG_ADC_CTL4, NTASI_CS42L84_ADC_CTL4_HPF_EN,
+             p->hpf_enable ? NTASI_CS42L84_ADC_CTL4_HPF_EN : 0u);
 
-    /*
-     * Block enables.  ADC + BUS + ASP only: the DAC bit is never set, which
-     * ntasi_cs42l84_audit_script() enforces independently of this line.
-     */
-    EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2,
-         NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS |
-             NTASI_CS42L84_MSM_BLOCK_EN2_ADC,
-         NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS |
-             NTASI_CS42L84_MSM_BLOCK_EN2_ADC);
-    EMIT(NTASI_CS42L84_REG_ASP_CTL, NTASI_CS42L84_ASP_CTL_BCLK_EN,
-         NTASI_CS42L84_ASP_CTL_BCLK_EN);
-    EMIT(NTASI_CS42L84_REG_ASP_TX_EN, NTASI_CS42L84_ASP_TX_EN_CH1,
-         NTASI_CS42L84_ASP_TX_EN_CH1);
+        EMIT(NTASI_CS42L84_REG_BUS_ASP_TX_SRC, 0xFFu,
+             (uint8_t)(NTASI_CS42L84_SRC_ADC << NTASI_CS42L84_BUS_ASP_TX_SRC_CH1_SHIFT));
+        /*
+         * Block enables.  ADC + BUS + ASP only: the DAC bit is never set, which
+         * ntasi_cs42l84_audit_script() enforces independently of this line.
+         */
+        EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2,
+             NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS |
+                 NTASI_CS42L84_MSM_BLOCK_EN2_ADC,
+             NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS |
+                 NTASI_CS42L84_MSM_BLOCK_EN2_ADC);
+        EMIT(NTASI_CS42L84_REG_ASP_CTL, NTASI_CS42L84_ASP_CTL_BCLK_EN,
+             NTASI_CS42L84_ASP_CTL_BCLK_EN);
+        EMIT(NTASI_CS42L84_REG_ASP_TX_EN, NTASI_CS42L84_ASP_TX_EN_CH1,
+             NTASI_CS42L84_ASP_TX_EN_CH1);
+    }
 
     /* --- clocking, part one: reference clock and the PLL ----------------- */
 
@@ -544,6 +638,129 @@ int ntasi_cs42l84_build_capture_start(const struct ntasi_cs42l84_capture_params 
                                        : NTASI_CS42L84_CCM_CTL1_MCLK_SRC_BCLK) |
                    cs42l84_field(mclk_f, NTASI_CS42L84_CCM_CTL1_MCLK_FREQ_MASK,
                                  NTASI_CS42L84_CCM_CTL1_MCLK_FREQ_SHIFT)));
+
+    *out_count = n;
+    return headphones ? ntasi_cs42l84_audit_headphone_script(out, n)
+                      : ntasi_cs42l84_audit_script(out, n);
+}
+
+int ntasi_cs42l84_build_capture_start(const struct ntasi_cs42l84_capture_params *p,
+                                      struct ntasi_cs42l84_write *out,
+                                      size_t capacity, size_t *out_count,
+                                      size_t *out_split)
+{
+    return cs42l84_build_stream_start(p, false, out, capacity, out_count, out_split);
+}
+
+int ntasi_cs42l84_build_headphone_start(struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count,
+                                        size_t *out_split)
+{
+    const struct ntasi_cs42l84_capture_params p = {
+        .sample_rate = 48000u,
+        .sample_width = 32u,
+        .bclk = 3072000u,
+    };
+
+    return cs42l84_build_stream_start(&p, true, out, capacity, out_count, out_split);
+}
+
+int ntasi_cs42l84_build_headphone_enable(struct ntasi_cs42l84_write *out,
+                                         size_t capacity, size_t *out_count)
+{
+    size_t n = 0;
+
+    if (out == NULL || out_count == NULL) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+
+    EMIT(NTASI_CS42L84_REG_DAC_CTL1, NTASI_CS42L84_DAC_CTL1_UNMUTE, 0x00u);
+    EMIT(NTASI_CS42L84_REG_FRZ_CTL, NTASI_CS42L84_FRZ_CTL_ENGAGE,
+         NTASI_CS42L84_FRZ_CTL_ENGAGE);
+    EMIT(NTASI_CS42L84_REG_DAC_A_VOL_LOW, 0xFFu, CS42L84_HEADPHONE_VOLUME_LOW);
+    EMIT(NTASI_CS42L84_REG_DAC_A_VOL_HIGH, 0x01u, CS42L84_HEADPHONE_VOLUME_HIGH);
+    EMIT(NTASI_CS42L84_REG_DAC_B_VOL_LOW, 0xFFu, CS42L84_HEADPHONE_VOLUME_LOW);
+    EMIT(NTASI_CS42L84_REG_DAC_B_VOL_HIGH, 0x01u, CS42L84_HEADPHONE_VOLUME_HIGH);
+    EMIT(NTASI_CS42L84_REG_FRZ_CTL, NTASI_CS42L84_FRZ_CTL_ENGAGE, 0x00u);
+
+    EMIT(NTASI_CS42L84_REG_ASP_RX_CH1_WIDTH, 0xFFu, 31u);
+    EMIT(NTASI_CS42L84_REG_ASP_RX_CH2_WIDTH, 0xFFu, 31u);
+    EMIT(NTASI_CS42L84_REG_BUS_DAC_SRC, 0xFFu, CS42L84_HEADPHONE_DAC_ROUTE);
+    EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2, NTASI_CS42L84_MSM_BLOCK_EN2_DAC,
+         NTASI_CS42L84_MSM_BLOCK_EN2_DAC);
+    EMIT(NTASI_CS42L84_REG_ASP_RX_EN, NTASI_CS42L84_ASP_RX_STEREO,
+         NTASI_CS42L84_ASP_RX_STEREO);
+
+    *out_count = n;
+    return ntasi_cs42l84_audit_headphone_script(out, n);
+}
+
+int ntasi_cs42l84_build_headphone_stop(struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count)
+{
+    size_t n = 0;
+
+    if (out == NULL || out_count == NULL) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+
+    /* Always release FRZ_CTL first in case an earlier volume script failed mid-transfer. */
+    EMIT(NTASI_CS42L84_REG_FRZ_CTL, NTASI_CS42L84_FRZ_CTL_ENGAGE, 0x00u);
+    EMIT(NTASI_CS42L84_REG_DAC_CTL1, NTASI_CS42L84_DAC_CTL1_UNMUTE, 0x00u);
+    EMIT(NTASI_CS42L84_REG_ASP_RX_EN, NTASI_CS42L84_ASP_RX_STEREO, 0x00u);
+    EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2, NTASI_CS42L84_MSM_BLOCK_EN2_DAC, 0x00u);
+    EMIT(NTASI_CS42L84_REG_BUS_DAC_SRC, 0xFFu, 0x00u);
+
+    *out_count = n;
+    return ntasi_cs42l84_audit_script(out, n);
+}
+
+int ntasi_cs42l84_build_capture_enable(const struct ntasi_cs42l84_capture_params *p,
+                                       struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count)
+{
+    size_t n = 0;
+
+    if (p == NULL || out == NULL || out_count == NULL) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+    if (p->sample_width != 16u && p->sample_width != 24u && p->sample_width != 32u) {
+        return NTASI_CS42L84_ERR_WIDTH;
+    }
+
+    EMIT(NTASI_CS42L84_REG_ASP_TX_CH1_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
+    EMIT(NTASI_CS42L84_REG_ASP_TX_CH2_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
+    EMIT(NTASI_CS42L84_REG_ADC_CTL1,
+         NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_MASK | NTASI_CS42L84_ADC_CTL1_PGA_GAIN_MASK,
+         (uint8_t)(cs42l84_field(cs42l84_clamp(p->preamp_gain,
+                                               NTASI_CS42L84_ADC_PREAMP_GAIN_MAX),
+                                 NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_MASK,
+                                 NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_SHIFT) |
+                   cs42l84_clamp(p->pga_gain, NTASI_CS42L84_ADC_PGA_GAIN_MAX)));
+    EMIT(NTASI_CS42L84_REG_ADC_CTL4, NTASI_CS42L84_ADC_CTL4_HPF_EN,
+         p->hpf_enable ? NTASI_CS42L84_ADC_CTL4_HPF_EN : 0u);
+    EMIT(NTASI_CS42L84_REG_BUS_ASP_TX_SRC, 0xFFu,
+         (uint8_t)(NTASI_CS42L84_SRC_ADC << NTASI_CS42L84_BUS_ASP_TX_SRC_CH1_SHIFT));
+    EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2, NTASI_CS42L84_MSM_BLOCK_EN2_ADC,
+         NTASI_CS42L84_MSM_BLOCK_EN2_ADC);
+    EMIT(NTASI_CS42L84_REG_ASP_TX_EN, NTASI_CS42L84_ASP_TX_EN_CH1,
+         NTASI_CS42L84_ASP_TX_EN_CH1);
+
+    *out_count = n;
+    return ntasi_cs42l84_audit_script(out, n);
+}
+
+int ntasi_cs42l84_build_capture_disable(struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count)
+{
+    size_t n = 0;
+
+    if (out == NULL || out_count == NULL) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+
+    EMIT(NTASI_CS42L84_REG_ASP_TX_EN, NTASI_CS42L84_ASP_TX_EN_CH1, 0x00u);
+    EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2, NTASI_CS42L84_MSM_BLOCK_EN2_ADC, 0x00u);
 
     *out_count = n;
     return ntasi_cs42l84_audit_script(out, n);

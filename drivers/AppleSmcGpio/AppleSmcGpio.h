@@ -66,6 +66,24 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     NTSTATUS MtpResetMaskStatus;
     UINT32 MtpResetDrives;
     UINT32 MtpResetLastLevel;
+    /* The key family of every pin this driver writes
+     * (NTASI_SMCGPIO_KEY_FORMAT_*), from the SMCG _DSD
+     * "ntasp,smc-gpio-key-format" read at prepare, and the status of that
+     * read.  "gP%02x" (apple,smc-gpio) unless the board says otherwise. */
+    UINT32 KeyFormat;
+    NTSTATUS KeyFormatStatus;
+
+    /* Allow-listed DP-to-HDMI PCON / HDMI +5 V SMC keys from live ADT
+     * /arm-io/dp2hdmi-gpio0 (APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER). */
+    BOOLEAN Dp2HdmiValid;
+    BOOLEAN Dp2HdmiPwrIs64;
+    UINT32  Dp2HdmiPwrKey;
+    UINT32  Dp2HdmiPwrLo;
+    UINT32  Dp2HdmiPwrHi;
+    BOOLEAN HdmiPwrIs64;
+    UINT32  HdmiPwrKey;
+    UINT32  HdmiPwrLo;
+    UINT32  HdmiPwrHi;
 
     /*
      * The record itself, plus the copy last written, so the IOCTL path only
@@ -77,8 +95,9 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     struct apple_smc_gpio_start_telemetry_v1 PublishedTelemetry;
 
     /*
-     * 0.7.0.0: Ftst system-mode fan unlock tracking and autonomous kernel
-     * thermal/fan watchdog with overheat shutdown protection.
+     * 0.7.0.0 / 0.7.7.0: Ftst system-mode fan unlock tracking and autonomous
+     * kernel thermal/fan watchdog with smoothed piecewise curve and overheat
+     * shutdown protection.
      */
     BOOLEAN FtstProbed;
     BOOLEAN FtstSupported;
@@ -86,18 +105,29 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 FanUserManualMask;
     UINT32 FanKernelManualMask;
     UINT32 FanCount;
+    UINT32 FanMinRpm[4];
+    UINT32 FanMaxRpm[4];
     UINT32 FanLastTargetRpm[4];
     UINT32 FanLastActualRpm[4];
+    struct ntasi_smc_fan_curve_state FanCurve;
+    UINT32 FanCurvePermille;
     LONG ThermalHotspotDeciC;
+    LONG ThermalSmoothedDeciC;
     LONG ThermalPressure;
     UINT32 ThermalCriticalStreak;
     UINT32 ThermalOverheatTrips;
-    ULONGLONG ThermalCoolSince100ns;
+    ULONGLONG LastThermalPoll100ns;
     BOOLEAN ThermalCurveActive;
     BOOLEAN ThermalThreadStarted;
     KEVENT ThermalStopEvent;
+    KEVENT ThermalDisplayWakeEvent;
+    PVOID DisplayStateHandle;
+    volatile LONG DisplayOff;
     PKTHREAD ThermalThread;
     ULONGLONG LastThermalRegWrite100ns;
+    /* Set in StopController (under AppleSmcGpioHwLock) so preprocessed SMC
+     * diag IOCTLs cannot re-boot Hw.SessionUp in D3 before hibernate power-off. */
+    BOOLEAN ControllerStopped;
 } APPLE_SMCGPIO_CONTEXT, *PAPPLE_SMCGPIO_CONTEXT;
 
 DRIVER_INITIALIZE DriverEntry;

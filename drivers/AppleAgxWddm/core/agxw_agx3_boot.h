@@ -50,6 +50,12 @@ extern "C" {
 #define AGXW_G15C_ASC_BASE UINT64_C(0x40a400000)
 #define AGXW_G15C_ASC_SIZE UINT64_C(0x6c000)
 
+/* Fixed J514s (T6030, G15S, 26C60) windows (GPUF.asl indices 0..1). */
+#define AGXW_G15S_SGX_BASE UINT64_C(0x290000000)
+#define AGXW_G15S_SGX_SIZE UINT64_C(0x2000000)
+#define AGXW_G15S_ASC_BASE UINT64_C(0x292400000)
+#define AGXW_G15S_ASC_SIZE UINT64_C(0x6c000)
+
 /* Firmware segment sizes for J516c 26B123 (RTKit-3514.41.1). */
 #define AGXW_G15C_TEXT_SIZE UINT64_C(0x60000)
 #define AGXW_G15C_DATA_SIZE UINT64_C(0x12c000)
@@ -63,10 +69,14 @@ extern "C" {
 #define AGXW_G17_DATA_SIZE_GFX UINT64_C(0x134000)
 #define AGXW_G17_DATA_SIZE_GFX1 UINT64_C(0x130000)
 #define AGXW_G17_CRASH_LOG_OFFSET UINT64_C(0xa0000)
-/* GPU firmware 26B123 (common26, macOS 27.2 layout), measured by the loader
- * and gated by the UEFI before it publishes these DATA sizes. */
+/* GPU firmware 26B123 (common26, macOS 27.2 layout) and 26C60/26C62 (macOS 27.3
+ * layout, where GFX1 __DATA grew by 1 page to 0xb8000 and J700 G17P GFX __DATA
+ * grew by 1 page to 0xc4000), measured by the loader and gated by UEFI. */
 #define AGXW_G17_DATA_SIZE_GFX_26B123 UINT64_C(0xc0000)
 #define AGXW_G17_DATA_SIZE_GFX1_26B123 UINT64_C(0xb4000)
+#define AGXW_G17_DATA_SIZE_GFX_26C62 UINT64_C(0xc0000)
+#define AGXW_G17_DATA_SIZE_GFX1_26C62 UINT64_C(0xb8000)
+#define AGXW_G17_DATA_SIZE_J700_GFX_26C62 UINT64_C(0xc4000)
 #define AGXW_G17_CRASH_LOG_SIZE UINT64_C(0x8000)
 
 /* Minimum region sizes (mmu.rs). */
@@ -90,7 +100,15 @@ enum agxw_g17_window {
     AGXW_G17_WINDOW_SGX = 0,
     AGXW_G17_WINDOW_GFX = 1,
     AGXW_G17_WINDOW_GFX1 = 2,
-    AGXW_G17_WINDOWS = 3
+    AGXW_G17_WINDOWS = 3,
+    /* G18G (T8152) additional windows: disjoint 0x80 post-office mailboxes and
+     * 0x100 PMGR2 PSD blocks (AGXW_G17_WINDOWS stays 3 for G17/G15/G14 callers). */
+    AGXW_G18_WINDOW_MBOX_GFX = 3,
+    AGXW_G18_WINDOW_MBOX_GFX1 = 4,
+    AGXW_G18_WINDOW_PSD_SGX = 5,
+    AGXW_G18_WINDOW_PSD_GFX = 6,
+    AGXW_G18_WINDOW_PSD_GFX1 = 7,
+    AGXW_G18_WINDOWS = 8
 };
 
 enum agxw_g17_region {
@@ -197,6 +215,10 @@ struct agxw_g17_boot_ops {
      * Required on T6031 G15C where the GPU UAT table walker does not snoop CPU
      * caches (Linux asahi mmu.rs clean_poc: true). NULL-safe on snooping SoCs. */
     void (*clean_poc)(void *context, const void *ptr, size_t len);
+    /* Optional atomic 128-bit MMIO pair access (`ldp`/`stp`) for T8152 G18G
+     * ASCWrap-v8 post-office mailbox windows. NULL on non-G18G SoCs. */
+    void (*read128)(void *context, uint32_t window, uint32_t offset, uint64_t *lo, uint64_t *hi);
+    void (*write128)(void *context, uint32_t window, uint32_t offset, uint64_t lo, uint64_t hi);
 };
 
 struct agxw_g17_boot_config {
@@ -210,7 +232,7 @@ struct agxw_g17_boot_config {
     struct agxw_g17_ops graph_ops;
     uint32_t trace_flags; /* subset of AGXW_G17_TRACE_ALLOWED */
     uint32_t perf_policy; /* AGXW_G17_PERF_NATIVE or AGXW_G17_PERF_NO_BOOST (items P1-P3) */
-    uint32_t idle_off_us; /* 0 = generated 1250 us; nonzero overrides RegionC + 0x7c4 */
+    uint32_t idle_off_us; /* 0 = generated 1250 us; nonzero overrides RegionC + 0x7c4 (25G76) / 0x7c8 (common26) */
     /* CNTFRQ_EL0 as read by the platform, and the KMD's self-check: ops.counter
      * against KeQueryPerformanceCounter (qpc_hz) over AGXW_G17_CLOCK_WINDOWS
      * short windows, deltas only. The admit accepts a whole number of ticks
@@ -223,16 +245,90 @@ struct agxw_g17_boot_config {
         uint64_t counter_ticks; /* ops.counter delta over the window */
         uint64_t qpc_ticks;     /* KeQueryPerformanceCounter delta, same window */
     } counter_windows[5];
-    /* Nonzero selects T6031 G15C 26B123 single-ASC boot & runtime path
-     * (agxw_g15_boot.c / agxw_g15_job.c); zero keeps J813 G17 unchanged. */
+    /* 0 = J813 G17, 1 = T6031 G15C, 2 = T6030 G15S single-ASC boot & runtime
+     * path (agxw_g15_boot.c / agxw_g15_job.c). */
     uint32_t is_g15c;
-    uint32_t g15c_reserved;
+    /* Nonzero selects J313 T8103 G13G 26B131 (g14_v27_2) single-ASC boot &
+     * runtime path (agxw_g14_v27_2_boot.c / agxw_g14_v27_2_job.c). */
+    uint32_t is_g14_v27_2;
+    /* Nonzero selects T8152 (J804/J873) G18G dual-ASC ASCWrap-v8/Post-Office
+     * boot & runtime path (agxw_g18_boot.c / agxw_g18_job.c). */
+    uint32_t is_g18g;
+    uint32_t g18_26a428; /* 0 = 26B123 (macOS 27.2 default), 1 = 26A428 */
+    uint32_t g18_opp_count; /* 0 = keep default table; 1..16 = patch live ADT OPPs */
+    uint32_t g18_opp_freq_mhz[16];
+    uint32_t g18_opp_core_mv[16];
+    uint32_t g18_opp_sram_mv[16];
     struct agxw_g17_memory_region g15c_text;
     struct agxw_g17_memory_region g15c_shared_ro;
     /* Non-NULL selects J715 (T8132 G16G 25G83): the KMD's agx16 session
-     * behind agxw_g16_boot.c. Checked before is_g15c (which stays 0). */
+     * behind agxw_g16_boot.c. Checked before is_g15c, is_g14_v27_2, is_g18g
+     * and is_g16x, which all stay 0 with it (as do the fields below). */
     const struct agxw_g16_backend *g16;
+    /* Multi-GPU backend parameterization (default 0 preserves J813/J516c/J313/J804):
+     *   chip_id:      0 = legacy default for the selected backend (0x8103/0x6031/0x8142/0x8152)
+     *   chip_variant: T6050 variant byte (3='S', 4='C', 6='D'); 0 = auto from ID_VERSION
+     *   is_g16x:      nonzero selects T6040/T6041 M4 Pro/Max single-ASC merged-root + HAL200 DUAL
+     *   g17p_regs:    nonzero selects T8140 A18 Pro HAL200 register layout on dual-ASC agxw_agx3
+     *   m5_graph:     nonzero selects T6050 M5 Pro/Max/Ultra M5_GRAPH + host-port 0x4090/98 + KSM
+     *   board_j704:   nonzero selects J704 M5 MBP 14" 13-OPP board tuning on T8142 */
+    uint32_t chip_id;
+    uint32_t chip_variant;
+    uint32_t is_g16x;
+    uint32_t g17p_regs;
+    uint32_t m5_graph;
+    uint32_t board_j704;
+    /* Nonzero selects macOS 27.3 (26C60/26C62, RTKit-3514.60.8+) firmware InitData
+     * ABI (bumped ROOT ver_info + 4-byte forced-idle timeout slot in HwDataA).
+     * Auto-detected from g15c_text +0x200 header on single-ASC chips and from
+     * DATA segment sizes on G17G/G17P/G18G. */
+    uint32_t fw_v27_3;
 };
+
+/* Detect macOS 27.3 (26C60/26C62, RTKit 3514.60.x or newer) from the +0x200
+ * image-info header in any Apple AGX firmware __TEXT carveout. Returns 1 for
+ * 27.3+, 0 otherwise. WDK-free and strict-alignment safe. */
+static inline uint32_t agxw_g17_fw_text_is_v27_3(const uint8_t *text, uint64_t size)
+{
+    uint32_t magic, ver, rtk_off;
+    uint64_t max_scan, i;
+
+    if (text == NULL || size < 0x210u)
+        return 0u;
+    magic = (uint32_t)text[0x204] | ((uint32_t)text[0x205] << 8) |
+            ((uint32_t)text[0x206] << 16) | ((uint32_t)text[0x207] << 24);
+    ver = (uint32_t)text[0x208] | ((uint32_t)text[0x209] << 8) |
+          ((uint32_t)text[0x20a] << 16) | ((uint32_t)text[0x20b] << 24);
+    rtk_off = (uint32_t)text[0x20c] | ((uint32_t)text[0x20d] << 8) |
+              ((uint32_t)text[0x20e] << 16) | ((uint32_t)text[0x20f] << 24);
+    if (magic != UINT32_C(0x64697575) || ver != 5u || (uint64_t)rtk_off >= size)
+        return 0u;
+
+    max_scan = size - (uint64_t)rtk_off;
+    if (max_scan > 128u)
+        max_scan = 128u;
+    for (i = 0u; i + 7u < max_scan && text[rtk_off + i] != 0u; i++) {
+        if (text[rtk_off + i] == (uint8_t)'-' &&
+            text[rtk_off + i + 1u] == (uint8_t)'3' &&
+            text[rtk_off + i + 2u] == (uint8_t)'5' &&
+            text[rtk_off + i + 3u] == (uint8_t)'1' &&
+            text[rtk_off + i + 4u] == (uint8_t)'4' &&
+            text[rtk_off + i + 5u] == (uint8_t)'.') {
+            uint32_t minor = 0u;
+            uint64_t j = i + 6u;
+            if (j >= max_scan || text[rtk_off + j] < (uint8_t)'0' ||
+                text[rtk_off + j] > (uint8_t)'9')
+                return 0u;
+            while (j < max_scan && text[rtk_off + j] >= (uint8_t)'0' &&
+                   text[rtk_off + j] <= (uint8_t)'9') {
+                minor = minor * 10u + (uint32_t)(text[rtk_off + j] - (uint8_t)'0');
+                j++;
+            }
+            return minor >= 60u ? 1u : 0u;
+        }
+    }
+    return 0u;
+}
 
 /* Waits measured in time (stage B, waits design 1a-1j). Deadlines are read on
  * ops.counter from each wait's own origin; the iteration backstop (100 times
@@ -481,6 +577,77 @@ struct agxw_g17_report_log {
     struct agxw_g17_report_entry channel1[AGXW_G17_REPORT_LOG_CHANNEL1];
 };
 
+/* The firmware's record of a halt. */
+struct agxw_g17_recovery_halt {
+    uint32_t reason;       /* 0: a queue made no progress in time */
+    uint32_t slots_walked;
+    uint32_t slot_word;
+    uint32_t reserved;
+    uint64_t detail;
+    uint64_t slot_mask;
+};
+
+/* What the firmware's in-place GPU recovery did (agxw_g17_boot_recover). */
+struct agxw_g17_recovery {
+    uint32_t pending;     /* a halt was reported and not answered yet */
+    uint32_t answering;   /* agxw_g17_boot_recover is at it */
+    uint32_t report_owed; /* the last halt was answered before its report came */
+    uint32_t halts;       /* halts answered */
+    uint32_t completed;
+    uint32_t failed;
+    int32_t last_error;
+    uint32_t reserved;
+    /* Halts can follow from the one before: the first one names the cause. */
+    struct agxw_g17_recovery_halt first, last;
+    uint64_t generation;
+    uint32_t phase_first; /* the phase word the last recovery found */
+    uint32_t phase_last;  /* and the last one it read */
+    uint32_t halt_us;
+    uint32_t reset_us;
+};
+
+/* One halt the host answered, or one wait it gave up on without a halt. The boot
+ * fills what the firmware and the registers say, the job what it had in flight,
+ * the platform whose address space it was (diagnosis only). */
+#define AGXW_G17_RECOVERY_LOG_MAGIC UINT32_C(0x48373147) /* 'G17H' */
+#define AGXW_G17_RECOVERY_LOG_VERSION 1u
+#define AGXW_G17_RECOVERY_LOG_FIRST 4u /* kept; the events after them rotate */
+#define AGXW_G17_RECOVERY_LOG_EVENTS 12u
+#define AGXW_G17_RECOVERY_UNKNOWN UINT32_C(0xffffffff)
+#define AGXW_G17_RECOVERY_EVENT_HALT 0u
+#define AGXW_G17_RECOVERY_EVENT_NO_HALT 1u
+
+struct agxw_g17_recovery_event {
+    uint64_t counter;       /* when the host took it */
+    uint64_t generation;    /* the firmware's count of resets */
+    uint64_t fault_info;    /* SGX +0xd8c0: 0 is no fault, or the GPU was off */
+    uint64_t fault_address; /* SGX +0xd8c8, in units of 64 bytes */
+    struct agxw_g17_recovery_halt halt;
+    uint32_t ordinal;       /* from 1 */
+    uint32_t kind;          /* AGXW_G17_RECOVERY_EVENT_* */
+    uint32_t blamed;        /* the queue its report names, or UNKNOWN */
+    int32_t status;         /* of the handshake */
+    uint32_t halt_us, reset_us;
+    uint32_t pstate;        /* the GPU's always-on performance state word */
+    uint32_t draws, computes; /* in flight */
+    uint32_t newest[2];     /* newest generation published: draw, compute */
+    uint32_t pid;           /* of the address space's owner */
+    uint64_t list[2][2];    /* the schedulers' job lists: head and tail */
+    uint64_t root;          /* of the address space the queues ran in */
+    uint64_t walk[3];       /* its entries for the address, top down; ~0: no such table */
+};
+_Static_assert(sizeof(struct agxw_g17_recovery_event) == 176, "AgxwG17RecoveryLog layout");
+
+struct agxw_g17_recovery_log {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t count;     /* events seen */
+    uint32_t reported;  /* the queue the last report named */
+    uint32_t reserved;
+    struct agxw_g17_recovery_event events[AGXW_G17_RECOVERY_LOG_EVENTS];
+};
+
 struct agxw_g17_boot {
     struct agxw_g17_boot_ops ops;
     struct agxw_g17_boot_config config;
@@ -514,6 +681,10 @@ struct agxw_g17_boot {
      * then on no register, mailbox or TLB access reaches the hardware; each
      * one refused is counted. The last stop readback, per role. */
     uint8_t powered_off;
+    /* Set when the GPU was cleanly halted and powered off for S4/Fast Startup
+     * suspend (not a permanent fail-stop). agxw_g17_boot_power_lost() treats
+     * this as AGXW_G17_POWER_LOST_DOMAIN so D0 resume cold-restarts the GPU. */
+    uint8_t suspended_off;
     uint32_t refused_after_off;
     uint32_t stop_last[AGXW_G17_ROLES][2]; /* CPU_CONTROL, CPU_STATUS */
     /* Set by the admit (COUNTER-RATE-FAILURES.md); 0 before it, and every wait
@@ -523,6 +694,11 @@ struct agxw_g17_boot {
     struct agxw_g17_waits_record waits; /* AgxwWaits */
     uint32_t wait_polls;                /* the current wait's failed condition tests */
     uint32_t current_effort;            /* last RegionC + 0xe4 host effort (0..0x10000) */
+    uint32_t default_max_power_mw;      /* RegionC default max power cap (mW) */
+    uint32_t default_pstate_cap_a;      /* RegionC default P-state cap A (x100) */
+    uint32_t default_pstate_cap_c;      /* RegionC default P-state cap C (x100) */
+    uint32_t current_max_power_mw;      /* active thermal power cap (mW) */
+    uint32_t current_pstate_cap;        /* active thermal P-state cap (x100) */
     uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
     uint32_t tvb_grow_replies;          /* DeviceControlOp::TvbGrowReply (0x08) sent */
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
@@ -530,9 +706,20 @@ struct agxw_g17_boot {
     void *g15;
     /* The KMD's J715 agx16 session (config.g16 != NULL), owned by the KMD. */
     void *g16;
+    /* Opaque J313 T8103 G13G 26B131 (g14_v27_2) boot/runtime state (allocated
+     * by agxw_g14_v27_2_boot_run when config.is_g14_v27_2 != 0). */
+    void *g14;
+    /* Opaque T8152 G18G boot/runtime state (allocated by agxw_g18_boot_run
+     * when config.is_g18g != 0). */
+    void *g18;
+    /* Opaque T6040/T6041 M4 Pro/Max single-ASC merged-root HAL200 DUAL state
+     * (allocated by agxw_g16x_boot_run when config.is_g16x != 0). */
+    void *g16x;
     /* Firmware profile chosen by the admit from the DATA sizes:
      * AGXW_G17_PROFILE_25G76 or AGXW_G17_PROFILE_26B123. */
     uint32_t profile;
+    struct agxw_g17_recovery recovery;
+    struct agxw_g17_recovery_log recovery_log;
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items
@@ -596,6 +783,24 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *boot, struct agxw_g17_stopped
 int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
 
+/* After a wake that may have cut the GPU's power (hibernation): whether this
+ * running session is gone, read from what a cold boot leaves behind. The
+ * caller holds every runtime user out. Never writes; reads no register of an
+ * unpowered block. Answers AGXW_G17_POWER_KEPT for a session that is not
+ * running, and for the firmware families with a boot of their own. */
+#define AGXW_G17_POWER_KEPT 0u
+#define AGXW_G17_POWER_LOST_HANDOFF 1u /* the handoff page is not this session's */
+#define AGXW_G17_POWER_LOST_ROOT 2u    /* nor is the kernel's TTBAT slot */
+#define AGXW_G17_POWER_LOST_DOMAIN 3u  /* GFX is not powered */
+#define AGXW_G17_POWER_LOST_CPU 4u     /* GFX is powered, a coprocessor was never started */
+uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *boot);
+/* The complete startup again, only after agxw_g17_boot_power_lost() says so
+ * (refused otherwise). Everything the old session owned is forgotten: no
+ * firmware holds it, so its memory may be used again for the new one. The
+ * contract is agxw_g17_boot_run's. */
+int agxw_g17_boot_run_cold(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
+                           const struct agxw_g17_boot_config *config);
+
 /* Caller has closed producers, proved all queue owners retired, and drained
  * service callbacks. Stops both ASCs with bounded readback; retains every
  * firmware-visible mapping. This is not permission to free DMA memory. */
@@ -625,9 +830,34 @@ int agxw_g17_boot_gpu_off(struct agxw_g17_boot *boot, struct agxw_g17_gpu_off_re
 
 /* Send `payload` on the control endpoint (0x21) of `role`. */
 int agxw_g17_boot_send_control(struct agxw_g17_boot *boot, uint32_t role, uint64_t payload);
+/* M5 Pro/Max/Ultra (M5_GRAPH, T6050) SGX KSM host-port (0x4090/0x4098)
+ * queue configuration and kick-advance helpers (Linux g17/fw/m5/queue.rs
+ * HardwareSubmission + regs.rs submit_m5_work_with_gating). No-op on
+ * common26 / J813 / J700 boards. */
+int agxw_g17_boot_m5_host_port_render(struct agxw_g17_boot *boot, uint8_t frag_qid,
+                                      uint64_t frag_va, uint8_t ta_qid, uint64_t ta_va,
+                                      uint8_t priority, int configured);
+int agxw_g17_boot_m5_host_port_compute(struct agxw_g17_boot *boot, uint8_t qid, uint64_t va,
+                                       uint8_t priority, int configure);
+int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *boot, uint8_t qid);
 /* One bounded polling step: service both mailboxes, drain report rings
  * (accumulating `signalled`), fail on a recovery report or crash. */
 int agxw_g17_boot_poll(struct agxw_g17_boot *boot);
+/* The firmware halts the GPU itself when a queue makes no progress. On the
+ * profiles where that can be answered agxw_g17_boot_poll returns
+ * AGXW_G17_BOOT_ERR_REPORT, without failing the boot, until
+ * agxw_g17_boot_recover (PASSIVE_LEVEL, about a second at most) answered it:
+ *   0         the GPU is reset, every queue goes on after its recovery target
+ *   ERR_BUSY  nothing is halted (or this profile has no recovery): untouched
+ *   other     the handshake did not finish: the caller faults the boot
+ * `on_halted` runs while the GPU stands still; it publishes the targets. */
+int agxw_g17_boot_recoverable(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_recovery_pending(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_recover(struct agxw_g17_boot *boot, void (*on_halted)(void *ctx), void *ctx);
+/* The log's newest event, NULL before the first; and one more for a wait that
+ * ended without a halt. A new event overwrites the oldest rotating one. */
+struct agxw_g17_recovery_event *agxw_g17_boot_recovery_event(struct agxw_g17_boot *boot);
+void agxw_g17_boot_recovery_no_halt(struct agxw_g17_boot *boot);
 /* Non-zero if any GFX/GFX1 report or trace ring still has consumer != producer
  * (e.g., after drain_reports hit REPORT_LIMIT = 128). */
 int agxw_g17_boot_reports_pending(struct agxw_g17_boot *boot);
@@ -901,7 +1131,32 @@ enum agxw_g17_ddi_reason {
      * (each saturating); detail = count << 32 | the process id [31:0] (0
      * for a request of no process). The adapter keeps the last one's
      * process id and ordinal (AGXW_PAGING_EVIDENCE_TWINS). */
-    AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED = 52
+    AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED = 52,
+    /* SUBMIT / JOB_SUBMIT / SERVICE: a failure attributable to one device VM
+     * was confined to it (AgxwLegacyGlobalLose=0, the default) instead of
+     * losing the adapter: the VM is broken (every later submit of it is
+     * refused, so dxgkrnl puts that device in error), the shared job and
+     * every other VM go on. Journalled once per VM; status = the failure,
+     * where = vm | ctx << 8 | site << 16 (enum agxw_g17r_contain_site in
+     * AppleAgxWddmUnifiedRender.c), detail = contained count << 32 | fence. */
+    AGXW_G17_REASON_CONTAINED = 53,
+    /* SERVICE: the GPU had lost its power while suspended (hibernation) and
+     * its firmware was started again; status = the result, where = what showed
+     * the loss (AGXW_G17_POWER_LOST_*), detail = microseconds. */
+    AGXW_G17_REASON_COLD_RESTART = 54,
+    /* 55 is kept free for the restart after a SoC sleep. */
+    /* SERVICE: AppleDisplay refused to unmap a destroyed surface, which keeps
+     * its memory; status = the refusal, where = surfaces left, detail = the
+     * display's surface handle. */
+    AGXW_G17_REASON_SURFACE_KEPT = 56,
+    /* JOB_SUBMIT: the first job after a COLD_RESTART; where = the PMP
+     * handshake was done | (busy level sent << 1) | (fragment work << 2),
+     * detail = microseconds since the restart. */
+    AGXW_G17_REASON_COLD_FIRST_JOB = 57,
+    /* SERVICE: the PMP answered the GPU handshake after a COLD_RESTART;
+     * status = the call, where = its result, detail = microseconds since the
+     * restart. */
+    AGXW_G17_REASON_COLD_PMP = 58
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {
@@ -1074,6 +1329,8 @@ uint32_t agxw_g17_counters(const struct agxw_g17_boot *boot, uint32_t out[6]);
  * full M5 boost (P12, 1578 MHz) during active work; writing 0 returns to idle. */
 #define AGXW_G17_EFFORT_MAX UINT32_C(0x10000)
 int agxw_g17_boot_set_effort(struct agxw_g17_boot *boot, uint32_t effort);
+int agxw_g17_boot_set_pstate_cap(struct agxw_g17_boot *boot, uint32_t cap_x100,
+                                 uint32_t power_cap_mw);
 
 /* Live 25G76 HwDataA telemetry read from shared object 3 (read-only). */
 struct agxw_g17_perf_snapshot {

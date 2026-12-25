@@ -73,7 +73,7 @@ static int core_valid(const struct ntasi_dart_wireless_core *core)
 
 static int bitmap_get(const uint8_t *bitmap, size_t page)
 {
-    return (bitmap[page / 8u] >> (page % 8u)) & 1u;
+    return (int)(((unsigned)bitmap[page / 8u] >> (page % 8u)) & 1u);
 }
 
 static void bitmap_set(uint8_t *bitmap, size_t page, int value)

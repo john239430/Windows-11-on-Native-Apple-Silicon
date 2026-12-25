@@ -4,6 +4,7 @@
 #include <string.h>
 
 const struct ntasi_agx_ver ntasi_agx_ver_g13 = {13, false, 12, 3};
+const struct ntasi_agx_ver ntasi_agx_ver_g13_13_5 = {13, false, 13, 5};
 const struct ntasi_agx_ver ntasi_agx_ver_g14_pre13_2 = {14, false, 13, 0};
 const struct ntasi_agx_ver ntasi_agx_ver_g14_13_2 = {14, false, 13, 2};
 const struct ntasi_agx_ver ntasi_agx_ver_g14x = {14, true, 13, 5};
@@ -544,7 +545,8 @@ int ntasi_agx_pack_barrier(const struct ntasi_agx_ver *v, uint64_t stamp_dva, ui
     if (v == NULL || buf == NULL || len == NULL)
         return NTASI_AGX_ERR_ARGUMENT;
 
-    need = is_g14x_or_later(v) ? 0x40u : 0x20u;
+    need = (is_g14x_or_later(v) ||
+            (v->gen == 13 && fw_ge(v, 13, 5))) ? 0x40u : 0x20u;
     if (*len < need) {
         *len = need;
         return NTASI_AGX_ERR_RANGE;
@@ -562,7 +564,8 @@ int ntasi_agx_pack_barrier(const struct ntasi_agx_ver *v, uint64_t stamp_dva, ui
      * (fw/workqueue.rs:41-42, "G14X addition"). On older parts the struct ends
      * at 0x20 and this word is not part of the command at all, so writing it
      * would corrupt whatever follows. +0x24..+0x40 stay zero pad. */
-    if (is_g14x_or_later(v))
+    if (is_g14x_or_later(v) ||
+        (v->gen == 13 && fw_ge(v, 13, 5)))
         put_u32le(buf + 0x20, internal_barrier_type);
 
     *len = need;

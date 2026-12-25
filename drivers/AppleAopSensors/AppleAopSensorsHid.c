@@ -512,7 +512,7 @@ static void DwEmitTempSensor(AOP_DESC_WRITER *w)
     DwEmitByte(w, 0xC0);
 }
 
-size_t AppleAopSensorsBuildHidDescriptor(uint8_t *OutBuf, size_t Capacity)
+size_t AppleAopSensorsBuildHidDescriptorEx(uint8_t *OutBuf, size_t Capacity, int IncludeMotionSensors)
 {
     AOP_DESC_WRITER w;
     static const uint8_t appHeader[] = {
@@ -531,14 +531,21 @@ size_t AppleAopSensorsBuildHidDescriptor(uint8_t *OutBuf, size_t Capacity)
 
     DwEmit(&w, appHeader, sizeof(appHeader));
     DwEmitHingeSensor(&w);
-    DwEmitAccelSensor(&w);
-    DwEmitGyroSensor(&w);
-    DwEmitOrientSensor(&w);
+    if (IncludeMotionSensors != 0) {
+        DwEmitAccelSensor(&w);
+        DwEmitGyroSensor(&w);
+        DwEmitOrientSensor(&w);
+    }
     DwEmitAlsSensor(&w);
     DwEmitTempSensor(&w);
     DwEmitByte(&w, 0xC0); /* END_COLLECTION (Application) */
 
     return w.Overflow ? 0 : w.Len;
+}
+
+size_t AppleAopSensorsBuildHidDescriptor(uint8_t *OutBuf, size_t Capacity)
+{
+    return AppleAopSensorsBuildHidDescriptorEx(OutBuf, Capacity, 1);
 }
 
 void AppleAopSensorsFillUtf16(uint16_t *Dst, size_t DstChars, const char *Ascii)

@@ -145,6 +145,25 @@ static void test_mcache_scales_with_die_count(void)
           "T6021 keeps the 0x28e478000 temp sensor block");
 
     memset(e, 0, sizeof(e));
+    check(ntasi_agx_iomap_build(0x6000u, J414S_FW_MAJOR, J414S_FW_MINOR, e,
+                                NTASI_AGX_IOMAP_MAX_ENTRIES,
+                                &count) == NTASI_AGX_IOMAP_OK,
+          "T6000 builds");
+    check(e[7].phys_addr == 0x28e488000ull && e[7].readwrite == 0 && e[7].present,
+          "slot 7 AnalogTempSensorControllerRegs (T6000) uses 0x28e488000");
+    check(e[11].size == 4u * 0xd8000u && e[11].bank_count == 4u,
+          "T6000 MCache spans 4 physical banks");
+    check(!e[15].present, "T6000 omits die-1 NIA idle block");
+
+    memset(e, 0, sizeof(e));
+    check(ntasi_agx_iomap_build(0x6001u, J414S_FW_MAJOR, J414S_FW_MINOR, e,
+                                NTASI_AGX_IOMAP_MAX_ENTRIES,
+                                &count) == NTASI_AGX_IOMAP_OK,
+          "T6001 builds");
+    check(e[7].phys_addr == 0x28e494000ull,
+          "T6001 keeps 0x28e494000 temp sensor block");
+
+    memset(e, 0, sizeof(e));
     check(ntasi_agx_iomap_build(0x6022u, J414S_FW_MAJOR, J414S_FW_MINOR, e,
                                 NTASI_AGX_IOMAP_MAX_ENTRIES,
                                 &count) == NTASI_AGX_IOMAP_OK,
@@ -189,8 +208,14 @@ static void test_fails_closed(void)
 
     check(ntasi_agx_iomap_build(0x6000u, 13u, 5u, e,
                                 NTASI_AGX_IOMAP_MAX_ENTRIES, &count) ==
-              NTASI_AGX_IOMAP_ERR_CHIP,
-          "T6000 rejected -- different table");
+              NTASI_AGX_IOMAP_OK &&
+              count == 0x19u,
+          "T6000 uses the T600x table at V13.5's 0x19 entries");
+    check(e[7].present && e[7].phys_addr == 0x28e488000ull &&
+              e[11].bank_count == 4u &&
+              e[11].size == 4u * 0xd8000u &&
+              !e[15].present,
+          "T6000 ATS/MCache topology and single-die NIA slot");
 
     /* Firmware outside the verified matrix. */
     check(ntasi_agx_iomap_build(J414S_CHIP, 14u, 0u, e,

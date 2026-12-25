@@ -15,10 +15,10 @@ PACKAGE_CDF = REPO / "drivers/AicHal/HalExtAppleInterruptController.cdf"
 PACKAGE_ACTION = REPO / "integration/hardware/m2-pro/ans-nvme/make-aic-hal-catalog.cmd"
 
 CANDIDATE_SHA = (
-    "dde98eab33f81acdecaabe0be9a5a1ebdbf99b28e0ca5784fe43908f96b23655"
+    "0881a475fa0ed3bd74166ba63f479dcbc0f7c702563bbea688ef8cbbd0bb5083"
 )
 EXPECTED_CURRENT_SHA = (
-    "1076071606d5d78cca4f59ed3f61e0b3ca3dd8109e41de3ee51ef741761c8dc3"
+    "dde98eab33f81acdecaabe0be9a5a1ebdbf99b28e0ca5784fe43908f96b23655"
 )
 BASELINE_SHA = (
     "1f4ff36aa2594b01f95ba127ab4b6d5d0d261e7bbe83233f5f38a242bedd4d35"
@@ -27,10 +27,10 @@ READGATE_SHA = (
     "0d8d978010c6d66260c1b464975e902781082c15146468a30bf3736ba620f73f"
 )
 PACKAGE_INF_SHA = (
-    "2c728344de4814a7cf6067fc940606b1863969cdeafe3f406cd5e83f87c78696"
+    "6a6f17c60aecde1788bb676b1984145149a694ffec450e83e892239d9d43cbdf"
 )
 PACKAGE_CAT_SHA = (
-    "e57c0c5d22020139354a13cea739dd139d733469f77b23eb13681ea7246d2304"
+    "2aa4668fda5710ee1a530a568b4d3cef39b1d0af7c9d42c8c88a6d0fe0d618ea"
 )
 
 
@@ -125,9 +125,17 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
         self.assertNotIn("cmd.exe /k", lowered)
         self.assertIn("AURORA_AIC_CANDIDATE_NO_BCD_CHANGES", self.action)
 
-    def test_winpe_loads_only_nvme_for_offline_access(self):
+    def test_winpe_loads_nvme_and_only_optionally_serial_for_offline_access(self):
         self.assertIn('drvload.exe "%STAGE%package\\AppleNvme.inf"', self.action)
-        self.assertNotIn("AppleSerial", self.action)
+        # AppleSerial is a best-effort recovery aid for the read gate: it is
+        # loaded only when staged, its result is emitted, and it is never a
+        # gate for storage or target-identity work.
+        self.assertIn('if exist "%STAGE%serial\\AppleSerial.inf"', self.action)
+        self.assertIn('set "SERIAL_RESULT=!ERRORLEVEL!"', self.action)
+        self.assertIn(
+            "AURORA_AIC_CANDIDATE_SERIAL result=!SERIAL_RESULT!", self.action
+        )
+        self.assertNotIn("goto abort_serial", self.action)
         self.assertIn("aurora-readgate.exe\" --locate-windows", self.action)
 
     def test_external_commands_are_checked_before_any_later_command(self):
@@ -138,8 +146,18 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
                 'certutil.exe -addstore -f TrustedPublisher',
                 'if errorlevel 1 goto abort_cert_publisher',
             ),
-            ('drvload.exe ', 'if errorlevel 1 goto abort_nvme'),
-            ('aurora-readgate.exe\" --locate-windows', 'if errorlevel 1 goto abort_gate'),
+            (
+                'drvload.exe "%STAGE%package\\AppleNvme.inf"',
+                'if errorlevel 1 goto abort_nvme',
+            ),
+            (
+                'aurora-readgate.exe" --locate-windows',
+                'if errorlevel 1 goto survey_fallback',
+            ),
+            (
+                'aurora-readgate.exe" --survey',
+                'if errorlevel 1 goto abort_survey',
+            ),
         )
         for command, guard in checkpoints:
             start = self.action.index(command)
@@ -207,8 +225,13 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
     def test_nvme_and_read_gate_failures_print_their_exact_evidence(self):
         self.assertIn("goto abort_nvme", self.action)
         self.assertIn('type "%OUT%\\drvload-nvme.txt"', self.action)
-        self.assertIn("goto abort_gate", self.action)
+        # A locate-windows miss falls back to the read-only survey; gate.txt
+        # is printed on both paths and a survey failure aborts with its own
+        # evidence.
+        self.assertIn("goto survey_fallback", self.action)
+        self.assertIn("goto abort_survey", self.action)
         self.assertIn('type "%OUT%\\gate.txt"', self.action)
+        self.assertIn('type "%OUT%\\survey.txt"', self.action)
 
     def test_candidate_state_still_services_the_authoritative_package(self):
         preimage = self.action.index('set "TARGET_STATE=preimage"')

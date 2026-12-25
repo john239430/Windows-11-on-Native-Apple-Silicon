@@ -31,6 +31,24 @@ static void test_descriptor(void)
     check(d[8] == 0x05 && d[9] == 0x07, "USAGE_PAGE Keyboard/Keypad");
     check(d[10] == 0x19 && d[11] == 0xE0, "USAGE_MINIMUM Left Control");
     check(d[12] == 0x29 && d[13] == 0xE7, "USAGE_MAXIMUM Right GUI");
+    check(d[40] == 0xC0, "keyboard collection ends at byte 40");
+
+    /* Generic Desktop / System Control collection with report id 2: three
+     * one-bit usages System Power Down..System Wake Up, then 5 pad bits. */
+    check(d[41] == 0x05 && d[42] == 0x01, "USAGE_PAGE Generic Desktop (2)");
+    check(d[43] == 0x09 && d[44] == 0x80, "USAGE System Control");
+    check(d[45] == 0xA1 && d[46] == 0x01, "COLLECTION Application (2)");
+    check(d[47] == 0x85 && d[48] == NTASI_SMCBTN_HID_REPORT_ID_SYSTEM, "REPORT_ID 2");
+    check(d[49] == 0x19 && d[50] == 0x81, "USAGE_MINIMUM System Power Down");
+    check(d[51] == 0x29 && d[52] == 0x83, "USAGE_MAXIMUM System Wake Up");
+    check(d[57] == 0x75 && d[58] == 0x01, "REPORT_SIZE 1");
+    check(d[59] == 0x95 && d[60] == 0x03, "REPORT_COUNT 3");
+    check(d[61] == 0x81 && d[62] == 0x02, "INPUT Data,Var,Abs");
+    check(d[63] == 0x95 && d[64] == 0x05, "REPORT_COUNT 5 padding");
+    check(d[65] == 0x81 && d[66] == 0x01, "INPUT Cnst");
+    check(NTASI_SMCBTN_HID_SYS_POWER == 0x01u && NTASI_SMCBTN_HID_SYS_SLEEP == 0x02u &&
+              NTASI_SMCBTN_HID_SYS_WAKE == 0x04u,
+          "system bits follow usage order 0x81..0x83");
     check(d[len - 1] == 0xC0, "END_COLLECTION terminator");
 
     /* The copy-out API refuses to truncate. */
