@@ -8,6 +8,8 @@ M4 changes: [john239430/aura](https://github.com/john239430/aura/tree/m4-windows
 Bluetooth drivers are in [windows/](windows/README.md). The display-only and render-only GPU drivers
 are still in a companion tree, **not yet in this repository**. The table says where each piece lives.
 The same stack has test builds for the other M4 Macs: [targets/m4](../m4/README.md).
+Linux now runs on this Mac too, with almost everything Windows still lacks: see
+[what Aurora Silicon has for the M4](upstream-2026-12-24.md) (December 24, 2026).
 
 ## Status
 
@@ -81,7 +83,7 @@ flowchart LR
 | Phase | State |
 | :--- | :--- |
 | A · Boot | ✅ On 2026-12-11 the one-shot boot probe ([`agxw-j715-probe`](windows/drivers/agxw-j715-probe/README.md)) booted the M4's GPU firmware through `AppleAgxWddm` on the Air: power on, firmware READY, a context registered, the render objects allocated and one compute job retired, in 467 ms, with no GPU MMU fault (RTKit 12). The probe then fails its start on purpose, so the GPU stays with the everyday driver. |
-| B · Compute | 🟡 Built, not yet run on the Air. `AppleAgxWddm` starts on J715 as a WDDM 2.1 render-only adapter (`ROOT\AGXWJ715R`, start mode `G17R`), and its new G16G job backend ([`core/agxw_g16_job.c`](../../drivers/AppleAgxWddm/core/agxw_g16_job.c)) runs compute jobs from Windows' own page tables on the agx16 core, one at a time, polled. A D3DKMT test client ([`gpu/g16-compute-client`](../../gpu/g16-compute-client)) is ready for the first hardware run. |
+| B · Compute | 🟡 Built, not yet run on the Air. `AppleAgxWddm` starts on J715 as a WDDM 2.1 render-only adapter (`ROOT\AGXWJ715R`, start mode `G17R`), and its new G16G job backend ([`core/agxw_g16_job.c`](../../drivers/AppleAgxWddm/core/agxw_g16_job.c)) runs compute jobs from Windows' own page tables on the agx16 core, one at a time, polled. A D3DKMT test client ([`gpu/g16-compute-client`](../../gpu/g16-compute-client)) is ready for the first hardware run. On 2026-12-24 the port moved onto upstream Glass's 428 newer commits: J715 is now hardware profile 23 (upstream took 3), and it builds with no warnings and passes all 38 host test suites. |
 | C · Render | ❌ |
 | D · Display | ❌ |
 | E · Mesa UMDs | ❌ (Glass's Mesa already treats G16G as a native AGX3 chip) |
