@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Net
 ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %Prov%
-DriverVer   = 12/07/2026,1.0.0.23
+DriverVer   = 12/25/2026,1.0.0.24
 CatalogFile = bcm4388wcx.cat
 PnpLockdown = 1
 

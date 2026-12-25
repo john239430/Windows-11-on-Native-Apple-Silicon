@@ -91,7 +91,11 @@
 
 #define N_CTRL_BUFS   16    /* 8 ioctl responses + 8 events */
 #define CTRL_BUF_SZ   8192
-#define N_RX_BUFS     256
+/* RX buffers: as many are posted as the firmware's max_rxbufpost allows (255 when it gives none, as brcmfmac), up to
+ * this; 1.0.0.24 raised it from 256. Upstream Glass PR #84 raised its pool to 1024 the same way: it posts
+ * min(max_rxbufpost, 1024), never more than the firmware allows. 2 MiB of the 8 MiB DMA window; their packet ids
+ * (PKTID_RX + k) stay below PKTID_TX. */
+#define N_RX_BUFS     1024
 #define N_TX_BUFS     256
 #define PKT_BUF_SZ    2048
 #define FLOW_ITEMS    512
@@ -99,6 +103,7 @@
 #define PKTID_CTRL    0x0000
 #define PKTID_RX      0x1000
 #define PKTID_TX      0x2000
+C_ASSERT(N_RX_BUFS <= PKTID_TX - PKTID_RX);
 
 /* fwil */
 #define C_GET_VERSION   1
@@ -111,8 +116,11 @@
 #define C_DISASSOC      52
 #define C_SET_PM        86
 #define C_SET_AP        118
+#define C_SET_SCB_AUTHORIZE 121 /* the peer's 6-byte address: its station entry (SCB) is 802.1X-authorized */
 #define C_GET_RSSI      127
 #define C_SET_WSEC      134
+#define C_GET_FAKEFRAG  218
+#define C_SET_FAKEFRAG  219     /* frame bursting (brcmfmac: "frameburst mode") */
 #define C_GET_VAR       262
 #define C_SET_VAR       263
 #define C_SET_WSEC_PMK  268
@@ -211,6 +219,8 @@ struct _WL_DEV {
     ULONG LogLen;
     volatile LONG LogSeq; /* lines logged so far */
     BOOLEAN NoFileLog;    /* no copy to E:\wl-log.txt (set while the device stops: no file I/O at shutdown) */
+    /* WlStats in the service key: RX done, TX posted, TX done, TX refused (no slot), firmware events, RX frames
+     * dropped with the staging FIFO full (wl_wificx.c), device mailbox messages, unused */
     LONG Stats[8];
 };
 

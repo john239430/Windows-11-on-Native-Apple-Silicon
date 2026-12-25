@@ -945,6 +945,7 @@ static NTSTATUS SetupBuffers(PWL_DEV d)
     d->Flow.RIdx = d->FlowIdR;
     for (ULONG k = 0; k < N_CTRL_BUFS; k++)
         PostCtrlBuf(d, k);
+    /* never more than the firmware's max_rxbufpost (brcmfmac: 255 when the firmware gives none) */
     ULONG n = min(N_RX_BUFS, d->MaxRxBufPost ? d->MaxRxBufPost : 255);
     n = min(n, (ULONG)d->Ring[RING_RXPOST].Depth - 1);
     for (ULONG k = 0; k < n; k++)
@@ -952,8 +953,8 @@ static NTSTATUS SetupBuffers(PWL_DEV d)
     DMA_BARRIER();
     IdxWr(d, d->Ring[RING_RXPOST].WIdx, d->Ring[RING_RXPOST].W);
     Bell(d);
-    WlLog(d, "DMA window: %u KiB of %u KiB used; %u RX buffers posted", d->DmaNext >> 10, (ULONG)(d->DmaLen >> 10),
-          d->RxPosted);
+    WlLog(d, "DMA window: %u KiB of %u KiB used; %u RX buffers posted (driver %u, firmware max_rxbufpost %u)",
+          d->DmaNext >> 10, (ULONG)(d->DmaLen >> 10), d->RxPosted, (ULONG)N_RX_BUFS, d->MaxRxBufPost);
     return STATUS_SUCCESS;
 }
 

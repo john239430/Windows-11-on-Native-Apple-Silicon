@@ -39,7 +39,9 @@ typedef struct _RXF {
     USHORT Len;
     UCHAR Data[1600];
 } RXF;
-#define RXFIFO 128
+/* Frames between the completion ring (DPC) and NetAdapterCx (RxAdvance). One DPC can complete as many frames as there
+ * are RX buffers posted, so it holds that many (128 before 1.0.0.24); a full FIFO drops the frame (Stats[5]). */
+#define RXFIFO N_RX_BUFS
 
 typedef struct _WCX {
     WL_DEV Dev;
@@ -195,8 +197,8 @@ static VOID LogStats(PWCX c, PCSTR why)
         return;
     RtlCopyMemory(c->StatsAt, now, sizeof(now));
     WlLog(&c->Dev, "datapath %s: %ld frames to Windows (%ld EAPOL), %ld from Windows (%ld EAPOL, %ld not data, %ld held), "
-                   "rx dropped %ld, flowring %s", why[0] == '.' ? "now" : why, c->RxToOs, c->EapolRx, c->TxSeen, c->EapolTx,
-          c->TxBad, c->EapolHeld, c->RxBad, c->Dev.FlowUp ? "up" : "down");
+                   "rx dropped %ld + %ld FIFO full, flowring %s", why[0] == '.' ? "now" : why, c->RxToOs, c->EapolRx,
+          c->TxSeen, c->EapolTx, c->TxBad, c->EapolHeld, c->RxBad, c->Dev.Stats[5], c->Dev.FlowUp ? "up" : "down");
 }
 
 /* PASSIVE: copy the log to the registry if lines were added (the worker calls this; PollCb queues it every 3 s). */
@@ -230,6 +232,8 @@ static VOID OnRx(PWL_DEV d, PUCHAR frame, ULONG len)
         c->Rx[c->RxHead].Len = (USHORT)len;
         RtlCopyMemory(c->Rx[c->RxHead].Data, frame, len);
         c->RxHead = nh;
+    } else {
+        InterlockedIncrement(&d->Stats[5]); /* NetAdapterCx has not taken the earlier frames yet: dropped */
     }
     KeReleaseSpinLockFromDpcLevel(&c->RxLock);
 }
@@ -459,9 +463,8 @@ static ULONG EthTo80211(PWCX c, const UCHAR *e, ULONG len, PUCHAR out, ULONG cap
          * authenticator is the AP: wpa_supplicant takes EAPOL from any source and answers the BSSID; Windows
          * ignored M1 from an address it had not associated with. So it comes from the BSSID. */
         RtlCopyMemory(out + 16, c->ConnBssid, 6);
-        if (InterlockedIncrement(&c->EapolSaFixed) <= 2)
-            WlLog(&c->Dev, "EAPOL from %02x:%02x:%02x:%02x:%02x:%02x, not the BSSID: given to Windows as from the BSSID",
-                  e[6], e[7], e[8], e[9], e[10], e[11]);
+        if (InterlockedIncrement(&c->EapolSaFixed) <= 2) /* addresses are logged by their last byte only */
+            WlLog(&c->Dev, "EAPOL from xx:xx:xx:xx:xx:%02x, not the BSSID: given to Windows as from the BSSID", e[11]);
     }
     out[22] = out[23] = 0;                       /* sequence control */
     out[24] = type == 0x888e ? 7 : 0;            /* QoS control: TID (EAPOL at 7, as the sample's M1) */
@@ -512,14 +515,24 @@ static ULONG W80211ToEth(PUCHAR f, ULONG len)
     return 14 + body;
 }
 
+/* A byte of an 802.11 frame's addresses that the log leaves out (as "xx"): all but the last byte of Addr1-3 (at 4,
+ * 10, 16) and of Addr4 (at 24, when ToDS and FromDS are both set), so no full MAC address or BSSID is logged. */
+static BOOLEAN AddrByte(const UCHAR *f, ULONG len, ULONG i)
+{
+    if (i >= 4 && i < 22)
+        return (i - 4) % 6 != 5;
+    return i >= 24 && i < 29 && len >= 2 && (f[1] & 3) == 3;
+}
+
 static VOID LogHex(PWL_DEV d, PCSTR what, LONG n, const UCHAR *b, ULONG len)
 {
     CHAR hx[3 * 40 + 1];
     ULONG k = min(len, 40UL);
     for (ULONG i = 0; i < k; i++) {
         static const CHAR dg[] = "0123456789abcdef";
-        hx[3 * i] = dg[b[i] >> 4];
-        hx[3 * i + 1] = dg[b[i] & 15];
+        BOOLEAN x = AddrByte(b, len, i);
+        hx[3 * i] = x ? 'x' : dg[b[i] >> 4];
+        hx[3 * i + 1] = x ? 'x' : dg[b[i] & 15];
         hx[3 * i + 2] = ' ';
     }
     hx[k ? 3 * k - 1 : 0] = 0;
@@ -782,6 +795,87 @@ static VOID LoadFileBlob(PWCX c, PCSTR var, PCWSTR file, PCWSTR legacy)
     ZwClose(h);
 }
 
+/*
+ * Throughput (1.0.0.24, after upstream Glass PR #84 and f708366d; download 18.7 -> 354 Mbps on a J516c's BCM4388):
+ * A-MSDU, TX beamforming (brcmfmac sets "txbf" in brcmf_c_preinit_dcmds), a block-ack window of 64 frames or more,
+ * 20/40/80 MHz on 5 GHz and 20/40 MHz on 2.4 GHz ("bw_cap", brcmf_enable_bw40_2g, then "obss_coex" auto), frame
+ * bursting (BRCMF_C_SET_FAKEFRAG, which brcmf_config_dongle sets after C_UP). The firmware takes some settings only
+ * while the interface is down (BCME_NOTDOWN, -5: upstream sets bw_cap before C_UP for that reason) and some only while
+ * it is up, so they are sent before C_UP and again after it. Each is read first, and its answer is logged; a refusal is
+ * never fatal (the firmware keeps its own). raiseOnly: a value the firmware already has at v or above is kept, not set
+ * (the block-ack window: a firmware that allows a larger one, as HE does up to 256, is not cut back to 64).
+ */
+static VOID TuneVar(PWCX c, PCSTR when, PCSTR name, ULONG v, BOOLEAN raiseOnly)
+{
+    PWL_DEV d = &c->Dev;
+    ULONG was = 0;
+    NTSTATUS gs = WlIovarGet(d, name, &was, sizeof(was));
+    if (raiseOnly && NT_SUCCESS(gs) && was >= v) {
+        WlLog(d, "%s: %s kept %lu (%lu or more is not lowered)", when, name, was, v);
+        return;
+    }
+    LONG fe = 0;
+    NTSTATUS st = WlIovarSetErr(d, name, &v, sizeof(v), &fe);
+    if (NT_SUCCESS(gs))
+        WlLog(d, "%s: %s = %lu: %#x (firmware %ld); it was %lu", when, name, v, st, fe, was);
+    else
+        WlLog(d, "%s: %s = %lu: %#x (firmware %ld); unreadable (%#x)", when, name, v, st, fe, gs);
+}
+
+/* "bw_cap" {u32 band (1: 5 GHz, 2: 2.4 GHz), u32 widths (0x1 20, 0x3 +40, 0x7 +80, 0xf +160 MHz)}, read with the band
+ * as input. Widths are only added: a firmware that already allows 160 MHz keeps it. TRUE: this call raised them (the
+ * firmware took the set). */
+static BOOLEAN TuneBw(PWCX c, PCSTR when, ULONG band, ULONG want)
+{
+    PWL_DEV d = &c->Dev;
+    PCSTR b = band == 1 ? "5 GHz" : "2.4 GHz";
+    ULONG cur = band;
+    NTSTATUS gs = WlIovarGet(d, "bw_cap", &cur, sizeof(cur));
+    if (NT_SUCCESS(gs) && (cur & want) == want) {
+        WlLog(d, "%s: bw_cap %s is %#lx already", when, b, cur);
+        return FALSE;
+    }
+    ULONG set[2] = {band, NT_SUCCESS(gs) ? cur | want : want};
+    LONG fe = 0;
+    NTSTATUS st = WlIovarSetErr(d, "bw_cap", set, sizeof(set), &fe);
+    WlLog(d, "%s: bw_cap %s = %#lx: %#x (firmware %ld); it was %#lx (read %#x)", when, b, set[1], st, fe,
+          NT_SUCCESS(gs) ? cur : 0, gs);
+    return NT_SUCCESS(st);
+}
+
+/*
+ * obssDue: 20/40 MHz coexistence ("obss_coex" -1, BRCMF_OBSS_COEX_AUTO) is owed: a 2.4 GHz bw_cap raise succeeded and
+ * the firmware has not taken it yet. brcmfmac's brcmf_cfg80211_attach sets it right after brcmf_enable_bw40_2g raised
+ * 2.4 GHz to 40 MHz, so a 40 MHz link there falls back to 20 MHz next to 20 MHz neighbors (802.11n 20/40 BSS
+ * coexistence). Logged; a refusal before C_UP is tried again after it, and is never fatal.
+ */
+static VOID TuneThroughput(PWCX c, BOOLEAN up, PBOOLEAN obssDue)
+{
+    PWL_DEV d = &c->Dev;
+    PCSTR when = up ? "after C_UP" : "before C_UP";
+    TuneBw(c, when, 1, 0x7);
+    if (TuneBw(c, when, 2, 0x3))
+        *obssDue = TRUE;
+    if (*obssDue) {
+        LONG coex = -1, fe = 0;
+        NTSTATUS st = WlIovarSetErr(d, "obss_coex", &coex, sizeof(coex), &fe);
+        WlLog(d, "%s: obss_coex = -1 (auto, after the 2.4 GHz 40 MHz raise): %#x (firmware %ld)", when, st, fe);
+        if (NT_SUCCESS(st))
+            *obssDue = FALSE;
+    }
+    TuneVar(c, when, "amsdu", 1, FALSE);
+    TuneVar(c, when, "txbf", 1, FALSE);
+    TuneVar(c, when, "ampdu_ba_wsize", 64, TRUE);
+    if (up) {
+        ULONG was = 0, one = 1;
+        LONG ge = 0, fe = 0;
+        NTSTATUS gs = WlIoctl(d, C_GET_FAKEFRAG, &was, sizeof(was), FALSE, &ge);
+        NTSTATUS st = WlIoctl(d, C_SET_FAKEFRAG, &one, sizeof(one), TRUE, &fe);
+        WlLog(d, "%s: C_SET_FAKEFRAG (frame bursting) = 1: %#x (firmware %ld); it was %lu (read %#x, firmware %ld)", when,
+              st, fe, NT_SUCCESS(gs) ? was : 0, gs, ge);
+    }
+}
+
 static VOID FirmwareInit(PWCX c)
 {
     PWL_DEV d = &c->Dev;
@@ -830,12 +924,15 @@ static VOID FirmwareInit(PWCX c)
      * Windows decides when to roam. */
     WlIovarSetInt(d, "roam_off", 1);
     WlIoctlInt(d, C_SET_INFRA, 1);
+    BOOLEAN obssDue = FALSE;
+    TuneThroughput(c, FALSE, &obssDue);
     WlIoctlInt(d, C_UP, 1);
     WlIoctlInt(d, C_SET_PM, 0);
     WlIovarSetInt(d, "mpc", 0);
     WlIovarSetInt(d, "sup_wpa", 0); /* the host supplicant does the 4-way handshake */
     WlIovarSetInt(d, "allmulti", 1); /* every multicast frame up (IPv6 neighbor discovery, mDNS): Windows' multicast
                                       * list (WDI_SET_MULTICAST_LIST) is not programmed into the firmware */
+    TuneThroughput(c, TRUE, &obssDue);
     InterlockedExchange(&c->FwReady, 1);
 }
 
@@ -1125,6 +1222,35 @@ static WDI_PHY_TYPE PhyOf(const UCHAR *ie, ULONG len, UCHAR band)
            : band == WDI_BAND_ID_2400 ? WDI_PHY_TYPE_ERP : WDI_PHY_TYPE_OFDM;
 }
 
+/*
+ * Authorize the AP's station entry (SCB) and turn power save off again (1.0.0.24, upstream Glass PR #84): once the
+ * pairwise key is in (AddKeys), or on an open network once the association is up (FinishConnect). wpa_supplicant asks
+ * for the same when it opens the port, after its 4-way handshake or right after an open association
+ * (NL80211_STA_FLAG_AUTHORIZED, which brcmfmac's brcmf_cfg80211_change_station sends as BRCMF_C_SET_SCB_AUTHORIZE with
+ * the peer's address). Without it the BCM4388 firmware withholds A-MPDU block-ack both ways: upstream measured
+ * 18.7 Mbps download without, 354 Mbps with. `peer` is the address the pairwise key was set for (Windows'
+ * PeerMacAddress, else the BSSID joined; the BSSID joined on an open network); an all-zero one is not sent, as
+ * upstream. Neither call is fatal: the connection works as before if the firmware refuses. Addresses are logged by
+ * their last byte only.
+ */
+static VOID AuthorizePeer(PWCX c, const UCHAR *peer, PCSTR why)
+{
+    PWL_DEV d = &c->Dev;
+    UCHAR a[6];
+    ULONG pm = 0;
+    LONG fe = 0, pfe = 0;
+    RtlCopyMemory(a, peer, 6);
+    BOOLEAN zero = !(a[0] | a[1] | a[2] | a[3] | a[4] | a[5]);
+    NTSTATUS st = zero ? STATUS_INVALID_ADDRESS : WlIoctl(d, C_SET_SCB_AUTHORIZE, a, sizeof(a), TRUE, &fe);
+    NTSTATUS ps = WlIoctl(d, C_SET_PM, &pm, sizeof(pm), TRUE, &pfe);
+    if (zero)
+        WlLog(d, "%s: C_SET_SCB_AUTHORIZE not sent: the peer address is all zero; PM 0 again: %#x (firmware %ld)",
+              why, ps, pfe);
+    else
+        WlLog(d, "%s: C_SET_SCB_AUTHORIZE for xx:xx:xx:xx:xx:%02x: %#x (firmware %ld); PM 0 again: %#x (firmware %ld)",
+              why, a[5], st, fe, ps, pfe);
+}
+
 static VOID FinishConnect(PWCX c, BOOLEAN ok)
 {
     TLV_CONTEXT t = Ctx(c);
@@ -1137,8 +1263,7 @@ static VOID FinishConnect(PWCX c, BOOLEAN ok)
         LONG bfe = 0;
         if (NT_SUCCESS(WlIoctl(d, 23 /* WLC_GET_BSSID */, bssid, sizeof(bssid), FALSE, &bfe)) &&
             !RtlEqualMemory(bssid, c->ConnBssid, 6) && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5])) {
-            WlLog(d, "the firmware joined %02x:%02x:%02x:%02x:%02x:%02x, not the BSS Windows chose: reporting that one",
-                  bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+            WlLog(d, "the firmware joined xx:xx:xx:xx:xx:%02x, not the BSS Windows chose: reporting that one", bssid[5]);
             RtlCopyMemory(c->ConnBssid, bssid, 6);
             for (ULONG i = 0; i < c->NBss; i++)
                 if (RtlEqualMemory(c->Bss[i].Bssid, bssid, 6)) {
@@ -1227,6 +1352,11 @@ static VOID FinishConnect(PWCX c, BOOLEAN ok)
             }
         }
         WlFlowCreate(d, c->ConnBssid); /* EAPOL goes out through the data path before the port opens */
+        /* an open network has no pairwise key to wait for: its port opens with the association, so the AP's station
+         * entry is authorized now that the flowring is created (wpa_supplicant authorizes an open network's port
+         * too) */
+        if (c->Auth == WDI_AUTH_ALGO_80211_OPEN)
+            AuthorizePeer(c, c->ConnBssid, d->FlowUp ? "open network, flowring up" : "open network, flowring not up");
     }
     /* ActivePhyTypeList is not optional in the association result (Microsoft's sample sends it): with none, Windows
      * never logged "association succeeded" (event 11001) and so never ran the 4-way handshake. */
@@ -1294,6 +1424,8 @@ static NDIS_STATUS AddKeys(PWCX c, PUCHAR tlv, ULONG tlvLen)
     NDIS_STATUS st = ParseWdiSetAddCipherKeys(tlvLen, tlv, &t, &p);
     if (st != NDIS_STATUS_SUCCESS)
         return st;
+    BOOLEAN pairwiseIn = FALSE;
+    UCHAR peer[6] = {0}; /* the address the pairwise key was set for: the station entry to authorize */
     for (ULONG i = 0; i < p.SetCipherKey.ElementCount; i++) {
         WDI_SET_ADD_CIPHER_KEYS_CONTAINER *k = &p.SetCipherKey.pElements[i];
         if (!k->Optional.CCMPKey_IsPresent || k->CCMPKey.ElementCount != 16)
@@ -1323,8 +1455,14 @@ static NDIS_STATUS AddKeys(PWCX c, PUCHAR tlv, ULONG tlvLen)
             RtlCopyMemory(key + 156, k->Optional.PeerMacAddress_IsPresent ? (PUCHAR)&k->PeerMacAddress : c->ConnBssid, 6);
         NTSTATUS s2 = WlIovarSet(&c->Dev, "wsec_key", key, sizeof(key)); /* brcmf_wsec_key_le: 164 bytes */
         WlLog(&c->Dev, "%s key %u: %#x", pairwise ? "pairwise" : "group", *(ULONG *)key, s2);
+        if (pairwise && NT_SUCCESS(s2)) {
+            pairwiseIn = TRUE;
+            RtlCopyMemory(peer, key + 156, 6);
+        }
     }
     CleanupParsedWdiSetAddCipherKeys(&p);
+    if (pairwiseIn) /* after every key of this request (a group key that came with it is in too) */
+        AuthorizePeer(c, peer, "pairwise key in");
     return NDIS_STATUS_SUCCESS;
 }
 
