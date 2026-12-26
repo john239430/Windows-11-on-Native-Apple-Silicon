@@ -411,6 +411,14 @@ static int J715Run(struct agxw_g17_boot *b)
     s->power_sample_clks = 200000;
     s->render = true;
     s->pb_heap_blocks = 64;
+    /* G6: layered targets (cube maps, arrays) up to 2048 layers; pass slot 0's TPC, tilemap and PB
+     * growing in 4 MiB chunks between jobs (agxw_g16_job_prepare_graphics), within agx16's caps; a
+     * partial render's depth and stencil stored (G15C's rule). Untested on the Air (session 191). */
+    s->room.max_layers = AGX16_MAX_LAYERS;
+    s->room.grow[AGX16_SPAN_TPC] = AGX16_GROW_TPC_MAX;
+    s->room.grow[AGX16_SPAN_TILEMAP] = AGX16_GROW_TILEMAP_MAX;
+    s->room.grow[AGX16_SPAN_PB] = AGX16_GROW_PB_MAX;
+    s->room.partial_zs_store = true;
     b->trace.stage = AGXW_G17_STAGE_UAT_PREPARE;
     rc = agx16_session_prepare(s, NULL);
     if (rc == -12 || rc == -10 || rc == -11) {

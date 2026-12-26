@@ -2978,6 +2978,9 @@ VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter)
     Adapter->G17ParamsStatus = result;
     if (result != AGXW_G17_PARAMS_OK)
         return;
+    /* G6 (J715): what its experiment gates turn on, before the identity takes the features; 0 by default. */
+    if (AgxwHardwareProfile(Adapter) != NULL && AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J715)
+        Adapter->G17Params.features |= AgxwJ715ApplyGates(Adapter, &p->boot);
     agxw_g17_params_identity_fill(&Adapter->G17Params, &Adapter->Identity);
     /* Advertise EL1 DC CVAC cleaning of direct-mapped MmCached pages declared
      * in v6 submit read_ranges so UMD/Mesa only enables direct-WB command and

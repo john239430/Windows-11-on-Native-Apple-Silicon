@@ -119,22 +119,35 @@ not of where it is found.
 
 ## E. Render geometry
 
-What agx16 encodes today: one layer; 1, 2 or 4 samples; 16 or 32 px utiles; TPC and tilemap of at most
-1 MiB each (pass slot 0); a PB heap of 64 blocks (8 MiB) on J715; at most 16 attachments per stage.
+What agx16 encodes: 1, 2 or 4 samples; 16 or 32 px utiles; at most 16 attachments per stage. Before G6: one
+layer; TPC and tilemap of at most 1 MiB each (pass slot 0); a PB heap of 64 blocks (8 MiB) on J715. With G6
+(the J715 start sets agx16's `room`; agx16kmd and aura do not, and keep the rows' pre-G6 behaviour): up to
+2048 layers in one layered TA/FS pass; the TPC and the tilemap grow in 4 MiB chunks to 13 MiB each and the PB
+to 512 blocks (64 MiB), between jobs only; 16384 pixels a side and a 32 KiB tile buffer at most (J715's own
+bounds).
 
 | # | Failure | Detection | Containment | Test |
 |---|---|---|---|---|
-| G1 | More than one layer (cube maps, arrays). | `agx16_render_check` (-82), run by `validate_render`. | Refusal UNSUPPORTED. (G2) The record says LAYERS. Layered targets: G6. | agxw-g16-job "refusal: render layers 2" (G2). |
+| G1 | More than one layer (cube maps, arrays). | (G6) `agx16_render_check_layers` with the session's `room.max_layers` (2048 on J715), run by `validate_render`; agx16's own post checks the same. | (G6) Admitted: one layered TA/FS pass as aurora's encoders lay it out (layer mode `0xc000 \| 0x1000 \| (layers - 1)`, the layer metadata at the pass heap's +0x200, tile mode and native-tiles layered bits, TPC and tilemap per layer); the next render clears 0x1000 of the pass heap. More than 2048 layers: refusal UNSUPPORTED, the record says LAYERS. Before G6 (and on agx16kmd, aura): every layered render refused. Untested on the Air (s191: a 6-layer cube map). | agx16_room_check "layers: ..."; agxw-g16-job "G6 layers: ...", "refusal: render layers 2049" (G6). |
 | G2 | Samples other than 1, 2 or 4; utiles other than 16 or 32 px. | as G1 | Refusal UNSUPPORTED; (G2) the record says SAMPLES or UTILE_DIMENSIONS. | agxw-g16-job "refusal: render samples 3", "... utile 8" (G2). |
 | G3 | A zero width or height. | as G1 | Refusal UNSUPPORTED; (G2) the record says DIMENSIONS. | agxw-g16-job "refusal: render width 0" (G2). |
-| G4 | A TPC or tilemap larger than pass slot 0's 1 MiB (large targets, MSAA). | agx16 `render_post` -83, before any queue write. A first render has already rewritten the RU and PB descriptors, which no job references until a post publishes. | Refusal UNSUPPORTED, job and boot unfaulted. (G2) The record carries agx16's -83 as its translator status. Growth: G6. | agxw-g16-job "refusal: render 16384x16384 (TPC beyond pass slot 0)" (G2). |
-| G5 | A tile buffer beyond the hardware's capacity (sample size × utile area × samples). | Not checked by agx16 or by the backend. | open: G6 bounds it at the capacity J715 advertises. It reports no TILE_BUFFER_48K, so Mesa should stay within 32 KiB [inference]. A command past it reaches the firmware: a GPU fault, then R1. | open: G6. |
-| G6 | Parameter buffer exhaustion. J715's PB heap is 64 blocks (8 MiB); agx16 has no PB growth (aurora uses 512 blocks, 64 MiB). | The firmware's side: a partial render or a fault (unverified). | open: G6 (growth in 4 MiB chunks after retirement, `FAILURE-MODES-target-rebuild.md`). A scene past it ends in R1 or R2. | open: G6 (s191). |
+| G4 | A TPC or tilemap larger than pass slot 0 has (large targets, many layers). | (G6) `agxw_g16_job_prepare_graphics` (the KMD's prepare, with nothing in flight) runs `agx16_session_render_room`: it checks the geometry against each cap (3 chunks: 13 MiB) before it allocates anything; agx16's post still refuses (-83) a target the spans do not cover. | (G6) Within the caps: growth (G12). Past a cap: refusal UNSUPPORTED, the record carries agx16's -83, no chunk allocated, the census as it was, job and boot unfaulted; a submit without the prepare is refused (-83) as before G6. | agx16_room_check "bound: ..."; agxw-g16-job "G6 bound: a TPC past its cap ...", "G6 growth: without the prepare ...", "refusal: render 16384x16384 ..." (G2). |
+| G5 | A tile buffer beyond the hardware's capacity (sample size × utile area × samples). | (G6) `validate_render`: more than 32 KiB (J715 advertises no TILE_BUFFER_48K; Mesa's MAX_BYTES_PER_TILE is 32 KiB without it). | Refusal UNSUPPORTED, the record says TILEBUFFER_SIZE (the REFUSAL line names 0x9f, the sample size). | agxw-g16-job "G6 bounds: a 64 KiB tile buffer ...", "... 32 KiB ... passes". |
+| G6 | Parameter buffer exhaustion. J715's PB heap is 64 blocks (8 MiB). | The firmware's side: a partial render, or a stall or fault if 25G83 waits for a host answer (unverified: agx16 answers no grow request; M5's firmware wants one, G14's sends GrowTVB). | (G6) Before a render, the prepare grows the PB in 4 MiB chunks (32 blocks) towards Asahi's minimum (one block per 128 tiles, rounded to 8), at most 14 chunks (512 blocks, aurora's g16 heap); the next render installs it (a fresh PB epoch behind an InitBM, as after a recovery). Past the cap the render is still admitted: the firmware's partial renders, with the partial programs and the partial pass's depth/stencil store (G16). A stall or fault ends in R1 (recovery) or R2. | agx16_room_check "growth: the PB ...", "partial: ..."; agxw-g16-job "G6 partial: ..." (s191: a scene that needs PB growth). |
 | G7 | The VDM stream, the scissor, depth-bias or occlusion arrays, the depth or stencil buffer, or a background or end-of-tile program not mapped in the submitting VM. | `validate_render`: `mapper_covers` over the first 4 bytes (16 for occlusion), with the user class and outside both J715 driver ranges; programs at the 2^40 USC window plus their offset. | Refusal TRANSLATE. (G2) The record holds step COMMAND, ADDRESS_RANGE and the refused range and access. | agxw-g16-job "refusal: render VDM stream not mapped", "... depth buffer read-only" (G2). |
 | G8 | Only the first bytes are checked. The VDM stream can link elsewhere, and a buffer can be smaller than the render needs. | A GPU fault. | As Linux and G17 (F29, F32): the GPU fault ends in R1: since G4 recovered in place (a context fault for that VM; untested on the Air), a loss before. | on the Air only. |
 | G9 | Attachments outside the user VM or in a driver range, zero-sized or above 4 GiB, or more than 16 in a list. | `agxw_g16_job_set_attachments` | Refusal TRANSLATE or ARGUMENT. (G2) All or nothing: the three lists are validated before any is armed, any refusal disarms all three, and the record names the range. | agxw-g16-job "attachments: ..." (G2). |
 | G10 | A feature agx16 cannot encode: `prior_vdm` or `prior_cdm`, ray query, the G18 suffix, timestamp copies. | `validate_render`'s tail checks. | Refusal UNSUPPORTED; (G2) the record says PRIOR_REFUSED or PAYLOAD_TAIL. | agxw-g16-job "refusal: render prior_vdm", "... a ray-query word" (G2). |
 | G11 | The binding generation is one byte on 25G83 (1..255, never 0). A VM hand-off that changes the roots bumps it. | – | `adopt_vm` wraps 255 to 1. Whether the firmware compares it beyond equality is unknown. | agxw-g16-job "new roots: binding generation"; one bump hardware-proven (s184: the second process's results exact). The wrap: untested on the Air. |
+| G12 | (G6) Growth while the firmware may read the spans: a job in flight. | `agx16_session_render_room` refuses (-88) with a job in flight; the job layer's prepare refuses BUSY before it (the KMD publishes one job at a time on J715). | Nothing allocated or mapped; the KMD queues the command. Growth happens only after the last job retired. | agx16_room_check "growth: room while it is in flight refused (-88)"; agxw-g16-job "G6 growth: no prepare while it is in flight (BUSY)". |
+| G13 | (G6) A target past J715's bounds: more than 16384 pixels a side. | `validate_render`. | Refusal UNSUPPORTED, the record says DIMENSIONS (as G15C's translator; Mesa never exceeds it). | agxw-g16-job "G6 bounds: 16385 pixels wide ...". |
+| G14 | (G6) A chunk finds no RAM (agx16 allocates 4 MiB contiguous, J715Alloc). | agx16 -120. | The chunks added before it stay, mapped, counted and in the census (never freed or rolled back: `FAILURE-MODES-target-rebuild.md` item 4); a TPC or tilemap short refuses (ALLOCATION with -120 in the record), a PB chunk is no refusal (the PB stays as it is: G6). The next prepare goes on from there. | agx16_room_check "failure: the second TPC chunk without RAM ...", "partial: room with the second PB chunk failing"; agxw-g16-job "G6 growth: a chunk without RAM ...". |
+| G15 | (G6) A chunk cannot be mapped (a firmware leaf in use, no L3 table, the client tree full). | agx16 -121; the firmware window's leaves are all checked before one is written. | Growth stops for good (`room.broken`): the chunk is counted nowhere and nothing names it; renders that fit still run, one that needs more is refused (MAPPING with -121 in the record). | agx16_room_check "failure: a chunk that cannot be mapped ...". |
+| G16 | (G6) A partial render loses the depth or stencil it drew so far: the app's ZLS word does not store them. | – | (G6, `room.partial_zs_store`) The FS work's partial-pass ZLS word (+0x938) gets Mesa's Z store (bit 19) and S store (bit 18) whenever that plane is bound (Glass's G15C rule, "matching G17/M5 PARTIAL_STORE"); the render's own ZLS register keeps the command's word. That 25G83 reads +0x938 for partial passes is G15C's reading of 26B123, unverified on 25G83. | agx16_room_check "partial: the partial pass stores ..."; agxw-g16-job "G6 partial: ... stores the bound depth". |
+| G17 | (G6) The GPU or the firmware reaches a chunk the VM or the window does not map: the census omits it, the KMD never verifies it, another VM never gets it, or the TPC's firmware range (TA work +0x760, +0x768) ends before the grown TPC. | The KMD's census checks (`AgxwG17rCollectObjectsPrefixCheck`, the slice check) once `retired_target_count` moves. | (G6) Chunks join the census at its end in agx16's order (the prefix unchanged, so the KMD verifies only the new records) and the prepare maps them in the job's VM before it returns; `retired_target_count` counts them (the prepare contract in `agxw_agx3_job.h`), and the KMD marks every other VM unverified, so its next hand-off (rebind) maps them. The TPC's firmware range is reserved at prepare (3 x 4 MiB right after the TPC, shorter than an L3 table's 32 MiB reach, so it lies in tables the TPC and the tilemap already use, which publish names), so a chunk's leaves go into tables the firmware already walks (agx16 makes no table after publish: it refuses, G15; an invalid leaf is never cached). A failed mapping stays unmapped (`mapped` 0) and is mapped again by the next prepare. | agx16_room_check "addressing: ..." (every layer's TPC and tilemap slice, client context and firmware window); agxw-g16-job "G6 growth: ... census ...", "... after a hand-off to B ...". |
+| G18 | (G6) A recovery after growth leaves an aborted TA's TPC half written in a chunk, or the scrub misses the chunks. | – | agx16's TPC clear at phase 1 and the resync's scrub cover the whole span (prepared object and chunks). | agx16_room_check "failure: after a recovery's resync ..."; agxw-g16-job "recovery (G6): a 64-layer render's 8 MiB of TPC ...". |
+| G19 | (G6) A layered depth or stencil buffer smaller than its layers. | `validate_render`: the last layer's first bytes too (Mesa's page-form layer stride, `((pages - 1) << 14) \| 1`). | Refusal TRANSLATE, ADDRESS_RANGE with that layer's address, access WRITE. Other stride forms: the first layer only (G8). | agxw-g16-job "G6 layers: a layered depth buffer whose last layer is not mapped ...". |
+| G20 | (G6) Growth without bound: repeated or alternating sizes, or a platform asking for more than the GVA room. | – | Caps fixed at prepare (the platform's `grow[]` clamped to 3/3/14 chunks and to the PB lists' 2048 blocks); chunks are only added, never freed or moved, and reused by every later render; the most a session holds is its prepared spans plus 20 chunks (80 MiB). | agx16_room_check "growth: alternating sizes allocate nothing past the peak", "... asking for 200 TPC chunks gets 3", "... 2040-block heap may not grow". |
 
 ## F. Refusals
 
@@ -232,3 +245,89 @@ AppleAgxWddm.sys builds with 0 warnings and passes `check-linked-kernel-stack.py
 code before G2, the new checks fail where G2 changed behaviour (19 failures with the old
 `agxw_g16_job.c`, 8 with the old `agxw_g16_boot.c`, 42 in `agx16_pstate_check` with the old
 `agx16_session.c`); the rest pin behaviour G2 keeps. All of it is untested on the Air.
+
+## What G6 (render coverage) changes, and what proves it
+
+The first part of G6 (2026-12-26): layered targets, pass slot 0's growth, the partial-render rules. Firmware
+timestamps and soft faults are its second part.
+
+- agx16 (windows-boot-air `agx16/`, copied byte for byte to `g16/`): `struct agx16_room` in the session, opt-in
+  and all zero by default, so agx16kmd and aura keep the pre-G6 rows. `agx16_render_check_layers` (layers up to
+  `room.max_layers`, 2048 at most); `agx16_session_render_room` (G4, G6, G12, G14, G15, G20: growth after
+  retirement, every bound before any allocation); `agx16_span_bytes`; `agx16_render_pb_blocks` (Asahi's
+  minimum); prepare reserves the TPC's firmware growth range, in L3 tables the TPC and the tilemap already use
+  (G17); the post uses the grown spans and PB, clears a dirty tilemap into its chunks and writes the partial
+  pass's store bits (G16); the recovery's TPC clear and scrub reach the chunks (G18). `tests/agx16_room_check.c`
+  runs in `make test`. The patch for windows-boot-air is `research/patches/g6-agx16.patch`.
+- `core/agxw_g16_job.c`: the session's layer bound and J715's bounds in `validate_render` (G1, G5, G13, G19);
+  `agxw_g16_job_prepare_graphics` makes room (`make_room`), grows the census at its end and maps the new records
+  in the job's VM (`census_grow`, `map_census_new`), and moves `retired_target_count` (G17); the open's census
+  includes chunks an earlier job grew.
+- `km/AppleAgxWddmJ715Gpu.c`: the J715 start sets `room` (2048 layers, 3/3/14 chunks, the partial store). The
+  KMD's J715 render prepare already called the job layer's prepare before every render and refreshes its census
+  when `retired_target_count` moves; no other KMD code changes (a comment in `AppleAgxWddmUnifiedRender.c` now
+  says the census can grow).
+- Proof: host-tested. agx16's `make test` with `agx16_room_check` (the default unchanged, the layer bound and a
+  cube map's work words, every layer's TPC and tilemap slice in the span's own RAM through the client context and
+  the firmware window, growth bounds, refusal past them, the partial-render rules, allocation and mapping
+  failures, the resync); `run-host-tests.sh` with the grown `agxw-g16-job` suite, plain and ASan/UBSan
+  ("G6 ..." and "recovery (G6) ..."). Mutation-checked (the list is in the G6 commit messages). Untested on the
+  Air: session 191 (a 6-layer cube map, a scene that needs PB growth, output pixel-exact against agx16kmd).
+
+## G. Timestamps and soft faults (G6, part 2)
+
+Before G6 the backend timed every job on the CPU counter (CNTVCT_EL0, 1 GHz on the M4: AgxwTicksPerUs 1000 in
+s184 and s188) and GET_PARAMS advertised neither GPU_TIMESTAMPS_PUBLISHED nor SOFT_FAULTS, so Mesa keeps its own
+timestamps (`hk_own_timestamps`) and its bounds checks. G6 adds both behind two experiment gates in the render
+device's driver key, read once at the start (`AgxwJ715ApplyGates`, from `AgxwG17PublishParams`), both off by
+default: `AgxwJ715GpuTimestamps` = 0x47365453 ('G6TS') and `AgxwJ715SoftFaults` = 0x47365346 ('G6SF'). Absent or
+any other value: the rows' pre-G6 behaviour, byte for byte. Session 191 sets them for its test boot only.
+
+| # | Failure | Detection | Containment | Test |
+|---|---|---|---|---|
+| T1 | CPU-counter timestamps are not the GPU's time: one span from before the post to the poll that sees the retirement covers TA and FS together, and includes the encoding, the wait for the 250 µs poll tick and the settle. TA, FS, the gap between them and a job's real length are unknown. | – | Gate off: as before (the spans, at `counter_hz`; Mesa keeps its own timestamps). (G6) Gate on: the firmware's interface timestamps (ITS): compute start/end; TA start/end and FS start/end of a render, kept for the last 64 generations of each kind (G15C's cache), converted by the KMD at `AGXW_G16_JOB_ITS_HZ` (`agxw_g16_job_timestamp_hz`, `AgxwG17rTimestampHz`); GET_PARAMS advertises GPU_TIMESTAMPS_PUBLISHED. | agxw-g16-job "G6 timestamps: gate off ...", "... gate on: ..." |
+| T2 | The ITS rate on 25G83 is unverified. 24 MHz is an inference: aura's logged repeated compute runs (runs/agx16-aura-multi-1, -multi-300, -alternate-20, -mandel*, -data-window) report ITS ticks that equal (last job's end − first job's start) at 24.0 MHz within about 0.3 %. A wrong rate scales every timestamp. | (G6) Every sampled retirement is measured against the boot counter (`struct agxw_g16_ts_calib`): the rate is bounded by the first and the latest sample (ITS from the first start to the latest end, over the counter from the latest post − first retirement to the latest retirement − first post), and each job's ITS span at 24 MHz is checked against its counter window (`outside`). | Gate off by default. With it the record is persisted at every journal flush: `AgxwJ715TsCalib` (REG_BINARY), `AgxwJ715TsSamples`, `...TsMissing`, `...TsBackwards`, `...TsOutside`, `...TsHzLow`, `...TsHzHigh` (DWORD); `targets/j715/tools/decode-j715-tscalib.py` decodes it. The CPU counter can itself step between vCPUs (I3): a window that reads backwards is no sample. | agxw-g16-job "G6 timestamps: calibration ..." (bounds around a 24 MHz fake firmware, a 25 MHz one outside them). On the Air: s191. |
+| T3 | The firmware writes an ITS start only into an empty cell (inference from the same logs: repeated jobs keep the first job's start; G15C clears its ITS before every job). Without a clear every compute after the first reports the first job's start: spans that only grow. | – | (G6) agx16's `its_per_job` (set with the gate): every compute post clears both cells of the compute unit's ITS (G_CU_ITS) and writes them back first. A render's cells (its scene's +0x600..+0x640, where the TA and FS works' internal pairs point) are cleared by every render already. Without the gate agx16 writes nothing new and reports no ITS. | agx16_its_check "compute 1/2: the post cleared ...", "default compute: the post leaves ..."; agxw-g16-job "G6 timestamps: each job's own start ...". |
+| T4 | A job that writes no ITS, or a pair whose end is before its start. The no-launch carrier job wrote none: s182 and s184 recorded `compute_ticks` 0. | At retirement: a cell 0, or the end before the start. | That pair reads 0, so the KMD writes its "no time" (1 ns) to the queries that wanted it; counted as `missing`. Never a refusal or a loss. | agx16_its_check "compute 3: no ITS written"; agxw-g16-job "G6 timestamps: a job that writes no ITS ...". |
+| T5 | ITS going backwards between jobs (a reset, or a clock per engine). Vulkan wants a queue's timestamps monotonic. | (G6) A sample whose start is before the previous sample's end (agx16 posts the next job only after the last retired). | Counted (`backwards`), not clamped: the record shows it. | agxw-g16-job "G6 timestamps: backwards ...". |
+| T6 | An ITS read before the firmware's write lands, or through a stale cache line. | – | agx16 reads the cells only at the retirement, after every completion sign held for the settle, behind the platform's invalidate. Unverified on 25G83: that the end cell is written before the completion stamps. A late write reads as T4. | agx16_its_check "... read after an invalidate of the cells". |
+| T7 | ITS-based query values and GET_TIME (CNTPCT at CNTFRQ in ns: Vulkan's calibrated timestamps) may not share an epoch. | The record keeps the first and the latest sample's raw ITS and counter values. | Recorded only; the decoder prints the offset. Differences, the usual use, do not depend on it. | the decoder (s191). |
+| T8 | The mode changing while jobs run, or the feature advertised without the mode. | – | The gate is read once, at the start, with the session idle (`agxw_g16_job_enable_firmware_timestamps` refuses a job in flight), and the mode is never turned off. GPU_TIMESTAMPS_PUBLISHED is advertised only when the mode is on (`agxw_g16_job_gated_features`); the record is persisted only then. | agxw-g16-job "G6 gates: ...". |
+| S1 | SOFT_FAULTS advertised although the firmware is not set up for it. The 25G83 word is GLOBALS +0xe28 = 3 (aurora; agx16 `AGX16_GLOBALS_SOFT_FAULTS`). | (G6) The word read from the session's GLOBALS at the publication. | (G6) Advertised only with the gate and the word at 3. | agxw-g16-job "G6 gates: soft faults ..."; agx16_its_check "InitData: the soft-fault word ...". |
+| S2 | Out-of-bounds reads still fault on 25G83 with the word at 3: soft faults are unverified there. With SOFT_FAULTS Mesa drops bounds checks it adds without it (`hk_shader.c`'s G16G paths), so robust-access shaders read unmapped memory. | A GPU fault: FirmwareData phase 1 (R1). | Gate off by default. With it a fault is recovered in place (G4): only that process loses its device. While SOFT_FAULTS is advertised the fault reports agx16 drained (event types 0, 4, 8) are persisted as `AgxwJ715FaultEvents` and the last one's words as `AgxwJ715FaultEvent`, the evidence of a soft fault that did not halt. | s191's out-of-bounds read test: zeros, no halt. |
+
+## What G6 part 2 (timestamps, soft faults) changes, and what proves it
+
+- agx16 (windows-boot-air `agx16/`, copied byte for byte to `g16/`): `its_per_job` in the session (opt-in): the
+  compute post's ITS clear and the retirement's ITS read (`agx16_job_result.its`); `AGX16_SCENE_ITS` names where the
+  render encoders point the TA and FS internal pairs (the encodings are unchanged); `AGX16_GLOBALS_SOFT_FAULTS` names
+  InitData's soft-fault word (InitData unchanged). `tests/agx16_its_check.c` runs in `make test`.
+- `core/agxw_g16_job.c`: the ITS cache by generation, the timestamp reads with the mode on, the measurement
+  (`agxw_g16_job_timestamp_calibration`), the enable, the rate, the soft-fault check, the gated features and the
+  fault-report count. With the mode off every old line runs as before.
+- `km/AppleAgxWddmJ715.c`: `AgxwJ715ApplyGates` (the two registry gates, the enable, `AgxwJ715GatesApplied`) and
+  `AgxwJ715PersistGated` (the record and the fault reports). `km/AppleAgxWddmUnifiedGpu.c`: one call in
+  `AgxwG17PublishParams`, before the identity takes the features. `km/AppleAgxWddmUnifiedRender.c`:
+  `AgxwG17rTimestampHz` asks the job layer, and one call in the journal flush.
+- Proof: host-tested. agx16's `make test` with `agx16_its_check`; `run-host-tests.sh` with the grown `agxw-g16-job`
+  suite (which now links `core/agxw_clock.c` for the KMD's conversion), plain and ASan/UBSan ("G6 timestamps ...",
+  "G6 gates ..."). Mutation-checked (the list is in the commit messages). Untested on the Air: session 191 (timestamp
+  sanity against CPU spans, the out-of-bounds read test).
+
+## What G6 part 3 (session 191's evidence) changes, and what proves it
+
+Session 191 has to tell a render that grew pass slot 0 from one that did not need to, and a firmware that asks for
+something during a scene that outgrows the PB heap from one that does partial renders on its own (aurora's M4 driver
+publishes its whole 512-block heap up front and treats any event but stage and recovery ones as unexpected). Neither is
+visible from user mode, so part 3 records both. Diagnostics only: no row above changes its containment.
+
+| # | Failure | Detection | Containment | Test |
+|---|---|---|---|---|
+| E1 | A test passes without the path it is meant to prove: Mesa splits a layered pass, or a render never needed growth. | (G6 part 3) `AgxwJ715Room` (`struct agxw_g16_room_record`, 256 bytes, at every journal flush, gate or not): agx16's caps, the chunks each span gained, the bytes it holds, refusals, failed chunks, the last render's PB shortfall; the room preparations that succeeded, the layered ones, the most layers and the largest size, those left short of PB. | Recorded only. s191 reads it after every test and judges growth and layering by it. | agxw-g16-job "G6 room record: ...". |
+| E2 | The firmware sends a record agx16 does not answer (on 26B123, G16X answers a type-6 TVB-growth request; G15C sees 6/7 and ignores them) and waits, or ignores the PB shortfall. | (G6 part 3) agx16 counts every event record it drains by its type word (`event_types[16]`) and keeps the newest that is not a type-1 stage event whole (`last_other_event`); both in `AgxwJ715Room`. | Recorded only: agx16 answers none. A firmware that waits ends in its watchdog or in dxgkrnl's TDR (the G4b rows). | agx16_its_check "events: ..."; agxw-g16-job "G6 room record: the event records by type ...". |
+
+- agx16 (`g16/` byte for byte): `event_types[16]` and `last_other_event[18]` in the session, filled by the event ring's
+  drain. `core/agxw_g16_job.c`: `agxw_g16_job_room_record` and the room counters in `make_room`.
+  `km/AppleAgxWddmJ715.c`: `AgxwJ715PersistGated` writes `AgxwJ715Room` at every flush; `AgxwJ715ApplyGates` deletes an
+  earlier boot's.
+- Proof: host-tested (agx16 `make test`; `run-host-tests.sh` plain and ASan/UBSan). Untested on the Air: session 191.

@@ -5415,6 +5415,16 @@ struct agxw_g17_boot_trace;
  * driver key (AppleAgxWddmJ715.c). PASSIVE_LEVEL. */
 VOID AgxwJ715PersistRecord(PAGXW_ADAPTER Adapter, const struct agxw_j715_probe *Probe,
                            const struct agxw_g17_boot_trace *Trace, NTSTATUS Outcome);
+/* G6 (part 2): the J715 render start's experiment gates (AppleAgxWddmJ715.c), off by default. ApplyGates:
+ * read once from AgxwG17PublishParams with the session idle; turns on what they ask for and returns the GET_PARAMS
+ * feature bits that go with it (0 without a gate). PersistGated: the journal flush's part, what they turned on,
+ * and the render room record (AgxwJ715Room) at every flush.
+ * PASSIVE_LEVEL. */
+struct agxw_g17_boot;
+struct agxw_g17_job;
+uint64_t AgxwJ715ApplyGates(PAGXW_ADAPTER Adapter, struct agxw_g17_boot *Boot);
+VOID AgxwJ715PersistGated(PAGXW_ADAPTER Adapter, HANDLE Key, struct agxw_g17_boot *Boot,
+                          const struct agxw_g17_job *Job);
 #if APPLE_DISPLAY_DIRECT_SESSION
 /* After a successful AgxwG17BootSession: returns enum asi_dcp_proto_override
  * corresponding to the booted macOS GPU firmware (V27_3 on 26C60/26C62, V27_2

@@ -94,6 +94,100 @@ int agxw_g16_job_read_timestamps(const struct agxw_g17_job *job, uint32_t genera
                                  uint64_t *frag_start, uint64_t *frag_end);
 int agxw_g16_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                          uint64_t *start_out, uint64_t *end_out);
+
+/* ---- Firmware timestamps and soft faults (G6, part 2; FAILURE-MODES-g16g-25g83.md T1-T8, S1-S2) ----------
+ * Off by default: read_timestamps and read_compute_timestamps give the CPU counter spans of before G6 (the boot
+ * counter before the post and at the retirement, one span for TA and FS), at agxw_g16_job_timestamp_hz = the
+ * boot's counter_hz, and GET_PARAMS advertises neither GPU_TIMESTAMPS_PUBLISHED nor SOFT_FAULTS. The J715 start
+ * turns them on only behind its registry gates (km/AppleAgxWddmJ715.c AgxwJ715ApplyGates), with the firmware
+ * session idle:
+ *   firmware timestamps (agxw_g16_job_enable_firmware_timestamps): agx16's its_per_job, so every job's own ITS
+ *     (compute start/end; TA start/end, FS start/end) as G15C reads its units' ITS, kept for the last 64
+ *     generations of each kind; a pair the firmware did not write, or whose end is before its start, reads 0
+ *     (the KMD then writes its "no time"). The KMD converts at AGXW_G16_JOB_ITS_HZ. Each retirement is measured
+ *     against the boot counter too (agxw_g16_job_timestamp_calibration);
+ *   SOFT_FAULTS: only with the firmware's soft-fault word at 3 (agx16 AGX16_GLOBALS_SOFT_FAULTS).
+ * Built and host-tested; untested on the Air (session 191). */
+/* The ITS rate the KMD converts at: 24 MHz, unverified on 25G83. Inferred from aura's logged repeated compute
+ * runs (windows-boot-air runs/agx16-aura-*.log: the reported ITS ticks span from the first job's start to the
+ * last job's end, which fits 24.0 MHz within about 0.3 %); the M4's CPU counter runs at 1 GHz. */
+#define AGXW_G16_JOB_ITS_HZ UINT64_C(24000000)
+#define AGXW_G16_GATE_TIMESTAMPS 0x1u
+#define AGXW_G16_GATE_SOFT_FAULTS 0x2u
+/* Firmware timestamps from now on: 0, STATE (no running session) or BUSY (a job in flight). Never turned off. */
+int agxw_g16_job_enable_firmware_timestamps(struct agxw_g17_boot *b);
+/* 1 when the session reports firmware timestamps. */
+int agxw_g16_job_firmware_timestamps(const struct agxw_g17_boot *b);
+/* The rate of read_timestamps' and read_compute_timestamps' ticks: AGXW_G16_JOB_ITS_HZ with firmware timestamps,
+ * else the boot's counter_hz (24 MHz without one, as AgxwG17rTimestampHz always had it). */
+uint64_t agxw_g16_job_timestamp_hz(const struct agxw_g17_boot *b);
+/* 1 when the firmware's soft-fault word reads 3 (AGX16_SOFT_FAULTS_ON). */
+int agxw_g16_job_soft_faults(const struct agxw_g17_boot *b);
+/* The GET_PARAMS feature bits (AGXW_G17_FEATURE_*) the gates (AGXW_G16_GATE_*) may add: GPU_TIMESTAMPS_PUBLISHED
+ * with firmware timestamps on, SOFT_FAULTS with the soft-fault word at 3. 0 for gates 0. */
+uint64_t agxw_g16_job_gated_features(const struct agxw_g17_boot *b, uint32_t gates);
+/* The fault reports (event types 0, 4, 8) agx16 drained this boot, and the last one's first four words (may be
+ * NULL): the evidence of an out-of-bounds read under soft faults. */
+uint32_t agxw_g16_job_fault_events(const struct agxw_g17_boot *b, uint32_t last[4]);
+
+/* The measurement against the boot counter (CNTVCT on J715), one sample per retirement with a usable ITS:
+ * the ITS from the job's start to its end, the counter before its post and at its retirement. In true time the
+ * post comes before the start and the end before the retirement, so the first and the latest sample bound the
+ * ITS rate: (latest end - first start) ticks over at least (latest post - first retirement) and at most
+ * (latest retirement - first post) counter ticks: hz_low and hz_high (UINT64_MAX: no upper bound yet; both 0
+ * until two samples). Counts: missing (no usable ITS, or a counter that read backwards between CPUs), backwards
+ * (a start before the previous sample's end: one job runs at a time), outside (a job's ITS span, at its_hz,
+ * longer than its counter window). The raw first and latest samples also give the epoch offset between ITS and
+ * the counter (targets/j715/tools/decode-j715-tscalib.py). Persisted as AgxwJ715TsCalib. */
+#define AGXW_G16_TS_CALIB_MAGIC UINT32_C(0x54363147) /* "G16T" */
+#define AGXW_G16_TS_CALIB_VERSION 1u
+struct agxw_g16_ts_sample {
+    uint64_t its_start, its_end;   /* compute: start, end; render: TA start, FS end */
+    uint64_t cpu_post, cpu_retire; /* the boot counter before the post and at the retirement */
+    uint32_t kind, generation;     /* 1 compute, 2 render (agx16's); the job layer's ordinal of that kind */
+};
+struct agxw_g16_ts_calib {
+    uint32_t magic, version, size;
+    uint32_t updates;              /* twice per sample: odd while one is written */
+    uint64_t its_hz, counter_hz;
+    uint32_t samples, missing, backwards, outside;
+    struct agxw_g16_ts_sample first, last;
+    uint64_t max_its_span, max_cpu_span; /* the longest job's ITS span and its counter window */
+    uint64_t hz_low, hz_high;
+};
+/* A consistent copy with hz_low and hz_high: 0; STATE (no job, or firmware timestamps off: nothing to persist);
+ * BUSY (a sample was being written: try again at the next flush). */
+int agxw_g16_job_timestamp_calibration(const struct agxw_g17_job *job, struct agxw_g16_ts_calib *out);
+/* hz_low and hz_high from c's samples, counter_hz and first/last, exactly (128-bit products, no compiler helper):
+ * both 0 with fewer than two samples, no counter rate, or a latest end not after the first start; hz_high
+ * UINT64_MAX when the latest post is not after the first retirement; UINT64_MAX for a quotient past 64 bits. */
+void agxw_g16_ts_calib_bounds(struct agxw_g16_ts_calib *c);
+
+/* ---- Session 191's evidence (G6, part 3): what the render room did and which events came ------------------------
+ * One record of agx16's pass slot 0 growth (its caps, the chunks each span gained, refusals, allocation failures, the
+ * PB blocks the last render wanted past the heap, the bytes each span holds), the renders that reached the room since
+ * the job opened (layered ones, the most layers and the largest size, renders that wanted more PB than the heap had)
+ * and agx16's event records by type (agx16_session.event_types, last_other_event). The J715 start persists it at
+ * every journal flush as AgxwJ715Room (always: diagnostics only; a start deletes an earlier boot's). The flush reads
+ * without DeviceLock: every field is an aligned 32- or 64-bit read, so a copy taken while a render grows the room
+ * may mix two moments, never a torn word. */
+#define AGXW_G16_ROOM_MAGIC UINT32_C(0x4d523647) /* "G6RM" */
+#define AGXW_G16_ROOM_VERSION 1u
+struct agxw_g16_room_record {
+    uint32_t magic, version, size;
+    uint32_t max_layers;                         /* the session's layer limit (agx16 room.max_layers) */
+    uint32_t cap[3], grown[3];                   /* TPC, tilemap, PB: chunks allowed, chunks added */
+    uint32_t chunks, broken;                     /* chunks in all; 1 when a chunk could not be mapped */
+    uint32_t calls, refused, alloc_failed, pb_short; /* agx16's room diagnostics (pb_short: the last render's) */
+    uint64_t span_bytes[3];                      /* TPC, tilemap, PB heap bytes now (agx16_span_bytes) */
+    uint32_t renders, layered_renders, max_render_layers, max_render_width, max_render_height, pb_short_renders;
+    uint32_t events, fault_events;               /* agx16's event records drained; the fault, timeout, error ones */
+    uint32_t event_types[16];                    /* by type word, 15 and up at [15] */
+    uint32_t last_other_event[18];               /* the newest record whose type is not 1 (a stage event) */
+};
+/* Fills out: 0; STATE (no job or no agx16 session: out zeroed). */
+int agxw_g16_job_room_record(const struct agxw_g17_job *job, struct agxw_g16_room_record *out);
+
 int agxw_g16_job_handoff_ready(struct agxw_g17_job *job);
 uint32_t agxw_g16_job_collect_objects(struct agxw_g17_job *job,
                                       const struct agxw_g17_job_object **out, uint32_t capacity);

@@ -6,6 +6,7 @@
  * driver-range rule). Open and census, command checks, submit/busy/service/retire with the tag,
  * the proofs and timestamps, hand-off to a second VM (a new binding generation) and back, the
  * attachment lists, a TTBAT mismatch, a timeout that faults the boot and stops the ASC.
+ * G6's cases are listed where they run: above g6_tests (render coverage) and g6_timestamp_tests.
  *
  * G2 (FAILURE-MODES-g16g-25g83.md; the case names are the document's):
  *   - flush (C3): J715 never skips the direct WriteBack flush; other profiles keep upstream's rule;
@@ -56,6 +57,8 @@
 #include "agxw_g15_boot.h"
 #include "agxw_g16_boot.h"
 #include "agxw_g16_job.h"
+#include "agxw_agx3_params.h"
+#include "agxw_clock.h"
 #include "agxw_contract.h"
 #include "agxw_kernel_uat.h"
 #include "agxw_profile.h"
@@ -74,10 +77,15 @@ static uint64_t now_us_v = 1000;
 
 static uint8_t *pa_cpu(uint64_t pa) { return (pa >= RAM_PA && pa < RAM_PA + RAM_BYTES) ? ram + (pa - RAM_PA) : NULL; }
 
+static int fail_chunk; /* G6: the next 4 MiB request (agx16's render chunk) finds no RAM */
 static int p_alloc(void *c, uint64_t bytes, uint64_t *pa, uint8_t **cpu)
 {
     (void)c;
     uint64_t b = (bytes + 0x3fff) & ~UINT64_C(0x3fff);
+    if (b == AGX16_GROW_CHUNK && fail_chunk) {
+        fail_chunk = 0;
+        return -1;
+    }
     if (ram_used + b > RAM_BYTES)
         return -1;
     *pa = RAM_PA + ram_used;
@@ -196,6 +204,41 @@ static void fwr_step(void)
         break;
     }
 }
+/* the first n bytes of the TPC read zero: pass slot 0's object, then its chunks (G6) */
+static int tpc_zero(uint64_t n)
+{
+    const struct agx16_obj *t = &sess.g[G_PS_TPC];
+    for (uint64_t i = 0; i < n && i < t->bytes; i++)
+        if (t->cpu[i] != 0u)
+            return 0;
+    n = n > t->bytes ? n - t->bytes : 0u;
+    for (uint32_t k = 0; k < sess.room.chunks && n != 0u; k++) {
+        const struct agx16_obj *ch = &sess.room.chunk[k];
+        if (sess.room.span[k] != AGX16_SPAN_TPC)
+            continue;
+        for (uint64_t i = 0; i < n && i < ch->bytes; i++)
+            if (ch->cpu[i] != 0u)
+                return 0;
+        n = n > ch->bytes ? n - ch->bytes : 0u;
+    }
+    return 1;
+}
+
+/* the first n bytes of the TPC, its chunks included, set to v (G6) */
+static void tpc_fill(uint64_t n, uint8_t v)
+{
+    const struct agx16_obj *t = &sess.g[G_PS_TPC];
+    memset(t->cpu, v, (size_t)(n < t->bytes ? n : t->bytes));
+    n = n > t->bytes ? n - t->bytes : 0u;
+    for (uint32_t k = 0; k < sess.room.chunks && n != 0u; k++) {
+        const struct agx16_obj *ch = &sess.room.chunk[k];
+        if (sess.room.span[k] != AGX16_SPAN_TPC)
+            continue;
+        memset(ch->cpu, v, (size_t)(n < ch->bytes ? n : ch->bytes));
+        n = n > ch->bytes ? n - ch->bytes : 0u;
+    }
+}
+
 /* the host's writes of the phase word, seen as it writes them back */
 static void p_clean(void *c, void *p, uint64_t n)
 {
@@ -206,12 +249,8 @@ static void p_clean(void *c, void *p, uint64_t n)
     const uint32_t v = fd_phase();
     if (fwr.n_host < 16u && (fwr.n_host == 0u || fwr.host_wrote[fwr.n_host - 1u] != v))
         fwr.host_wrote[fwr.n_host++] = v;
-    if (v == 2u && fwr.tpc_check != 0u) {
-        int zero = 1;
-        for (uint64_t i = 0; i < fwr.tpc_check; i++)
-            zero &= sess.g[G_PS_TPC].cpu[i] == 0u;
-        fwr.tpc_at_2 = zero;
-    }
+    if (v == 2u && fwr.tpc_check != 0u)
+        fwr.tpc_at_2 = tpc_zero(fwr.tpc_check);
     if (v == 0u && fwr.rehalt_now && fwr.state == 3 && fwr.further > 0) {
         fwr.state = 0;
         fwr.further--;
@@ -258,7 +297,8 @@ static void o_w32(void *c, uint32_t w, uint32_t o, uint32_t v) { (void)c; (void)
 static uint64_t o_r64(void *c, uint32_t w, uint32_t o) { (void)c; (void)w; (void)o; return 0; }
 static void o_w64(void *c, uint32_t w, uint32_t o, uint64_t v) { (void)c; (void)w; (void)o; (void)v; }
 static void o_us(void *c, uint32_t us) { (void)c; now_us_v += us; fwr_step(); }
-static uint64_t o_ctr(void *c) { (void)c; return now_us_v * 24u; }
+static uint64_t ctr_per_us = 24u; /* the fake boot counter's rate (G6 timestamps: 1000, J715's 1 GHz) */
+static uint64_t o_ctr(void *c) { (void)c; return now_us_v * ctr_per_us; }
 static void o_bar(void *c) { (void)c; }
 static int tlbis;
 static void o_tlbi(void *c) { (void)c; tlbis++; }
@@ -667,6 +707,742 @@ static int host_wrote_is(const uint32_t *want, unsigned n)
 
 /* On the live boot and job: a compute halt and a render halt recovered in place, further halts, an
  * idle halt and a phantom; the next jobs run in the same boot. */
+/* ======== G6: render coverage (FAILURE-MODES-g16g-25g83.md G1, G4-G6, G12-G17) ========
+ * On the live job, through the real agx3 dispatcher and the KMD's census checks:
+ *   - layers: a 6-layer cube map checked, prepared (no growth), posted as one layered TA/FS pass and retired;
+ *     J715's bounds: 16385 pixels (DIMENSIONS), a 64 KiB tile buffer (TILEBUFFER_SIZE), a layered depth buffer
+ *     whose last layer is not mapped (ADDRESS_RANGE, that layer's address);
+ *   - growth: the prepare makes room for 64 layers of 2048x2048 (TPC 2 chunks, tilemap 1): the census grows by
+ *     those 3 records at its end (its prefix unchanged), the KMD's verifier accepts it in VM A,
+ *     retired_target_count moves (the KMD's signal), the post takes it; a hand-off to VM B maps the chunks there;
+ *   - refusal past the bound: 128 layers of 2048x2048 (TPC 16 MiB, past 13): UNSUPPORTED with agx16's -83, no
+ *     chunk, no census change, nothing faulted, a valid render after it;
+ *   - partial render: 16384x16384 wants 2048 PB blocks: the PB grows to its cap (512) with the TPC and tilemap,
+ *     the render posts (not refused), its partial pass stores the bound depth;
+ *   - a chunk without RAM: ALLOCATION with agx16's -120, nothing faulted, the next prepare grows. */
+static uint32_t census_snapshot(struct agxw_g17_job *job, uint64_t *va, uint64_t *pa, uint32_t cap)
+{
+    const struct agxw_g17_job_object *list[AGXW_G17_JOB_MAX_USER_OBJECTS];
+    const uint32_t n = agxw_g17_job_collect_objects(job, list, AGXW_G17_JOB_MAX_USER_OBJECTS);
+    for (uint32_t i = 0; i < n && i < cap; i++) {
+        va[i] = list[i]->va;
+        pa[i] = list[i]->memory.physical;
+    }
+    return n;
+}
+
+/* G6 part 3 (session 191's evidence): the AgxwJ715Room record after g6_tests' renders, against the record taken
+ * before them (r0): agx16's room as the session holds it (caps, chunks per span, bytes, refusals, the last
+ * render's PB shortfall), the room preparations that succeeded (6: the cube map, 64 layers, 64x64, 4096x64,
+ * 16384x16384, 96 layers; the refused, busy and failed ones not counted), 3 of them layered, the most layers 96, the
+ * largest size 16384x16384, one left short of PB; then scripted event records (a stage event, a kind agx16 does not
+ * answer, a stage event) counted by type in it, the unknown one kept whole; no job, no record. */
+static void room_record_tests(struct agxw_g17_job *job, const struct agxw_g16_room_record *r0)
+{
+    struct agxw_g16_room_record r;
+    int rc = agxw_g16_job_room_record(job, &r);
+    CHECK(rc == 0 && r.magic == AGXW_G16_ROOM_MAGIC && r.version == 1u && r.size == 256u && sizeof r == 256u,
+          "G6 room record: G6RM, version 1, 256 bytes (%d)", rc);
+    int same = r.max_layers == sess.room.max_layers && r.chunks == sess.room.chunks && r.calls == sess.room.calls &&
+               r.refused == sess.room.refused && r.alloc_failed == sess.room.alloc_failed &&
+               r.pb_short == sess.room.pb_short && r.broken == (sess.room.broken ? 1u : 0u);
+    for (unsigned sp = 0; sp < AGX16_SPANS; sp++)
+        same = same && r.cap[sp] == sess.room.cap[sp] && r.grown[sp] == sess.room.grown[sp] &&
+               r.span_bytes[sp] == agx16_span_bytes(&sess, sp);
+    CHECK(same && r.max_layers == 2048u && r.cap[AGX16_SPAN_TPC] == 3u && r.cap[AGX16_SPAN_TILEMAP] == 3u &&
+              r.cap[AGX16_SPAN_PB] == 14u && r.grown[AGX16_SPAN_PB] == 14u &&
+              r.span_bytes[AGX16_SPAN_PB] == (uint64_t)512u * AGX16_PB_BLOCK_BYTES &&
+              r.refused == r0->refused + 1u && r.alloc_failed == r0->alloc_failed + 1u,
+          "G6 room record: agx16's room as the session holds it (TPC %u, tilemap %u, PB %u chunks; PB %llu blocks; "
+          "1 refusal, 1 failed chunk)", r.grown[0], r.grown[1], r.grown[2],
+          (unsigned long long)(r.span_bytes[AGX16_SPAN_PB] / AGX16_PB_BLOCK_BYTES));
+    CHECK(r.renders == r0->renders + 6u && r.layered_renders == r0->layered_renders + 3u &&
+              r.max_render_layers == 96u && r.max_render_width == 16384u && r.max_render_height == 16384u &&
+              r.pb_short_renders == r0->pb_short_renders + 1u,
+          "G6 room record: 6 renders prepared, 3 layered, at most 96 layers and 16384x16384, 1 short of PB "
+          "(%u, %u, %u, %ux%u, %u)", r.renders - r0->renders, r.layered_renders - r0->layered_renders,
+          r.max_render_layers, r.max_render_width, r.max_render_height, r.pb_short_renders - r0->pb_short_renders);
+    /* the firmware's event ring: a stage event, a kind agx16 does not answer, a stage event */
+    {
+        uint8_t *st = sess.obj[AGX16_EVENT_STATE].cpu, *ring = sess.obj[AGX16_EVENT_DATA].cpu;
+        uint32_t w;
+        memcpy(&w, st + AGX16_STATE_WRITE, 4);
+        static const uint32_t kinds[3] = {1u, 6u, 1u};
+        for (unsigned k = 0; k < 3; k++) {
+            for (unsigned i = 0; i < 18; i++)
+                wr32(ring, (size_t)((w + k) % AGX16_RING_SLOTS) * AGX16_EVENT_RECORD + 4u * i,
+                     i == 0 ? kinds[k] : 0x6000u + 16u * k + i);
+        }
+        wr32(st, AGX16_STATE_WRITE, (w + 3u) % AGX16_RING_SLOTS);
+    }
+    const uint32_t ev0 = sess.events, t1 = sess.event_types[1], t6 = sess.event_types[6];
+    rc = agx16_session_service(&sess);
+    struct agxw_g16_room_record e;
+    rc |= agxw_g16_job_room_record(job, &e);
+    int types = 1;
+    for (unsigned t = 0; t < 16; t++)
+        types = types && e.event_types[t] == sess.event_types[t];
+    CHECK(rc == 0 && e.events == ev0 + 3u && e.events == sess.events && types && e.event_types[1] == t1 + 2u &&
+              e.event_types[6] == t6 + 1u && e.last_other_event[0] == 6u && e.last_other_event[1] == 0x6011u &&
+              e.last_other_event[17] == 0x6021u && e.fault_events == sess.rec.fault_events,
+          "G6 room record: the event records by type (two stage events, one of kind 6 kept whole) (%d)", rc);
+    struct agxw_g16_room_record z;
+    memset(&z, 0x5a, sizeof z);
+    rc = agxw_g16_job_room_record(NULL, &z);
+    int zeroed = 1;
+    for (size_t i = 0; i < sizeof z; i++)
+        zeroed = zeroed && ((const uint8_t *)&z)[i] == 0u;
+    CHECK(rc == AGXW_G17_JOB_ERR_STATE && zeroed && agxw_g16_job_room_record(job, NULL) == AGXW_G17_JOB_ERR_ARGUMENT,
+          "G6 room record: no job: STATE and a zeroed record; no record to fill: ARGUMENT (%d)", rc);
+}
+
+/*
+ * G6, render coverage (the session set up as J715Run sets it: 2048 layers, growth, the partial store):
+ *   - layers: a 6-layer cube map checked, prepared, posted as one layered pass and retired; 2049 layers
+ *     refused (LAYERS); J715's bounds: 16385 pixels (DIMENSIONS), a 64 KiB tile buffer
+ *     (TILEBUFFER_SIZE); a layered depth buffer whose last layer is not mapped (ADDRESS_RANGE);
+ *   - growth through the KMD's prepare: the census grows at its end (its prefix unchanged), the new
+ *     records mapped in the VM and accepted by the KMD's verifier, retired_target_count moves; a
+ *     hand-off maps them into another VM; a job opened later has them; no prepare while a job is in
+ *     flight; a submit without the prepare is refused as before;
+ *   - refusal past the bound (UNSUPPORTED with agx16's -83, nothing grown), a chunk without RAM
+ *     (ALLOCATION with -120, nothing faulted, the next prepare goes on);
+ *   - partial render: the PB grows to its cap and is installed with the render (an InitBM), the render
+ *     is admitted, its partial pass stores the bound depth;
+ *   - recovery: a 64-layer render's TPC is cleared into its chunks before the answer.
+ */
+static void g6_tests(struct agxw_g17_job *job, struct vmx *A, struct vmx *B, const struct agxw_g17_job_vm *jvmA,
+                     const struct agxw_g17_job_vm *jvmB, uint64_t ttbA, uint64_t ttbB)
+{
+    static uint8_t rp[528];
+    static uint64_t va0[AGXW_G17_JOB_MAX_USER_OBJECTS], pa0[AGXW_G17_JOB_MAX_USER_OBJECTS];
+    static uint64_t va1[AGXW_G17_JOB_MAX_USER_OBJECTS], pa1[AGXW_G17_JOB_MAX_USER_OBJECTS];
+    struct agx16_cmd_render c;
+    uint64_t tag = 0;
+    uint32_t polls = 0, cnt = 0;
+    const uint64_t vdm = UINT64_C(0x200000000) + 0x100u;
+    const int stops0 = stops;
+    int rc;
+#define G6CMD(stmt) do { render_command(rp, vdm); memcpy(&c, rp, sizeof c); stmt; memcpy(rp, &c, sizeof c); } while (0)
+    struct agxw_g16_room_record room0;
+    CHECK(agxw_g16_job_room_record(job, &room0) == 0, "G6 room record: taken before the G6 renders");
+
+    /* ---- layers ---- */
+    G6CMD(c.width_px = 1024u; c.height_px = 1024u; c.layers = 6u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == 0 && job->refusal.status == 0, "G6 layers: a 6-layer cube map passes the check (%d)", rc);
+    const uint32_t census0 = census_snapshot(job, va0, pa0, AGXW_G17_JOB_MAX_USER_OBJECTS);
+    const uint32_t retired0 = job->retired_target_count;
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == 0 && job->retired_target_count == retired0 && census_snapshot(job, va1, pa1, 0) == census0,
+          "G6 layers: the prepare has room without growth (%d)", rc);
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9000, NULL);
+    CHECK(rc == 0 && sess.job.kind == AGX16_JOB_RENDER &&
+              agx16_get32(sess.g[G_PS_TA_WORK].cpu, AGX16_TA_REGS + 12u * 39u + 4u) == 0xd005u &&
+              agx16_get32(sess.g[G_PS_FS_WORK].cpu, AGX16_FS_REGS + 12u * 55u + 4u) == 0x281u,
+          "G6 layers: posted as one layered pass (layer mode 0xd005, tile mode 0x281) (%d)", rc);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9000, "G6 layers: the cube map retired (%d)", rc);
+    G6CMD(c.width_px = 16385u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_DIMENSIONS) &&
+              refusal_field(job, rp, 320) == 0x94u,
+          "G6 bounds: 16385 pixels wide: DIMENSIONS, the line names 0x94 (%d)", rc);
+    G6CMD(c.sample_size_B = 64u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_TILEBUFFER_SIZE) &&
+              refusal_field(job, rp, 320) == 0x9fu,
+          "G6 bounds: a 64 KiB tile buffer (64 B x 32 x 32): TILEBUFFER_SIZE, the line names 0x9f (%d)", rc);
+    G6CMD(c.sample_size_B = 32u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == 0, "G6 bounds: 32 KiB, J715's tile buffer, passes (%d)", rc);
+    {
+        uint8_t *zcpu;
+        client_page(A, UINT64_C(0x200008000), &zcpu);
+        (void)zcpu;
+    }
+    /* 4 pages a layer: ((4 - 1) << 14) | 1; layer 5 at +0x50000, not mapped */
+    G6CMD(c.layers = 6u; c.depth.base = UINT64_C(0x200008000); c.depth.stride = (3u << 14) | 1u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_TRANSLATE &&
+              refusal_is(job, AGXW_G17_JOB_ERR_TRANSLATE, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_RANGE) &&
+              job->refusal.detail.range_address == UINT64_C(0x200058000) &&
+              job->refusal.detail.range_access == (uint32_t)AGXW_G17_GPU_WRITE,
+          "G6 layers: a layered depth buffer whose last layer is not mapped: ADDRESS_RANGE at layer 5 (0x%llx) (%d)",
+          (unsigned long long)job->refusal.detail.range_address, rc);
+    client_page(A, UINT64_C(0x200058000), NULL);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == 0, "G6 layers: with layer 5's page mapped it passes (%d)", rc);
+
+    /* ---- growth: 64 layers of 2048x2048 with 16 px utiles (TPC 8 MiB, tilemap 5 MiB) ---- */
+    G6CMD(c.width_px = 2048u; c.height_px = 2048u; c.layers = 64u; c.utile_width_px = 16u; c.utile_height_px = 16u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    const int big_submit = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9100, NULL);
+    CHECK(rc == 0 && big_submit == AGXW_G17_JOB_ERR_UNSUPPORTED && job->refusal.translate_status == -83 &&
+              sess.job.kind == 0u,
+          "G6 growth: without the prepare the submit still refuses it (-83) (%d, %d)", rc, big_submit);
+    const uint32_t before = census_snapshot(job, va0, pa0, AGXW_G17_JOB_MAX_USER_OBJECTS);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    const uint32_t after = census_snapshot(job, va1, pa1, AGXW_G17_JOB_MAX_USER_OBJECTS);
+    int prefix = after == before + 3u;
+    for (uint32_t i = 0; prefix && i < before; i++)
+        prefix = va0[i] == va1[i] && pa0[i] == pa1[i];
+    CHECK(rc == 0 && job->refusal.status == 0 && prefix && job->retired_target_count == retired0 + 3u &&
+              sess.room.chunks == retired0 + 3u,
+          "G6 growth: the prepare grows TPC 2 and tilemap 1: 3 records at the census's end, its prefix unchanged, "
+          "retired_target_count %u -> %u (%d)", retired0, job->retired_target_count, rc);
+    CHECK(va1[before] == sess.g[G_PS_TPC].client + sess.g[G_PS_TPC].bytes &&
+              va1[before + 1u] == va1[before] + AGX16_GROW_CHUNK &&
+              va1[before + 2u] == sess.g[G_PS_TILEMAP].client + sess.g[G_PS_TILEMAP].bytes,
+          "G6 growth: the records sit right after the TPC and the tilemap, in agx16's order");
+    CHECK(kmd_census_ok(job, A, &cnt) && cnt == after,
+          "G6 growth: the KMD's verifier accepts the grown census in A (%u records)", cnt);
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9101, NULL);
+    CHECK(rc == 0 && sess.job.kind == AGX16_JOB_RENDER && sess.job.tpc_dirty == UINT64_C(8) << 20,
+          "G6 growth: the post takes it (TPC 8 MiB) (%d)", rc);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == AGXW_G17_JOB_ERR_BUSY && sess.room.chunks == retired0 + 3u,
+          "G6 growth: no prepare while it is in flight (BUSY) (%d)", rc);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9101, "G6 growth: it retired (%d)", rc);
+    /* the grown census in another VM: hand-off to B and back */
+    rc = agxw_g17_boot_redirect_context(&boot, 5, A->empty | 1 | (UINT64_C(5) << 48), 0);
+    rc |= agxw_g17_job_handoff(job, jvmB);
+    rc |= agxw_g17_boot_replace_context(&boot, 5, ttbB, 0);
+    CHECK(rc == 0 && kmd_census_ok(job, B, &cnt) && cnt == after,
+          "G6 growth: after a hand-off to B the chunks are mapped there too (%u) (%d)", cnt, rc);
+    rc = agxw_g17_boot_redirect_context(&boot, 5, B->empty | 1 | (UINT64_C(5) << 48), 0);
+    rc |= agxw_g17_job_handoff(job, jvmA);
+    rc |= agxw_g17_boot_replace_context(&boot, 5, ttbA, 0);
+    CHECK(rc == 0 && kmd_census_ok(job, A, &cnt), "G6 growth: and back in A (%d)", rc);
+
+    /* ---- refusal past the bound: 128 layers (TPC 16 MiB) ---- */
+    G6CMD(c.width_px = 2048u; c.height_px = 2048u; c.layers = 128u; c.utile_width_px = 16u; c.utile_height_px = 16u);
+    const uint32_t chunks1 = sess.room.chunks, rt1 = job->retired_target_count;
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, -83) &&
+              job->refusal.command[2] == 128u && sess.room.chunks == chunks1 && job->retired_target_count == rt1 &&
+              census_snapshot(job, va1, pa1, 0) == after && !job->faulted && !boot.faulted && stops == stops0,
+          "G6 bound: a TPC past its cap: UNSUPPORTED with -83, no chunk, the census as it was, nothing faulted (%d)", rc);
+    G6CMD(c.width_px = 64u; c.height_px = 64u);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    rc |= agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9200, NULL);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    const int ok_after = kmd_spin(job, &tag, &polls);
+    CHECK(rc == 0 && job->refusal.status == 0 && ok_after == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9200,
+          "G6 bound: a valid render after it runs, the record cleared (%d, %d)", rc, ok_after);
+    /* G6 part 3: a render wider than tall, so the room record's largest width and height are told apart */
+    G6CMD(c.width_px = 4096u; c.height_px = 64u);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    rc |= agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9250, NULL);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc |= kmd_spin(job, &tag, &polls) == AGXW_G17_JOB_SERVICE_RETIRED ? 0 : 1;
+    {
+        struct agxw_g16_room_record wide;
+        rc |= agxw_g16_job_room_record(job, &wide);
+        CHECK(rc == 0 && tag == 0x9250 && wide.max_render_width == 4096u && wide.max_render_height < 4096u,
+              "G6 room record: a 4096x64 render: the largest width 4096, the largest height below it (%u x %u) (%d)",
+              wide.max_render_width, wide.max_render_height, rc);
+    }
+
+    /* ---- partial render: 16384x16384 wants 2048 PB blocks; depth bound, its ZLS without a store ---- */
+    G6CMD(c.width_px = 16384u; c.height_px = 16384u; c.depth.base = UINT64_C(0x200008000));
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == 0 && sess.room.grown[AGX16_SPAN_PB] == AGX16_GROW_PB_MAX &&
+              agx16_span_bytes(&sess, AGX16_SPAN_PB) / AGX16_PB_BLOCK_BYTES == 512u && sess.room.pb_short == 1536u &&
+              job->retired_target_count == sess.room.chunks && kmd_census_ok(job, A, &cnt),
+          "G6 partial: the PB grows to its cap (512 blocks, 1536 short: the firmware's partial renders), the census "
+          "verified (%u records) (%d)", cnt, rc);
+    const uint32_t ta_w = agx16_get32(sess.g[G_TA_QSTATE].cpu, AGX16_QSTATE_WRITE);
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9300, NULL);
+    {
+        uint64_t zls;
+        memcpy(&zls, sess.g[G_PS_FS_WORK].cpu + AGX16_FS_PARTIAL_ZLS, 8);
+        CHECK(rc == 0 && zls == AGX16_ZLS_Z_STORE,
+              "G6 partial: the render posts, its partial pass stores the bound depth (0x%llx) (%d)",
+              (unsigned long long)zls, rc);
+        CHECK(agx16_get32(sess.g[G_TA_RING].cpu, 8u * ta_w) == (uint32_t)(sess.g[G_PB_CACHED].va + AGX16_PB_INITBM_OFF) &&
+                  agx16_get32(sess.g[G_PB_CACHED].cpu, 0x3cu) == 512u && agx16_get32(sess.g[G_PB_NC].cpu, 0u) == 512u,
+              "G6 partial: the grown PB installed with it: an InitBM first, the manager and the posted blocks 512");
+    }
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9300, "G6 partial: it retired (%d)", rc);
+
+    /* ---- a chunk without RAM: 96 layers of 2048x2048 want a third TPC chunk and a second tilemap one ---- */
+    G6CMD(c.width_px = 2048u; c.height_px = 2048u; c.layers = 96u; c.utile_width_px = 16u; c.utile_height_px = 16u);
+    const uint32_t chunks2 = sess.room.chunks, rt2 = job->retired_target_count;
+    fail_chunk = 1;
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == AGXW_G17_JOB_ERR_ALLOCATION &&
+              refusal_is(job, AGXW_G17_JOB_ERR_ALLOCATION, AGXW_G17_TRANSLATE_STEP_COMMAND, -120) &&
+              sess.room.chunks == chunks2 && job->retired_target_count == rt2 && !job->faulted && !boot.faulted,
+          "G6 growth: a chunk without RAM: ALLOCATION with agx16's -120, nothing added, nothing faulted (%d)", rc);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == 0 && sess.room.chunks == chunks2 + 2u && job->retired_target_count == chunks2 + 2u &&
+              kmd_census_ok(job, A, &cnt),
+          "G6 growth: the next prepare grows (TPC at its cap, tilemap 2) and the census verifies (%u) (%d)", cnt, rc);
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9400, NULL);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc |= kmd_spin(job, &tag, &polls) == AGXW_G17_JOB_SERVICE_RETIRED ? 0 : 1;
+    CHECK(rc == 0 && tag == 0x9400 && !job->faulted && !boot.faulted && stops == stops0,
+          "G6: 96 layers of 2048x2048 retired; nothing faulted in any G6 step (%d)", rc);
+    room_record_tests(job, &room0);
+#undef G6CMD
+}
+
+/* ======== G6 part 2: firmware timestamps and soft faults (FAILURE-MODES-g16g-25g83.md T1-T8, S1-S2) ========
+ * The cases, with the boot counter at J715's 1 GHz:
+ *   - gate off: agx16 leaves the ITS cells alone, a compute's and a render's timestamps are the boot counter
+ *     before the post and at the retirement (one span for TA and FS, the last generation only), the ticks at
+ *     the counter's rate, no calibration record, J715's GET_PARAMS byte for byte as before;
+ *   - the gates: no enable while a job is in flight or without a session; enabled between jobs, the ticks are
+ *     24 MHz; GPU_TIMESTAMPS_PUBLISHED only with the mode on, SOFT_FAULTS only with the firmware's word at 3;
+ *     the fault reports agx16 drained;
+ *   - gate on: each job's own ITS (the post cleared the cells), TA/FS pairs, 64 generations kept, the KMD's
+ *     conversion (agxw_clock_ticks_to_ns at the job layer's rate) to exact nanosecond spans, monotonic across
+ *     jobs; a job that writes no ITS or a pair whose end is before its start reads 0 and counts as missing; a
+ *     start before the last end counts as backwards;
+ *   - the measurement: seconds of jobs pin 24 MHz between hz_low and hz_high (within 0.1 %), 20 minutes within
+ *     a few Hz; a counter window that reads backwards is no sample; a firmware at 25 MHz falls outside the
+ *     bounds and its long jobs outside their windows; the bounds' arithmetic equals 128-bit integer division on
+ *     20000 crafted records (carries out of every limb) and keeps its edge rules.
+ */
+
+#define ITS_EPOCH UINT64_C(0x100000000) /* where the fake firmware's ITS clock stands at t = 0 */
+static uint64_t its_at(uint64_t t_us, uint64_t ticks_per_us) { return ITS_EPOCH + t_us * ticks_per_us; }
+static void its_put64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, 8); }
+static uint64_t its_get64(const uint8_t *b, size_t o) { uint64_t v; memcpy(&v, b + o, 8); return v; }
+
+/* One compute through the job layer: the fake firmware runs it from run0 to run1 us after the post, its ITS at
+ * tpu ticks per us (0: it writes none), then the KMD's spin retires it. *post_us, *retire_us: the fake clock
+ * when the job layer read the boot counter for each. */
+static int its_compute(struct agxw_g17_job *job, const uint8_t *pay, size_t bytes, uint64_t tag, uint64_t tpu,
+                       uint64_t run0, uint64_t run1, uint64_t *post_us, uint64_t *retire_us)
+{
+    uint64_t got = 0;
+    uint32_t polls = 0;
+    const uint32_t n = sess.c_jobs + 1u;
+    *post_us = now_us_v;
+    if (agxw_g17_job_submit_compute_ex(job, pay, bytes, NULL, tag) != 0)
+        return -1;
+    if (tpu != 0u)
+    {
+        its_put64(sess.g[G_CU_ITS].cpu, 0, its_at(*post_us + run0, tpu));
+        its_put64(sess.g[G_CU_ITS].cpu, 8, its_at(*post_us + run1, tpu));
+    }
+    now_us_v += run1 + 5u;
+    fw_retire(n);
+    (void)agxw_g17_job_service(job, &got);
+    const int rc = kmd_spin(job, &got, &polls);
+    *retire_us = now_us_v;
+    return rc == AGXW_G17_JOB_SERVICE_RETIRED && got == tag ? 0 : -2;
+}
+
+/* One render the same way: run[] = TA start, TA end, FS start, FS end in us after the post. */
+static int its_render(struct agxw_g17_job *job, const uint8_t *rp, uint64_t tag, uint64_t tpu,
+                      const uint64_t run[4], uint64_t *post_us, uint64_t *retire_us)
+{
+    uint64_t got = 0;
+    uint32_t polls = 0;
+    *post_us = now_us_v;
+    if (agxw_g17_job_submit_ex(job, rp, 320, NULL, tag, NULL) != 0)
+        return -1;
+    if (tpu != 0u)
+        for (unsigned i = 0; i < 4u; i++)
+            its_put64(sess.g[G_PS_SCENE].cpu, AGX16_SCENE_ITS + (i / 2u) * 0x20u + (i % 2u) * 8u,
+                      its_at(*post_us + run[i], tpu));
+    now_us_v += run[3] + 5u;
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &got);
+    const int rc = kmd_spin(job, &got, &polls);
+    *retire_us = now_us_v;
+    return rc == AGXW_G17_JOB_SERVICE_RETIRED && got == tag ? 0 : -2;
+}
+
+/* The bounds' arithmetic against the host's 128-bit integers: crafted records whose products carry out of
+ * every 32-bit limb, counter rates up to 64 bits, windows from 1 tick to 2^63 - 1, and the edge rules. */
+__extension__ typedef unsigned __int128 ts_u128;
+static uint64_t ref_mul_div(uint64_t a, uint64_t b, uint64_t d)
+{
+    const ts_u128 q = (ts_u128)a * b / d;
+    return q > (ts_u128)UINT64_MAX ? UINT64_MAX : (uint64_t)q;
+}
+static uint64_t ts_rand_state = UINT64_C(0x9e3779b97f4a7c15);
+static uint64_t ts_rand_bits(void) /* xorshift64*, then a random bit length: small and large values alike */
+{
+    ts_rand_state ^= ts_rand_state >> 12;
+    ts_rand_state ^= ts_rand_state << 25;
+    ts_rand_state ^= ts_rand_state >> 27;
+    const uint64_t v = ts_rand_state * UINT64_C(0x2545f4914f6cdd1d);
+    const unsigned len = (unsigned)(v >> 58) + 1u; /* 1..64 */
+    return len >= 64u ? v : v & ((UINT64_C(1) << len) - 1u);
+}
+static void ts_bounds_tests(void)
+{
+    struct agxw_g16_ts_calib c;
+    uint32_t bad = 0u, n = 0u;
+    for (uint32_t k = 0; k < 20000u; k++)
+    {
+        const uint64_t ticks = ts_rand_bits() | 1u, hz = ts_rand_bits() | 1u;
+        uint64_t wlow = ts_rand_bits() & (UINT64_MAX >> 1), whigh = ts_rand_bits() & (UINT64_MAX >> 2);
+        if (wlow == 0u)
+            wlow = 1u;
+        if (whigh == 0u)
+            whigh = 1u;
+        memset(&c, 0, sizeof c);
+        c.samples = 2u;
+        c.counter_hz = hz;
+        c.first.its_start = 7u;
+        c.last.its_end = 7u + ticks;
+        if (c.last.its_end <= 7u)
+            continue;
+        c.first.cpu_post = 0u; /* the latest retirement - first post = wlow; latest post - first retirement = whigh */
+        c.last.cpu_retire = wlow;
+        c.first.cpu_retire = 1u;
+        c.last.cpu_post = 1u + whigh;
+        agxw_g16_ts_calib_bounds(&c);
+        n++;
+        if (c.hz_low != ref_mul_div(ticks, hz, wlow) || c.hz_high != ref_mul_div(ticks, hz, whigh))
+        {
+            if (bad++ == 0u)
+                printf("     bounds: ticks 0x%llx hz 0x%llx windows 0x%llx 0x%llx: 0x%llx 0x%llx, want 0x%llx 0x%llx\n",
+                       (unsigned long long)ticks, (unsigned long long)hz, (unsigned long long)wlow,
+                       (unsigned long long)whigh, (unsigned long long)c.hz_low, (unsigned long long)c.hz_high,
+                       (unsigned long long)ref_mul_div(ticks, hz, wlow), (unsigned long long)ref_mul_div(ticks, hz, whigh));
+        }
+    }
+    CHECK(bad == 0u && n > 19000u, "G6 timestamps: the bounds equal 128-bit integer division in %u crafted records (%u off)",
+          n, bad);
+    memset(&c, 0, sizeof c);
+    c.samples = 2u;
+    c.counter_hz = UINT64_C(1000000000);
+    c.first.its_start = 100u;
+    c.last.its_end = 100u + 24000000u;
+    c.first.cpu_post = 0u;
+    c.first.cpu_retire = 10u;
+    c.last.cpu_post = 5u; /* the latest post not after the first retirement: no upper bound */
+    c.last.cpu_retire = UINT64_C(1000000000);
+    agxw_g16_ts_calib_bounds(&c);
+    CHECK(c.hz_low == 24000000u && c.hz_high == UINT64_MAX, "G6 timestamps: no upper bound before a second window");
+    c.last.cpu_retire = UINT64_C(1) << 63; /* a window of 2^63 counter ticks or more: refused, never divided */
+    agxw_g16_ts_calib_bounds(&c);
+    CHECK(c.hz_low == UINT64_MAX, "G6 timestamps: a window of 2^63 ticks is not divided by");
+    c.last.cpu_retire = UINT64_C(1000000000);
+    c.samples = 1u;
+    agxw_g16_ts_calib_bounds(&c);
+    CHECK(c.hz_low == 0u && c.hz_high == 0u, "G6 timestamps: one sample bounds nothing");
+    c.samples = 2u;
+    c.last.its_end = 100u;
+    agxw_g16_ts_calib_bounds(&c);
+    CHECK(c.hz_low == 0u && c.hz_high == 0u, "G6 timestamps: a latest end not after the first start bounds nothing");
+    c.last.its_end = 200u;
+    c.counter_hz = 0u;
+    agxw_g16_ts_calib_bounds(&c);
+    CHECK(c.hz_low == 0u && c.hz_high == 0u, "G6 timestamps: no counter rate bounds nothing");
+    agxw_g16_ts_calib_bounds(NULL);
+}
+
+/* the KMD's conversion (AgxwG17rTimestampHz, agxw_clock_ticks_to_ns) */
+static uint64_t kmd_ns(const struct agxw_g17_boot *b, uint64_t ticks)
+{
+    uint64_t ns = 0;
+    return agxw_clock_ticks_to_ns(agxw_g16_job_timestamp_hz(b), ticks, &ns) == AGXW_CLOCK_OK ? ns : 0u;
+}
+
+static void g6_timestamp_tests(struct agxw_g17_job *job, const uint8_t *pay, size_t pay_bytes, const uint8_t *rp,
+                               const struct agxw_g17_boot_ops *bops, const struct agxw_g17_boot_config *cfg,
+                               const struct agxw_g17_job_ops *jops, const struct agxw_g17_job_vm *jvm)
+{
+    static const uint64_t run[4] = {5u, 25u, 30u, 80u};
+    struct agxw_g16_ts_calib cal;
+    uint64_t p = 0, r = 0, s0 = 0, e0 = 0, ta0 = 0, ta1 = 0, fs0 = 0, fs1 = 0, tag = 0;
+    uint32_t polls = 0, gen, rgen, n;
+    const int stops0 = stops;
+    int rc, rc2;
+
+    ts_bounds_tests();
+
+    /* J715's CPU counter runs at 1 GHz (AgxwTicksPerUs 1000 in s184 and s188): the boot counter and the ITS differ */
+    ctr_per_us = 1000u;
+    boot.config.counter_hz = UINT64_C(1000000000);
+
+    /* ---- gate off: what the KMD sees is what it saw before G6 (T1) ---- */
+    CHECK(agxw_g16_job_firmware_timestamps(&boot) == 0 && !sess.its_per_job &&
+              agxw_g16_job_timestamp_hz(&boot) == UINT64_C(1000000000),
+          "G6 timestamps: gate off: no firmware timestamps, ticks at the boot counter's rate (1 GHz)");
+    CHECK(agxw_g16_job_timestamp_calibration(job, &cal) == AGXW_G17_JOB_ERR_STATE && cal.magic == 0u,
+          "G6 timestamps: gate off: no calibration record (nothing to persist)");
+    its_put64(sess.g[G_CU_ITS].cpu, 0, its_at(1u, 24u));
+    its_put64(sess.g[G_CU_ITS].cpu, 8, its_at(2u, 24u));
+    rc = its_compute(job, pay, pay_bytes, 0xa000, 0u, 0u, 30u, &p, &r);
+    gen = job->compute_generation;
+    CHECK(rc == 0 && its_get64(sess.g[G_CU_ITS].cpu, 0) == its_at(1u, 24u) &&
+              its_get64(sess.g[G_CU_ITS].cpu, 8) == its_at(2u, 24u),
+          "G6 timestamps: gate off: agx16 left the ITS cells as they were (%d)", rc);
+    rc = agxw_g17_job_read_compute_timestamps(job, gen, &s0, &e0);
+    CHECK(rc == 1 && s0 == p * 1000u && e0 == r * 1000u,
+          "G6 timestamps: gate off: a compute's span is the boot counter before its post and at its retirement, as "
+          "before G6 (%llu..%llu)", (unsigned long long)s0, (unsigned long long)e0);
+    CHECK(agxw_g17_job_read_compute_timestamps(job, gen - 1u, &s0, &e0) == 0,
+          "G6 timestamps: gate off: only the last compute's span, as before");
+    rc = its_render(job, rp, 0xa001, 0u, run, &p, &r);
+    rgen = job->generation;
+    rc2 = agxw_g17_job_read_timestamps(job, rgen, &ta0, &ta1, &fs0, &fs1);
+    CHECK(rc == 0 && rc2 == 1 && ta0 == p * 1000u && fs0 == p * 1000u && ta1 == r * 1000u && fs1 == r * 1000u,
+          "G6 timestamps: gate off: a render's one span covers TA and FS, as before (%d, %d)", rc, rc2);
+    {
+        const struct agxw_g17_params_identity id = {
+            .id_version = 0x0a021100u, .id_counts_1 = 0x0011010au, .core_masks = {0x3ffu, 0u, 0u}};
+        static struct agxw_g17_params_global before, after;
+        rc = agxw_g17_params_build(&id, agxw_profile_lookup(AGXW_PROFILE_J715), &before);
+        after = before;
+        after.features |= agxw_g16_job_gated_features(&boot, 0u);
+        CHECK(rc == AGXW_G17_PARAMS_OK && before.features == 0u && memcmp(&before, &after, sizeof before) == 0,
+              "G6 gates: gates off: J715's GET_PARAMS reply byte for byte as before (features 0) (%d)", rc);
+        CHECK(agxw_g16_job_gated_features(&boot, AGXW_G16_GATE_TIMESTAMPS) == 0u,
+              "G6 gates: the timestamp gate without the mode advertises nothing (T8)");
+    }
+
+    /* ---- soft faults (S1) and the fault reports (S2) ---- */
+    CHECK(agxw_g16_job_soft_faults(&boot) == 1 &&
+              agxw_g16_job_gated_features(&boot, AGXW_G16_GATE_SOFT_FAULTS) == AGXW_G17_FEATURE_SOFT_FAULTS,
+          "G6 gates: soft faults: InitData's word at 3 and the gate: SOFT_FAULTS");
+    wr32(sess.obj[AGX16_GLOBALS].cpu, AGX16_GLOBALS_SOFT_FAULTS, 0u);
+    CHECK(agxw_g16_job_soft_faults(&boot) == 0 &&
+              agxw_g16_job_gated_features(&boot, AGXW_G16_GATE_SOFT_FAULTS) == 0u,
+          "G6 gates: soft faults: the word not 3: not advertised, gate or not");
+    wr32(sess.obj[AGX16_GLOBALS].cpu, AGX16_GLOBALS_SOFT_FAULTS, AGX16_SOFT_FAULTS_ON);
+    CHECK(agxw_g16_job_soft_faults(NULL) == 0 && agxw_g16_job_gated_features(NULL, 3u) == 0u &&
+              agxw_g16_job_firmware_timestamps(NULL) == 0,
+          "G6 gates: no boot: nothing");
+    {
+        const uint32_t events0 = sess.rec.fault_events;
+        uint32_t saved[4], last[4];
+        memcpy(saved, sess.rec.last_fault_event, sizeof saved);
+        sess.rec.fault_events = 3u;
+        sess.rec.last_fault_event[0] = 4u;
+        sess.rec.last_fault_event[3] = 0x1234u;
+        CHECK(agxw_g16_job_fault_events(&boot, last) == 3u && last[0] == 4u && last[3] == 0x1234u &&
+                  agxw_g16_job_fault_events(&boot, NULL) == 3u,
+              "G6 gates: the fault reports agx16 drained and the last one's words (S2)");
+        sess.rec.fault_events = events0;
+        memcpy(sess.rec.last_fault_event, saved, sizeof saved);
+    }
+
+    /* ---- the enable (T8): with the session idle only; the mode stays ---- */
+    n = sess.c_jobs + 1u;
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0xa002);
+    rc2 = agxw_g16_job_enable_firmware_timestamps(&boot);
+    CHECK(rc == 0 && rc2 == AGXW_G17_JOB_ERR_BUSY && !sess.its_per_job,
+          "G6 gates: no enable while a job is in flight: BUSY, the mode unchanged (%d)", rc2);
+    fw_retire(n);
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    {
+        static struct agxw_g17_boot none;
+        CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && agxw_g16_job_enable_firmware_timestamps(&none) == AGXW_G17_JOB_ERR_STATE &&
+                  agxw_g16_job_enable_firmware_timestamps(NULL) == AGXW_G17_JOB_ERR_STATE,
+              "G6 gates: no enable without a running session: STATE");
+    }
+    rc = agxw_g16_job_enable_firmware_timestamps(&boot);
+    CHECK(rc == 0 && sess.its_per_job && agxw_g16_job_firmware_timestamps(&boot) == 1 &&
+              agxw_g16_job_timestamp_hz(&boot) == AGXW_G16_JOB_ITS_HZ,
+          "G6 gates: enabled between jobs: firmware timestamps at 24 MHz, the rate the KMD converts at (%d)", rc);
+    CHECK(agxw_g16_job_gated_features(&boot, AGXW_G16_GATE_TIMESTAMPS) == AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED &&
+              agxw_g16_job_gated_features(&boot, AGXW_G16_GATE_TIMESTAMPS | AGXW_G16_GATE_SOFT_FAULTS) ==
+                  (AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED | AGXW_G17_FEATURE_SOFT_FAULTS) &&
+              agxw_g16_job_gated_features(&boot, 0u) == 0u,
+          "G6 gates: the mode on: GPU_TIMESTAMPS_PUBLISHED with the gate, both with both, none without");
+
+    /* ---- gate on: each job's own ITS (T1, T3) ---- */
+    its_put64(sess.g[G_CU_ITS].cpu, 0, its_at(1u, 24u));
+    its_put64(sess.g[G_CU_ITS].cpu, 8, its_at(2u, 24u));
+    n = sess.c_jobs + 1u;
+    p = now_us_v;
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0xa010);
+    CHECK(rc == 0 && its_get64(sess.g[G_CU_ITS].cpu, 0) == 0u && its_get64(sess.g[G_CU_ITS].cpu, 8) == 0u,
+          "G6 timestamps: each job's own start: the post cleared the ITS cells (T3) (%d)", rc);
+    its_put64(sess.g[G_CU_ITS].cpu, 0, its_at(p + 10u, 24u));
+    its_put64(sess.g[G_CU_ITS].cpu, 8, its_at(p + 60u, 24u));
+    now_us_v += 65u;
+    fw_retire(n);
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    const uint32_t gen1 = job->compute_generation;
+    rc2 = agxw_g17_job_read_compute_timestamps(job, gen1, &s0, &e0);
+    const uint64_t first_s = s0, first_e = e0;
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && rc2 == 1 && s0 == its_at(p + 10u, 24u) && e0 == its_at(p + 60u, 24u),
+          "G6 timestamps: gate on: a compute's start and end are the firmware's (%llx..%llx)", (unsigned long long)s0,
+          (unsigned long long)e0);
+    CHECK(kmd_ns(&boot, e0) - kmd_ns(&boot, s0) == 50000u && kmd_ns(&boot, s0) != 0u,
+          "G6 timestamps: the KMD converts at 24 MHz: the 50 us job is 50000 ns (%llu)",
+          (unsigned long long)(kmd_ns(&boot, e0) - kmd_ns(&boot, s0)));
+    now_us_v += 1000000u;
+    rc = its_compute(job, pay, pay_bytes, 0xa011, 24u, 3u, 403u, &p, &r);
+    const uint32_t gen2 = job->compute_generation;
+    uint64_t s1 = 0, e1 = 0;
+    rc2 = agxw_g17_job_read_compute_timestamps(job, gen2, &s1, &e1);
+    CHECK(rc == 0 && rc2 == 1 && s1 == its_at(p + 3u, 24u) && e1 == its_at(p + 403u, 24u) &&
+              kmd_ns(&boot, e1) - kmd_ns(&boot, s1) == 400000u && kmd_ns(&boot, s1) > kmd_ns(&boot, e0),
+          "G6 timestamps: the next compute has its own start (not the first job's), 400 us, after the last (%d)", rc);
+    rc2 = agxw_g17_job_read_compute_timestamps(job, gen1, &s0, &e0);
+    CHECK(rc2 == 1 && s0 == first_s && e0 == first_e,
+          "G6 timestamps: the earlier generation stays readable (G15C's last 64 kept)");
+    rc = its_render(job, rp, 0xa012, 24u, run, &p, &r);
+    rgen = job->generation;
+    rc2 = agxw_g17_job_read_timestamps(job, rgen, &ta0, &ta1, &fs0, &fs1);
+    CHECK(rc == 0 && rc2 == 1 && ta0 == its_at(p + 5u, 24u) && ta1 == its_at(p + 25u, 24u) &&
+              fs0 == its_at(p + 30u, 24u) && fs1 == its_at(p + 80u, 24u),
+          "G6 timestamps: gate on: a render's TA and FS pairs are the firmware's (%d, %d)", rc, rc2);
+    CHECK(ta0 < ta1 && ta1 < fs0 && fs0 < fs1 && kmd_ns(&boot, ta0) > kmd_ns(&boot, e1) &&
+              kmd_ns(&boot, fs1) - kmd_ns(&boot, ta0) == 75000u,
+          "G6 timestamps: monotonic within the render and after the last compute; TA start to FS end 75000 ns");
+    CHECK(agxw_g17_job_read_timestamps(job, rgen + 1u, &ta0, &ta1, &fs0, &fs1) == 0 &&
+              agxw_g17_job_read_compute_timestamps(job, gen2 + 1u, &s0, &e0) == 0,
+          "G6 timestamps: a generation that has not retired reads nothing");
+
+    /* ---- what the firmware may get wrong (T4, T5) ---- */
+    rc = its_compute(job, pay, pay_bytes, 0xa013, 0u, 0u, 20u, &p, &r);
+    rc2 = agxw_g17_job_read_compute_timestamps(job, job->compute_generation, &s0, &e0);
+    CHECK(rc == 0 && rc2 == 1 && s0 == 0u && e0 == 0u,
+          "G6 timestamps: a job that writes no ITS reads 0, 0 (the KMD writes its no-time) (%d)", rc);
+    n = sess.c_jobs + 1u;
+    p = now_us_v;
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0xa014);
+    its_put64(sess.g[G_CU_ITS].cpu, 0, its_at(p + 50u, 24u));
+    its_put64(sess.g[G_CU_ITS].cpu, 8, its_at(p + 10u, 24u));
+    now_us_v += 60u;
+    fw_retire(n);
+    (void)agxw_g17_job_service(job, &tag);
+    (void)kmd_spin(job, &tag, &polls);
+    rc2 = agxw_g17_job_read_compute_timestamps(job, job->compute_generation, &s0, &e0);
+    CHECK(rc == 0 && rc2 == 1 && s0 == 0u && e0 == 0u, "G6 timestamps: an end before its start reads 0, 0 (%d)", rc);
+    /* a render whose FS stage wrote no ITS: the post cleared its cells and nothing came */
+    p = now_us_v;
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0xa015, NULL);
+    its_put64(sess.g[G_PS_SCENE].cpu, AGX16_SCENE_ITS, its_at(p + 5u, 24u));
+    its_put64(sess.g[G_PS_SCENE].cpu, AGX16_SCENE_ITS + 8u, its_at(p + 25u, 24u));
+    now_us_v += 85u;
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    (void)kmd_spin(job, &tag, &polls);
+    rc2 = agxw_g17_job_read_timestamps(job, job->generation, &ta0, &ta1, &fs0, &fs1);
+    CHECK(rc == 0 && rc2 == 1 && ta0 == its_at(p + 5u, 24u) && ta1 == its_at(p + 25u, 24u) && fs0 == 0u && fs1 == 0u,
+          "G6 timestamps: a render whose FS wrote no ITS: its TA pair, FS 0, 0 (%d)", rc);
+    rc = agxw_g16_job_timestamp_calibration(job, &cal);
+    CHECK(rc == 0 && cal.missing == 3u && cal.backwards == 0u && cal.samples == 3u,
+          "G6 timestamps: the three jobs without a usable ITS counted missing (T4), none backwards (%u, %u, %u)",
+          cal.missing, cal.backwards, cal.samples);
+    /* an ITS clock that went back: a start before the last sample's end */
+    n = sess.c_jobs + 1u;
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0xa016);
+    its_put64(sess.g[G_CU_ITS].cpu, 0, its_at(1u, 24u));
+    its_put64(sess.g[G_CU_ITS].cpu, 8, its_at(2u, 24u));
+    now_us_v += 10u;
+    fw_retire(n);
+    (void)agxw_g17_job_service(job, &tag);
+    (void)kmd_spin(job, &tag, &polls);
+    rc2 = agxw_g16_job_timestamp_calibration(job, &cal);
+    CHECK(rc == 0 && rc2 == 0 && cal.backwards == 1u && cal.samples == 4u,
+          "G6 timestamps: a start before the last end counted backwards, not clamped (T5) (%u)", cal.backwards);
+    /* the retirement polled on a CPU whose counter reads behind the post's (aura's per-vCPU offsets, I3) */
+    n = sess.c_jobs + 1u;
+    p = now_us_v;
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0xa017);
+    its_put64(sess.g[G_CU_ITS].cpu, 0, its_at(p + 3u, 24u));
+    its_put64(sess.g[G_CU_ITS].cpu, 8, its_at(p + 20u, 24u));
+    now_us_v -= 1000u;
+    fw_retire(n);
+    (void)agxw_g17_job_service(job, &tag);
+    rc2 = kmd_spin(job, &tag, &polls);
+    const uint64_t behind = now_us_v;
+    now_us_v = p + 30u;
+    rc = rc == 0 && rc2 == AGXW_G17_JOB_SERVICE_RETIRED && behind < p ? agxw_g16_job_timestamp_calibration(job, &cal) : -1;
+    CHECK(rc == 0 && cal.missing == 4u && cal.samples == 4u && cal.backwards == 1u &&
+              agxw_g17_job_read_compute_timestamps(job, job->compute_generation, &s0, &e0) == 1 &&
+              s0 == its_at(p + 3u, 24u) && e0 == its_at(p + 20u, 24u),
+          "G6 timestamps: a counter window that reads backwards is no sample (I3); the job's ITS still read (%d)", rc);
+
+    /* ---- the measurement (T2): seconds of jobs pin the rate ---- */
+    for (uint32_t k = 0; k < 3u; k++)
+    {
+        now_us_v += 1000000u;
+        rc = its_compute(job, pay, pay_bytes, 0xa020 + k, 24u, 3u, 40u, &p, &r);
+        CHECK(rc == 0, "G6 timestamps: measured compute %u retired (%d)", k, rc);
+    }
+    rc = agxw_g16_job_timestamp_calibration(job, &cal);
+    CHECK(rc == 0 && cal.magic == AGXW_G16_TS_CALIB_MAGIC && cal.version == AGXW_G16_TS_CALIB_VERSION &&
+              cal.size == sizeof cal && cal.its_hz == AGXW_G16_JOB_ITS_HZ && cal.counter_hz == UINT64_C(1000000000) &&
+              cal.samples == 7u && cal.missing == 4u && cal.updates == 2u * (cal.samples + cal.missing) &&
+              cal.first.generation == gen1 && cal.first.kind == AGX16_JOB_COMPUTE &&
+              cal.last.generation == job->compute_generation,
+          "G6 timestamps: the record: 7 samples, 4 missing, first = the first ITS job, last = the latest (%d)", rc);
+    CHECK(cal.hz_low != 0u && cal.hz_low <= AGXW_G16_JOB_ITS_HZ && cal.hz_high >= AGXW_G16_JOB_ITS_HZ &&
+              cal.hz_high - cal.hz_low < AGXW_G16_JOB_ITS_HZ / 1000u && cal.outside == 0u,
+          "G6 timestamps: the bounds hold 24 MHz within 0.1 %% (%llu .. %llu), no job outside its window",
+          (unsigned long long)cal.hz_low, (unsigned long long)cal.hz_high);
+    /* 20 minutes on: ITS ticks times the counter's rate pass 2^64, the exact 128-bit path */
+    now_us_v += UINT64_C(1200000000);
+    rc = its_compute(job, pay, pay_bytes, 0xa023, 24u, 3u, 40u, &p, &r);
+    rc2 = agxw_g16_job_timestamp_calibration(job, &cal);
+    CHECK(rc == 0 && rc2 == 0 && cal.samples == 8u &&
+              (cal.last.its_end - cal.first.its_start) > UINT64_MAX / cal.counter_hz &&
+              cal.hz_low <= AGXW_G16_JOB_ITS_HZ && cal.hz_high >= AGXW_G16_JOB_ITS_HZ &&
+              cal.hz_high - cal.hz_low < 50u,
+          "G6 timestamps: 20 minutes of jobs: 24 MHz within %llu .. %llu (products past 2^64, exact)",
+          (unsigned long long)cal.hz_low, (unsigned long long)cal.hz_high);
+    CHECK(cal.max_its_span == 400u * 24u && cal.max_cpu_span >= 400u * 1000u,
+          "G6 timestamps: the longest job (400 us) and its counter window kept");
+    {
+        /* the record as the KMD persists it, for targets/j715/tools/decode-j715-tscalib.py */
+        const uint8_t *b = (const uint8_t *)&cal;
+        printf("     AgxwJ715TsCalib = ");
+        for (size_t i = 0; i < sizeof cal; i++)
+            printf("%02x", b[i]);
+        printf("\n");
+    }
+    CHECK(!job->faulted && !boot.faulted && stops == stops0, "G6 timestamps: nothing faulted, no ASC stop");
+
+    /* ---- a firmware whose ITS runs at 25 MHz: 24 MHz outside the bounds, long jobs outside their windows ---- */
+    {
+        static struct agxw_g17_boot boot8;
+        static struct agxw_g17_job job8;
+        rc = agxw_g17_boot_run(&boot8, bops, cfg);
+        boot8.config.counter_hz = UINT64_C(1000000000);
+        rc |= agxw_g17_job_open_compute(&job8, &boot8, jops, NULL, jvm, pay, pay_bytes);
+        CHECK(rc == 0 && job8.published && agxw_g16_job_firmware_timestamps(&boot8) == 1,
+              "G6 timestamps: another job on the session (the mode is the session's) (%d)", rc);
+        for (uint32_t k = 0; k < 2u; k++)
+        {
+            now_us_v += 1000000u;
+            rc = its_compute(&job8, pay, pay_bytes, 0xa030 + k, 25u, 0u, 10000u, &p, &r);
+            CHECK(rc == 0, "G6 timestamps: a 10 ms job at 25 MHz retired (%d)", rc);
+        }
+        rc = agxw_g16_job_timestamp_calibration(&job8, &cal);
+        CHECK(rc == 0 && cal.samples == 2u && cal.hz_low > AGXW_G16_JOB_ITS_HZ && cal.hz_high >= cal.hz_low &&
+                  cal.outside == 2u,
+              "G6 timestamps: a 25 MHz ITS: 24 MHz below the bounds (%llu .. %llu), both 10 ms jobs outside their "
+              "windows (%u)", (unsigned long long)cal.hz_low, (unsigned long long)cal.hz_high, cal.outside);
+    }
+
+    /* the rest of the suite as before G6 part 2: the mode off (the test's own reset), the counter at 24 per us */
+    sess.its_per_job = false;
+    ctr_per_us = 24u;
+    boot.config.counter_hz = UINT64_C(24000000);
+}
+
 static void recovery_tests(struct agxw_g17_job *job, const uint8_t *pay, size_t pay_bytes,
                            const uint8_t *rp)
 {
@@ -806,6 +1582,40 @@ static void recovery_tests(struct agxw_g17_job *job, const uint8_t *pay, size_t 
         (void)agxw_g17_job_service(job, &tag);
         rc = kmd_spin(job, &tag, &polls);
         CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x8101, "recovery: the next render retires (%d)", rc);
+    }
+
+    /* ---- G6: a layered render whose TPC runs into its chunks halts before its TA stage ends ---- */
+    {
+        static uint8_t lp[528];
+        struct agx16_cmd_render lc;
+        render_command(lp, UINT64_C(0x200000000) + 0x100u);
+        memcpy(&lc, lp, sizeof lc);
+        lc.width_px = 2048u;
+        lc.height_px = 2048u;
+        lc.layers = 64u;
+        lc.utile_width_px = 16u;
+        lc.utile_height_px = 16u;
+        memcpy(lp, &lc, sizeof lc);
+        rc = agxw_g17_job_prepare_graphics_ex(job, lp, 320, NULL);
+        rc |= agxw_g17_job_submit_ex(job, lp, 320, NULL, 0x8150, NULL);
+        const uint64_t ltpc = sess.job.tpc_dirty;
+        tpc_fill(ltpc, 0xcc);
+        fwr.halt = 1;
+        fw_run(500);
+        const int halted = agxw_g17_job_service(job, &tag);
+        fwr.tpc_check = ltpc;
+        const int rr = agxw_g17_job_recover(job);
+        fwr.tpc_check = 0u;
+        CHECK(rc == 0 && halted == AGXW_G17_JOB_ERR_FIRMWARE && rr == 0 && ltpc == UINT64_C(8) << 20 &&
+                  fwr.tpc_at_2 == 1 && sess.rec.tpc_cleared == ltpc && tpc_zero(ltpc),
+              "recovery (G6): a 64-layer render's 8 MiB of TPC, its two chunks included, cleared before the answer "
+              "(%d, %d, %d)", rc, halted, rr);
+        rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x8151, NULL);
+        fw_retire_render();
+        (void)agxw_g17_job_service(job, &tag);
+        const int next = kmd_spin(job, &tag, &polls);
+        CHECK(rc == 0 && next == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x8151,
+              "recovery (G6): the next render retires (%d, %d)", rc, next);
     }
 
     /* ---- further halts while the job layer drains ---- */
@@ -994,6 +1804,12 @@ int main(void)
     sess.ops = &pops;
     sess.r.asc = 0x302600000ull; sess.r.sgx = 0x300000000ull;
     sess.render = true; sess.pb_heap_blocks = 64;
+    /* G6: as J715Run sets it */
+    sess.room.max_layers = AGX16_MAX_LAYERS;
+    sess.room.grow[AGX16_SPAN_TPC] = AGX16_GROW_TPC_MAX;
+    sess.room.grow[AGX16_SPAN_TILEMAP] = AGX16_GROW_TILEMAP_MAX;
+    sess.room.grow[AGX16_SPAN_PB] = AGX16_GROW_PB_MAX;
+    sess.room.partial_zs_store = true;
     {
         static const uint32_t core_mhz[16] = {0, 338, 618, 796, 836, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338, 1326, 1470};
         static const uint32_t core_mv[16] = {125, 635, 645, 680, 725, 725, 785, 785, 845, 845, 885, 885, 930, 930, 1005, 1005};
@@ -1271,12 +2087,12 @@ int main(void)
               refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_PARSE, AGXW_G17_TRANSLATE_PAYLOAD_TAIL) &&
               refusal_field(&job, rbad, 320) == AGXW_G17_UAPI_RENDER_TIMESTAMP_COPIES,
           "refusal: render with a timestamp copy: PAYLOAD_TAIL, the line names 0x100 (%d)", rc);
-    MUTATE(c.layers = 2u);
+    MUTATE(c.layers = 2049u); /* G6: layered targets up to 2048 layers; one more is refused */
     rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
     CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
               refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_LAYERS) &&
-              job.refusal.command[2] == 2u && refusal_field(&job, rbad, 320) == 0x98u,
-          "refusal: render layers 2: LAYERS, the line names 0x98 (%d)", rc);
+              job.refusal.command[2] == 2049u && refusal_field(&job, rbad, 320) == 0x98u,
+          "refusal: render layers 2049: LAYERS, the line names 0x98 (%d)", rc);
     MUTATE(c.samples = 3u);
     rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
     CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
@@ -1326,7 +2142,8 @@ int main(void)
               job.refusal.detail.range_access == (uint32_t)AGXW_G17_GPU_WRITE && job.refusal.detail.covers_calls == 2u &&
               refusal_field(&job, rbad, 320) == 0x48u,
           "refusal: render depth buffer read-only: ADDRESS_RANGE, write, the line names 0x48 (%d)", rc);
-    /* agx16's own post refuses a target beyond pass slot 0's TPC: evidence, no fault, nothing posted */
+    /* agx16's own post refuses a target beyond pass slot 0's TPC: evidence, no fault, nothing posted (a submit
+     * without the prepare that would make room for it: G6 below) */
     MUTATE(c.width_px = 16384u; c.height_px = 16384u);
     rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
     const int big = agxw_g17_job_submit_ex(&job, rbad, 320, NULL, 0x6005, NULL);
@@ -1396,6 +2213,12 @@ int main(void)
               "refusal: attachment and compute refusals leave the job and boot unfaulted, no ASC stop");
     }
 
+    /* ======== G6: render coverage on the live job ======== */
+    g6_tests(&job, &A, &B, &jvm, &jvmB, ttbA, ttbB);
+
+    /* ======== G6 part 2: firmware timestamps and soft faults on the live job ======== */
+    g6_timestamp_tests(&job, pay, sizeof pay, rp, &bops, &cfg, &jops, &jvm);
+
     /* ======== G4: same-boot recovery on the live job ======== */
     recovery_tests(&job, pay, sizeof pay, rp);
     sess.recover = false; /* the timeout below is the pre-G4 path */
@@ -1421,7 +2244,7 @@ int main(void)
     rc = agxw_g17_boot_run(&boot2, &bops, &cfg);
     rc |= agxw_g17_boot_replace_context(&boot2, 5, ttbA, 0);
     CHECK(rc == 0 && boot2.running, "boot 2 running, TTBAT[5] = A (%d)", rc);
-    MUTATE(c.layers = 2u);
+    MUTATE(c.layers = 2049u);
     rc = agxw_g17_job_open(&job2, &boot2, &jops, NULL, &jvm, rbad, 320);
     CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED && !job2.published && boot2.job_contexts == 0u &&
               refusal_is(&job2, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_LAYERS),
@@ -1440,6 +2263,19 @@ int main(void)
     rc |= agxw_g17_boot_replace_context(&boot3, 5, ttbA, 0);
     rc |= agxw_g17_job_open_compute(&job3, &boot3, &jops, NULL, &jvm, pay, sizeof pay);
     CHECK(rc == 0 && job3.published, "boot 3: a compute job opened (%d)", rc);
+    {
+        /* G6: a job opened after the spans grew has their chunks in its census, mapped */
+        const struct agxw_g17_job_object *l3[AGXW_G17_JOB_MAX_USER_OBJECTS];
+        const uint32_t n3 = agxw_g17_job_collect_objects(&job3, l3, AGXW_G17_JOB_MAX_USER_OBJECTS);
+        uint32_t c3 = 0;
+        int has = 0;
+        for (uint32_t i = 0; i < n3; i++)
+            has |= l3[i]->va == sess.room.chunk[sess.room.chunks - 1u].client;
+        CHECK(sess.room.chunks != 0u && has && job3.retired_target_count == sess.room.chunks &&
+                  kmd_census_ok(&job3, &A, &c3) && c3 == n3,
+              "G6: a job opened after growth has the %u chunks in its census, mapped (%u records)",
+              sess.room.chunks, c3);
+    }
     {
         /* the firmware's TA queue is no longer where agx16 left it */
         const uint32_t w = agx16_get32(sess.g[G_TA_QSTATE].cpu, AGX16_QSTATE_WRITE);

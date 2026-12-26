@@ -1024,16 +1024,16 @@ static uint32_t AgxwG17rDriverRootIdx(const AGXW_G17R_STATE *St)
 }
 
 /* The tick rate of agxw_g17_job_read_timestamps / read_compute_timestamps: the
- * GPU's 24 MHz stamps on the firmware backends. J715 (G16G): the agx16 job
- * backend measures each job on the CPU counter (CNTVCT_EL0 at the boot's
- * counter_hz, CNTFRQ_EL0: about 1 GHz measured on T8132), so its ticks are
- * converted at that rate; agxw_clock_ticks_to_ns refuses any rate but 1 GHz and
+ * GPU's 24 MHz stamps on the firmware backends. J715 (G16G): the job backend's
+ * (agxw_g16_job_timestamp_hz): by default it measures each job on the CPU counter
+ * (CNTVCT_EL0 at the boot's counter_hz, CNTFRQ_EL0: about 1 GHz measured on
+ * T8132), so its ticks are converted at that rate; with the G6 timestamp gate the
+ * firmware's ITS at 24 MHz. agxw_clock_ticks_to_ns refuses any rate but 1 GHz and
  * 24 MHz, and the caller then writes its "no time" value instead. */
 static uint64_t AgxwG17rTimestampHz(const AGXW_G17R_STATE *St)
 {
-    if (St != NULL && St->Boot != NULL && St->Boot->config.g16 != NULL &&
-        St->Boot->config.counter_hz != 0u)
-        return St->Boot->config.counter_hz;
+    if (St != NULL && St->Boot != NULL && St->Boot->config.g16 != NULL)
+        return agxw_g16_job_timestamp_hz(St->Boot);
     return UINT64_C(24000000);
 }
 
@@ -3344,6 +3344,8 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
                                     (ULONG)sizeof(policy));
             }
             AgxwG17rWriteHangDiag(st, Adapter, key);
+            if (st->Boot != NULL && st->Boot->config.g16 != NULL) /* G6: what J715's gates turned on */
+                AgxwJ715PersistGated(Adapter, key, st->Boot, st->SharedJob);
             if (urgent != 0)
                 (VOID)ZwFlushKey(key);
             ZwClose(key);
@@ -7823,8 +7825,10 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
         NTSTATUS status = AgxwPrimaryWritesValidateLocked(St->Adapter, PrimaryWrites, TRUE);
         if (!NT_SUCCESS(status)) return status;
     }
-    /* J715 keeps the prepare it ran before G4 (session 184's render path): its submit checks again,
-     * and the census never grows. */
+    /* J715 keeps the prepare it ran before G4 (session 184's render path) before every render: its
+     * submit checks again. Since G6 that prepare may grow agx16's render spans: the new census
+     * records come at the end, already mapped in this VM, and retired_target_count moves, so the
+     * refresh below verifies them and every other VM maps them at its next hand-off. */
     if (!compute && !(AgxwG17rIsV27Recoverable(St->Boot) && St->Boot->config.g16 == NULL &&
                       Vm->Job->graphics_ready))
     {

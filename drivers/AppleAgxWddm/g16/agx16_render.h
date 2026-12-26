@@ -45,11 +45,19 @@ extern "C" {
 #define AGX16_FS_SCENE_FIELD 0x54u
 #define AGX16_FS_HEAD_ACTIVE 0x470u
 #define AGX16_FS_TAIL_ACTIVE 0x780u
+#define AGX16_FS_PARTIAL_ZLS 0x938u /* the partial pass's ZLS control (G15C writes its store rule here; G6) */
+#define AGX16_ZLS_S_STORE    (1ull << 18) /* Mesa genxml ZLS Control */
+#define AGX16_ZLS_Z_STORE    (1ull << 19)
 #define AGX16_TS_RECORD      0x4cu
 #define AGX16_FS_SEQ_CAPACITY (AGX16_FS_SEQ_SIZE + 8u * AGX16_TS_RECORD)
 
 #define AGX16_SCENE_SIZE     0x4000u
 #define AGX16_SCENE_ACTIVE   0x800u
+/* The firmware's internal timestamps (ITS) of a render, in its pass slot's scene: the TA work's internal pair
+ * (+0x8c8, +0x8d0) points at +0x00/+0x08 from here and the FS work's (+0xc10, +0xc18) at +0x20/+0x28 (start, end;
+ * aurora's encoders; Glass's G15C points the same work words at its ITS slab at the same offsets). +0x10/+0x18 and
+ * +0x30/+0x38 hold the user timestamp pointers. Every render clears the 0x40 bytes before its post. */
+#define AGX16_SCENE_ITS      0x600u
 #define AGX16_INITBM_SIZE    0x20u
 #define AGX16_RENDER_BARRIER_SIZE 0x40u
 #define AGX16_RENDER_WAIT_UUID 0x3d420u

@@ -1,0 +1,16 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// vkg6 --test ts: a kernel whose length is set by iters (xorshift32, data dependent, so it cannot be folded).
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) writeonly buffer Out { uint o[]; } outb;
+layout(push_constant) uniform PC { uint iters; uint seed; } pc;
+void main()
+{
+    uint x = pc.seed ^ (gl_GlobalInvocationID.x * 0x9E3779B9u + 1u);
+    for (uint i = 0u; i < pc.iters; i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+    }
+    outb.o[gl_GlobalInvocationID.x] = x;
+}

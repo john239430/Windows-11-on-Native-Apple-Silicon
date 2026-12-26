@@ -80,6 +80,12 @@ Status:
   passed (handshake 1 -> 2 -> 3 in 1,086 us, fault bank 0 read, the other process and the next job unharmed); the
   never-ending kernel failed (TDR at 2,078 ms, the recovery in the reset path failed at step 18, then CreateDevice
   returned 0xC0000017).
+- Package 0.2.715.8 (G6 on 0.2.715.6: layered targets, parameter-buffer, TPC and tilemap growth, firmware
+  timestamps and soft faults behind gates), session 191 (2026-12-26): 33 of 35 checks; cube map in one layered pass,
+  the PB grown to its cap at 8192x8192 and a heavy scene's partial renders exact and byte for byte agx16kmd's;
+  timestamps monotonic (firmware clock 25.994 MHz). Open: a 2048-layer array (same wrong words on agx16kmd) and
+  out-of-bounds reads (12 words not zero; soft faults stay off).
+- Package 0.2.715.12: G3, G4, G5 and G6 together (the j715 branch after the G6 merge).
 - Package 0.2.715.7 (0.2.715.6 plus Direct3D, step G5: submit private v6 for offscreen work, the D3D11 and D3D12
   drivers registered), session 190 (2026-12-26): the D3D runtime loads AuroraD3D11Triton.dll and AuroraD3D12.dll
   for this adapter and DXGI lists it; journal clean, adapter up, GPU-side results exact; but with v6 the CPU sees
