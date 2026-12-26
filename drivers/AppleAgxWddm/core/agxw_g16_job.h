@@ -25,6 +25,10 @@
  * Compute and render (the 320-byte drm_asahi_cmd_render prefix); each command's
  * attachment lists come through agxw_g16_job_set_attachments, and a VM hand-off that
  * changes the roots starts a new binding generation (G15C's rule).
+ *
+ * Two outcomes (FAILURE-MODES-g16g-25g83.md): a refusal (nothing reached the firmware; the job
+ * and boot stay unfaulted, a command check fills job->refusal, nothing stays armed) or a loss
+ * (agx16 found the firmware's state unknown; the job and boot fault, S1, the ASC stops).
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -33,6 +37,20 @@
 #if defined(__cplusplus)
 extern "C" {
 #endif
+
+/* agx16's settle on J715 (agx16_session.settle_us, set by the KMD's J715 start): how long every
+ * completion sign of a job must hold before agx16 retires it. The rule is agx16's
+ * (agx16_session_poll) and does not change. The settle stays below the KMD's needs_settle spin,
+ * AGXW_G16_JOB_KMD_SPIN_POLLS service calls at least AGXW_G16_JOB_KMD_SPIN_STALL_US apart
+ * (AgxwG17RenderService, km/AppleAgxWddmUnifiedRender.c), so a job whose signs held at the spin's
+ * first poll retires inside the spin instead of at the next 250 us poll tick
+ * (FAILURE-MODES-g16g-25g83.md P4). agx16kmd keeps 100 us, its hardware value; 40 us is untested
+ * on the Air. */
+#define AGXW_G16_JOB_SETTLE_US 40u
+#define AGXW_G16_JOB_KMD_SPIN_POLLS 25u
+#define AGXW_G16_JOB_KMD_SPIN_STALL_US 2u
+_Static_assert(AGXW_G16_JOB_SETTLE_US < AGXW_G16_JOB_KMD_SPIN_POLLS * AGXW_G16_JOB_KMD_SPIN_STALL_US,
+               "agx16's settle must end inside the KMD's needs_settle spin");
 
 int agxw_g16_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
@@ -66,6 +84,9 @@ int agxw_g16_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t ge
 int agxw_g16_job_compute_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
 int agxw_g16_job_can_pipeline(const struct agxw_g17_job *job, const void *command, size_t bytes);
 int agxw_g16_job_can_pipeline_compute(const struct agxw_g17_job *job);
+/* 1 while the job in flight's last stage reports its completion stamp (firmware or service) at
+ * the target, so a short spin of service calls can retire it (G15C's rule); 0 otherwise, and for
+ * a pipe's first job, whose 50 ms settle no spin covers. It never retires anything itself. */
 int agxw_g16_job_needs_settle(const struct agxw_g17_job *job);
 int agxw_g16_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                  uint64_t *ta_start, uint64_t *ta_end,

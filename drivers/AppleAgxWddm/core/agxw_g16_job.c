@@ -84,6 +84,10 @@ static int g16_live(const struct agxw_g17_job *j)
            j->boot != NULL && j->boot->running && !j->boot->faulted;
 }
 
+/* A loss (FAILURE-MODES-g16g-25g83.md R1-R3, R5): agx16 found the firmware's state unknown (a
+ * halt, a timeout, a crash, or a queue that disagrees with what retired). The job and its boot
+ * fault: agxw_g16_boot_fault publishes S1 and stops the ASC, keeping every allocation. Never for a
+ * refusal (F1): see refuse(). */
 static void job_fault(struct agxw_g17_job *j, enum agxw_g17_job_stage stage, int status,
                       uint64_t detail)
 {
@@ -102,6 +106,16 @@ static void job_fault(struct agxw_g17_job *j, enum agxw_g17_job_stage stage, int
         if (j->boot != NULL)
             agxw_g17_boot_fault(j->boot, AGXW_G17_BOOT_ERR_REPORT, detail);
     }
+}
+
+/* A refusal (F1, F2): nothing of the command reached the firmware, the job and the boot stay
+ * unfaulted, and nothing stays armed, so the next command, maybe another VM's, never runs with a
+ * refused command's attachment lists. The KMD contains it to the device. */
+static int refuse(struct agxw_g16_job_state *gs, int status)
+{
+    if (gs != NULL && status != 0)
+        memset(gs->att_count, 0, sizeof(gs->att_count));
+    return status;
 }
 
 /* ---- VM coverage ------------------------------------------------------------------------ */
@@ -186,41 +200,155 @@ static int validate_compute(struct agxw_g17_job *j, struct agxw_kernel_uat_mappe
     return 0;
 }
 
+/* ---- Refusal evidence (FAILURE-MODES-g16g-25g83.md F3) --------------------------------- */
+
+/* A render command check refused: the record the KMD journals and persists (REFUSAL,
+ * AgxwG17RefusalRecord), in the render translator's terms so agxw_agx3_refusal.c can name the
+ * payload field. `status` is the translator status of what refused when the backend's own check
+ * did, or agx16's negative code when agx16's post refused (-82 geometry, -83 TPC or tilemap beyond
+ * pass slot 0). job_check 0 (a command check); command[] = width, height, layers, utile width |
+ * height << 8, samples | sample size << 8, once the 320-byte prefix was read; retained[] = the last
+ * retired render and compute generations, the renders and computes posted, the binding generation;
+ * compared 0. */
+static int render_refused(const struct agxw_g17_job *j, struct agxw_g17_job_refusal *r, int result,
+                          uint32_t step, int32_t status, const struct agx16_cmd_render *cmd)
+{
+    const struct agxw_g16_job_state *gs = g16_state(j);
+
+    if (r == NULL)
+        return result;
+    r->status = result;
+    r->translate_status = status;
+    r->job_check = 0u;
+    r->detail.step = step;
+    if (cmd != NULL)
+    {
+        r->command[0] = cmd->width_px;
+        r->command[1] = cmd->height_px;
+        r->command[2] = cmd->layers;
+        r->command[3] = (uint64_t)cmd->utile_width_px | ((uint64_t)cmd->utile_height_px << 8);
+        r->command[4] = (uint64_t)cmd->samples | ((uint64_t)cmd->sample_size_B << 8);
+    }
+    if (j != NULL)
+    {
+        r->retained[0] = j->generation;
+        r->retained[1] = j->compute_generation;
+    }
+    if (gs != NULL && gs->s != NULL)
+    {
+        r->retained[2] = gs->render_ordinal;
+        r->retained[3] = gs->compute_ordinal;
+        r->retained[4] = gs->s->binding_generation ? gs->s->binding_generation : 1u;
+    }
+    return result;
+}
+
+/* The field agx16_render_check refused, in its order (the decision stays agx16's). */
+static int32_t render_geometry_status(const struct agx16_cmd_render *c, uint32_t n_vertex,
+                                      uint32_t n_fragment)
+{
+    if (c->width_px == 0u || c->height_px == 0u)
+        return AGXW_G17_TRANSLATE_DIMENSIONS;
+    if (c->layers != 1u)
+        return AGXW_G17_TRANSLATE_LAYERS;
+    if (c->samples != 1u && c->samples != 2u && c->samples != 4u)
+        return AGXW_G17_TRANSLATE_SAMPLES;
+    if ((c->utile_width_px != 16u && c->utile_width_px != 32u) ||
+        (c->utile_height_px != 16u && c->utile_height_px != 32u))
+        return AGXW_G17_TRANSLATE_UTILE_DIMENSIONS;
+    if (n_vertex > 16u || n_fragment > 16u)
+        return AGXW_G17_TRANSLATE_ATTACHMENT_COUNT;
+    return -82; /* agx16's code: a rule this list does not name */
+}
+
+/* validate_render's VM checks: every call counted, the refused range kept in the evidence. */
+struct render_space
+{
+    struct agxw_kernel_uat_mapper *mapper;
+    struct agxw_g17_job_refusal *refusal;
+    uint32_t calls;
+};
+
+static int render_covers(struct render_space *sp, uint64_t va, uint64_t size, int write)
+{
+    sp->calls++;
+    if (mapper_covers(sp->mapper, va, size, write))
+        return 1;
+    if (sp->refusal != NULL)
+    {
+        sp->refusal->detail.covers_calls = sp->calls;
+        sp->refusal->detail.range_refused = 1u;
+        sp->refusal->detail.range_access =
+            write ? (uint32_t)AGXW_G17_GPU_WRITE : (uint32_t)AGXW_G17_GPU_READ;
+        sp->refusal->detail.range_address = va;
+        sp->refusal->detail.range_size = size;
+    }
+    return 0;
+}
+
 /* One drm_asahi_cmd_render: Mesa's 320-byte prefix (agx16_cmd_render), and nothing set after it
  * (prior_vdm/prior_cdm, ray query, the G18 suffix: agx16 runs none of them, up to 528 bytes);
  * geometry agx16 handles (one layer, 1/2/4 samples, 16/32 utiles); the VDM stream, the
- * background/end-of-tile programs and the ISP arrays mapped. */
+ * background/end-of-tile programs and the ISP arrays mapped. A refusal clears and fills
+ * `refusal` (NULL: none kept). */
 static int validate_render(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
                            const void *payload, size_t bytes, uint32_t n_vertex,
-                           uint32_t n_fragment, struct agx16_cmd_render *out)
+                           uint32_t n_fragment, struct agx16_cmd_render *out,
+                           struct agxw_g17_job_refusal *refusal)
 {
     struct agx16_cmd_render cmd;
+    struct render_space sp = {mapper, refusal, 0u};
     const uint8_t *p = (const uint8_t *)payload;
-    (void)j;
+
+    if (refusal != NULL)
+        memset(refusal, 0, sizeof(*refusal));
     if (p == NULL || bytes < sizeof(cmd) || bytes > 528u)
-        return AGXW_G17_JOB_ERR_TRANSLATE;
+        return render_refused(j, refusal, AGXW_G17_JOB_ERR_TRANSLATE,
+                              AGXW_G17_TRANSLATE_STEP_PARSE, AGXW_G17_TRANSLATE_PAYLOAD_TRUNCATED,
+                              NULL);
     memcpy(&cmd, p, sizeof(cmd));
+    /* prior_vdm/prior_cdm first, as the render translator orders it, then the rest of the tail */
     for (size_t i = sizeof(cmd); i < bytes; i++)
         if (p[i] != 0u)
-            return AGXW_G17_JOB_ERR_UNSUPPORTED;
+            return i < AGXW_G17_UAPI_RENDER_RAY_QUERY
+                       ? render_refused(j, refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
+                                        AGXW_G17_TRANSLATE_STEP_PRIOR,
+                                        AGXW_G17_TRANSLATE_PRIOR_REFUSED, &cmd)
+                       : render_refused(j, refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
+                                        AGXW_G17_TRANSLATE_STEP_PARSE,
+                                        AGXW_G17_TRANSLATE_PAYLOAD_TAIL, &cmd);
     for (int i = 0; i < 8; i++)
         if (cmd.ts_frag_end_copies[i].handle != 0u)
-            return AGXW_G17_JOB_ERR_UNSUPPORTED;
+            return render_refused(j, refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
+                                  AGXW_G17_TRANSLATE_STEP_PARSE, AGXW_G17_TRANSLATE_PAYLOAD_TAIL,
+                                  &cmd);
     if (agx16_render_check(&cmd, n_vertex, n_fragment) != 0)
-        return AGXW_G17_JOB_ERR_UNSUPPORTED;
-    if ((cmd.vdm_ctrl_stream_base & 3u) != 0u || !mapper_covers(mapper, cmd.vdm_ctrl_stream_base, 4u, 0))
-        return AGXW_G17_JOB_ERR_TRANSLATE;
+        return render_refused(j, refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
+                              AGXW_G17_TRANSLATE_STEP_COMMAND,
+                              render_geometry_status(&cmd, n_vertex, n_fragment), &cmd);
+    if ((cmd.vdm_ctrl_stream_base & 3u) != 0u)
+        return render_refused(j, refusal, AGXW_G17_JOB_ERR_TRANSLATE,
+                              AGXW_G17_TRANSLATE_STEP_COMMAND,
+                              AGXW_G17_TRANSLATE_ADDRESS_ALIGNMENT, &cmd);
+    if (!render_covers(&sp, cmd.vdm_ctrl_stream_base, 4u, 0))
+        return render_refused(j, refusal, AGXW_G17_JOB_ERR_TRANSLATE,
+                              AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_RANGE,
+                              &cmd);
     const struct agx16_bg_eot *prog[4] = {&cmd.bg, &cmd.eot, &cmd.partial_bg, &cmd.partial_eot};
     for (int i = 0; i < 4; i++)
         if (prog[i]->usc != 0u &&
-            !mapper_covers(mapper, G16_USC_BASE + (prog[i]->usc & ~UINT32_C(63)), 4u, 0))
-            return AGXW_G17_JOB_ERR_TRANSLATE;
-    if ((cmd.isp_scissor_base != 0u && !mapper_covers(mapper, cmd.isp_scissor_base, 4u, 0)) ||
-        (cmd.isp_dbias_base != 0u && !mapper_covers(mapper, cmd.isp_dbias_base, 4u, 0)) ||
-        (cmd.isp_oclqry_base != 0u && !mapper_covers(mapper, cmd.isp_oclqry_base, 16u, 1)) ||
-        (cmd.depth.base != 0u && !mapper_covers(mapper, cmd.depth.base, 4u, 1)) ||
-        (cmd.stencil.base != 0u && !mapper_covers(mapper, cmd.stencil.base, 4u, 1)))
-        return AGXW_G17_JOB_ERR_TRANSLATE;
+            !render_covers(&sp, G16_USC_BASE + (prog[i]->usc & ~UINT32_C(63)), 4u, 0))
+            return render_refused(j, refusal, AGXW_G17_JOB_ERR_TRANSLATE,
+                                  AGXW_G17_TRANSLATE_STEP_COMMAND,
+                                  AGXW_G17_TRANSLATE_ADDRESS_RANGE, &cmd);
+    if ((cmd.isp_scissor_base != 0u && !render_covers(&sp, cmd.isp_scissor_base, 4u, 0)) ||
+        (cmd.isp_dbias_base != 0u && !render_covers(&sp, cmd.isp_dbias_base, 4u, 0)) ||
+        (cmd.isp_oclqry_base != 0u && !render_covers(&sp, cmd.isp_oclqry_base, 16u, 1)) ||
+        (cmd.depth.base != 0u && !render_covers(&sp, cmd.depth.base, 4u, 1)) ||
+        (cmd.stencil.base != 0u && !render_covers(&sp, cmd.stencil.base, 4u, 1)))
+        return render_refused(j, refusal, AGXW_G17_JOB_ERR_TRANSLATE,
+                              AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_RANGE,
+                              &cmd);
     if (out != NULL)
         *out = cmd;
     return 0;
@@ -401,7 +529,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
     else if (!s->render)
         st = AGXW_G17_JOB_ERR_UNSUPPORTED; /* agx16 started without render objects */
     else
-        st = validate_render(j, j->vm, first, first_bytes, 0u, 0u, &first_render);
+        st = validate_render(j, j->vm, first, first_bytes, 0u, 0u, &first_render, &j->refusal);
     if (st != 0)
         return st;
     /* the KMD published the VM before the open */
@@ -467,13 +595,16 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
 int agxw_g16_job_prepare_graphics(struct agxw_g17_job *job, const void *command, size_t bytes)
 {
     struct agxw_g16_job_state *gs = g16_state(job);
+    if (job != NULL)
+        memset(&job->refusal, 0, sizeof(job->refusal));
     if (!g16_live(job) || !gs->s->render)
-        return AGXW_G17_JOB_ERR_STATE;
+        return refuse(gs, AGXW_G17_JOB_ERR_STATE);
     if (gs->inflight_kind != 0u || job->inflight_generation != 0u)
-        return AGXW_G17_JOB_ERR_BUSY;
+        return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
     if (command == NULL)
-        return gs->have_render && !job->needs_command ? 0 : AGXW_G17_JOB_ERR_STATE;
-    return validate_render(job, job->vm, command, bytes, gs->att_count[0], gs->att_count[1], NULL);
+        return gs->have_render && !job->needs_command ? 0 : refuse(gs, AGXW_G17_JOB_ERR_STATE);
+    return refuse(gs, validate_render(job, job->vm, command, bytes, gs->att_count[0],
+                                      gs->att_count[1], NULL, &job->refusal));
 }
 
 int agxw_g16_job_check_command(struct agxw_g17_job *job, const void *command, size_t command_bytes,
@@ -493,9 +624,11 @@ int agxw_g16_job_check_render_vm(struct agxw_g17_job *job,
                                  struct agxw_kernel_uat_mapper *mapper, const void *payload,
                                  size_t bytes)
 {
+    if (job != NULL)
+        memset(&job->refusal, 0, sizeof(job->refusal));
     if (!g16_live(job) || mapper == NULL || !g16_state(job)->s->render)
         return AGXW_G17_JOB_ERR_STATE;
-    return validate_render(job, mapper, payload, bytes, 0u, 0u, NULL);
+    return validate_render(job, mapper, payload, bytes, 0u, 0u, NULL, &job->refusal);
 }
 
 int agxw_g16_job_submit(struct agxw_g17_job *job, const void *command, size_t command_bytes,
@@ -507,29 +640,33 @@ int agxw_g16_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     int st;
     (void)expect;
 
+    if (job != NULL)
+        memset(&job->refusal, 0, sizeof(job->refusal));
     if (!g16_live(job) || !gs->s->render)
-        return AGXW_G17_JOB_ERR_STATE;
+        return refuse(gs, AGXW_G17_JOB_ERR_STATE);
     if (gs->inflight_kind != 0u || job->inflight_generation != 0u || agx16_session_busy(gs->s))
-        return AGXW_G17_JOB_ERR_BUSY;
+        return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
     if (gs->render_ordinal >= UINT32_C(0x00ffff00))
-        return AGXW_G17_JOB_ERR_BUSY;
+        return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
     if (agxw_g17_boot_read_context(job->boot, job->context, ttbat_cur) != 0 ||
         ttbat_cur[0] != job->vm_ttb[0] || ttbat_cur[1] != job->vm_ttb[1])
-        return AGXW_G17_JOB_ERR_STATE;
+        return refuse(gs, AGXW_G17_JOB_ERR_STATE);
     const uint32_t nv = gs->att_count[0], nf = gs->att_count[1];
     if (command == NULL)
     {
         if (!gs->have_render || job->needs_command)
-            return AGXW_G17_JOB_ERR_STATE;
+            return refuse(gs, AGXW_G17_JOB_ERR_STATE);
         cmd = gs->last_render;
         if (agx16_render_check(&cmd, nv, nf) != 0)
-            return AGXW_G17_JOB_ERR_UNSUPPORTED;
+            return refuse(gs, render_refused(job, &job->refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
+                                             AGXW_G17_TRANSLATE_STEP_COMMAND,
+                                             render_geometry_status(&cmd, nv, nf), &cmd));
     }
     else
     {
-        st = validate_render(job, job->vm, command, command_bytes, nv, nf, &cmd);
+        st = validate_render(job, job->vm, command, command_bytes, nv, nf, &cmd, &job->refusal);
         if (st != 0)
-            return st;
+            return refuse(gs, st);
     }
     memset(gs->att_count, 0, sizeof(gs->att_count));
 
@@ -538,15 +675,21 @@ int agxw_g16_job_submit(struct agxw_g17_job *job, const void *command, size_t co
                                    nf != 0u ? gs->att[1] : NULL, nf, G16_USC_BASE, job->context);
     if (st != 0)
     {
+        /* -84: the pipe agx16 believed idle is not, after agx16 rewrote the pass slot's work:
+         * the firmware's state is unknown, a loss (R5). Every other code: nothing was published,
+         * a refusal. */
         if (st == -84)
         {
             job_fault(job, AGXW_G17_JOB_STAGE_DRAW_POLL, AGXW_G17_JOB_ERR_FIRMWARE,
                       (uint64_t)(uint32_t)st);
-            return AGXW_G17_JOB_ERR_FIRMWARE;
+            return refuse(gs, AGXW_G17_JOB_ERR_FIRMWARE);
         }
-        return st == -88 ? AGXW_G17_JOB_ERR_BUSY
-               : (st == -82 || st == -83) ? AGXW_G17_JOB_ERR_UNSUPPORTED
-                                          : AGXW_G17_JOB_ERR_ENCODE;
+        if (st == -88)
+            return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
+        if (st == -82 || st == -83)
+            return refuse(gs, render_refused(job, &job->refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
+                                             AGXW_G17_TRANSLATE_STEP_COMMAND, st, &cmd));
+        return refuse(gs, AGXW_G17_JOB_ERR_ENCODE); /* -80, -87: not the command's */
     }
     job->trace.doorbells++;
     gs->last_render = cmd;
@@ -617,6 +760,8 @@ int agxw_g16_job_check_compute_vm(struct agxw_g17_job *job,
                                   struct agxw_kernel_uat_mapper *mapper, const void *payload,
                                   size_t bytes)
 {
+    if (job != NULL)
+        memset(&job->refusal, 0, sizeof(job->refusal));
     if (!g16_live(job) || mapper == NULL)
         return AGXW_G17_JOB_ERR_STATE;
     return validate_compute(job, mapper, payload, bytes, NULL, &job->refusal);
@@ -630,18 +775,20 @@ int agxw_g16_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     uint64_t ttbat_cur[2] = {0, 0};
     int st;
 
+    if (job != NULL)
+        memset(&job->refusal, 0, sizeof(job->refusal));
     if (!g16_live(job))
-        return AGXW_G17_JOB_ERR_STATE;
+        return refuse(gs, AGXW_G17_JOB_ERR_STATE);
     if (gs->inflight_kind != 0u || job->inflight_generation != 0u || agx16_session_busy(gs->s))
-        return AGXW_G17_JOB_ERR_BUSY;
+        return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
     if (gs->compute_ordinal >= UINT32_C(0x00ffff00))
-        return AGXW_G17_JOB_ERR_BUSY;
+        return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
     if (agxw_g17_boot_read_context(job->boot, job->context, ttbat_cur) != 0 ||
         ttbat_cur[0] != job->vm_ttb[0] || ttbat_cur[1] != job->vm_ttb[1])
-        return AGXW_G17_JOB_ERR_STATE;
+        return refuse(gs, AGXW_G17_JOB_ERR_STATE);
     st = validate_compute(job, job->vm, payload, bytes, &cmd, &job->refusal);
     if (st != 0)
-        return st;
+        return refuse(gs, st);
 
     uint64_t att[16][2];
     const uint32_t natt = gs->att_count[2];
@@ -657,15 +804,22 @@ int agxw_g16_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
                                     G16_USC_BASE, job->context);
     if (st != 0)
     {
-        /* nothing was published; a pipe agx16 does not find idle means the firmware's queue
-         * disagrees with what retired: the device is lost */
+        /* Nothing was published. -62: a pipe agx16 does not find idle, after it rewrote the
+         * unit's work: the firmware's queue disagrees with what retired, a loss (R5). Every
+         * other code is a refusal; -61 (agx16's encoder refused the stream or the attachments)
+         * is the command's, with agx16's code as the translator status. */
         if (st == -62)
         {
             job_fault(job, AGXW_G17_JOB_STAGE_COMPUTE_POLL, AGXW_G17_JOB_ERR_FIRMWARE,
                       (uint64_t)(uint32_t)st);
-            return AGXW_G17_JOB_ERR_FIRMWARE;
+            return refuse(gs, AGXW_G17_JOB_ERR_FIRMWARE);
         }
-        return st == -88 ? AGXW_G17_JOB_ERR_BUSY : AGXW_G17_JOB_ERR_ENCODE;
+        if (st == -88)
+            return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
+        if (st == -61)
+            agxw_g17_job_compute_evidence(job, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE,
+                                          AGXW_G17_JOB_ERR_ENCODE, st, &job->refusal);
+        return refuse(gs, AGXW_G17_JOB_ERR_ENCODE);
     }
     job->trace.doorbells++;
 
@@ -694,10 +848,34 @@ int agxw_g16_job_can_pipeline_compute(const struct agxw_g17_job *job)
     return 0; /* one compute unit: the KMD queues behind the job in flight */
 }
 
+/* G15C's rule (agxw_g15_job_needs_settle): the job in flight's last stage reports its completion
+ * stamp, firmware or service, at the target, so the KMD's short spin of service calls can see agx16
+ * retire it (P4). agx16 still decides, with every sign holding for its settle; this only says a
+ * spin is worth it. Not for a pipe's first job: no spin covers its 50 ms settle (P6). */
 int agxw_g16_job_needs_settle(const struct agxw_g17_job *job)
 {
-    (void)job;
-    return 0;
+    const struct agxw_g16_job_state *gs = g16_state(job);
+    const struct agx16_obj *fw, *user;
+
+    if (!g16_live(job) || gs->inflight_kind == 0u || job->inflight_generation == 0u)
+        return 0;
+    const struct agx16_session *s = gs->s;
+    if (s->job.kind != gs->inflight_kind || s->job.first)
+        return 0;
+    if (gs->inflight_kind == AGX16_JOB_COMPUTE)
+    {
+        fw = &s->g[G_C_FW_STAMP];
+        user = &s->g[G_C_USER_STAMP];
+    }
+    else
+    {
+        fw = &s->g[G_FS_FW_STAMP];
+        user = &s->g[G_FS_USER_STAMP];
+    }
+    return (fw->cpu != NULL && agx16_get32(fw->cpu, 0u) == s->job.target) ||
+                   (user->cpu != NULL && agx16_get32(user->cpu, 0u) == s->job.target)
+               ? 1
+               : 0;
 }
 
 int agxw_g16_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_t generation,
@@ -734,6 +912,33 @@ static int attachment_ok(const struct agx16_attachment *a)
            !overlaps(a->pointer, a->size, G16_DRIVER1_LO, G16_DRIVER1_HI);
 }
 
+/* An attachment list refused (G9): the refusal record in the render translator's terms (job_check
+ * 0, step COMMAND) for every list; command[0] = the list (0 vertex, 1 fragment, 2 compute),
+ * command[1] = the entry (or the count when there are too many), command[2] = its flags; a range
+ * refusal keeps the attachment's range, access WRITE (the command writes it). */
+static int attachments_refused(struct agxw_g17_job *j, int result, int32_t status, uint32_t list,
+                               uint32_t index, const struct agx16_attachment *a)
+{
+    struct agxw_g17_job_refusal *r = &j->refusal;
+    r->status = result;
+    r->translate_status = status;
+    r->job_check = 0u;
+    r->detail.step = AGXW_G17_TRANSLATE_STEP_COMMAND;
+    r->command[0] = list;
+    r->command[1] = index;
+    if (a != NULL)
+    {
+        r->command[2] = a->flags;
+        r->detail.range_refused = 1u;
+        r->detail.range_access = (uint32_t)AGXW_G17_GPU_WRITE;
+        r->detail.range_address = a->pointer;
+        r->detail.range_size = a->size;
+    }
+    return result;
+}
+
+/* The next submit's lists, all or nothing: every entry of all three is checked before any list is
+ * armed, and a refusal leaves none armed (F2). */
 int agxw_g16_job_set_attachments(struct agxw_g17_job *job, const void *vertex, uint32_t vertex_count,
                                  const void *fragment, uint32_t fragment_count,
                                  const void *compute, uint32_t compute_count)
@@ -741,17 +946,29 @@ int agxw_g16_job_set_attachments(struct agxw_g17_job *job, const void *vertex, u
     struct agxw_g16_job_state *gs = g16_state(job);
     const void *src[3] = {vertex, fragment, compute};
     const uint32_t n[3] = {vertex_count, fragment_count, compute_count};
+    struct agx16_attachment a;
     _Static_assert(sizeof(struct agx16_attachment) == 24u, "drm_asahi_attachment");
     if (gs == NULL)
         return AGXW_G17_JOB_ERR_STATE;
-    for (int k = 0; k < 3; k++)
+    memset(&job->refusal, 0, sizeof(job->refusal));
+    for (uint32_t k = 0; k < 3u; k++)
     {
         if (n[k] > 16u || (n[k] != 0u && src[k] == NULL))
-            return AGXW_G17_JOB_ERR_ARGUMENT;
-        memcpy(gs->att[k], src[k] != NULL ? src[k] : gs->att[k], (size_t)n[k] * sizeof(gs->att[k][0]));
+            return refuse(gs, attachments_refused(job, AGXW_G17_JOB_ERR_ARGUMENT,
+                                                  AGXW_G17_TRANSLATE_ATTACHMENT_COUNT, k, n[k],
+                                                  NULL));
         for (uint32_t i = 0; i < n[k]; i++)
-            if (!attachment_ok(&gs->att[k][i]))
-                return AGXW_G17_JOB_ERR_TRANSLATE;
+        {
+            memcpy(&a, (const uint8_t *)src[k] + (size_t)i * sizeof(a), sizeof(a));
+            if (!attachment_ok(&a))
+                return refuse(gs, attachments_refused(job, AGXW_G17_JOB_ERR_TRANSLATE,
+                                                      AGXW_G17_TRANSLATE_ADDRESS_RANGE, k, i, &a));
+        }
+    }
+    for (uint32_t k = 0; k < 3u; k++)
+    {
+        if (n[k] != 0u)
+            memcpy(gs->att[k], src[k], (size_t)n[k] * sizeof(gs->att[k][0]));
         gs->att_count[k] = n[k];
     }
     return 0;

@@ -13,6 +13,7 @@
 #include <ntddk.h>
 
 #include "agxw_agx3_boot.h"
+#include "agxw_g16_job.h"
 #include "agx16_session.h"
 #include "AppleAgxWddmJ715.h"
 
@@ -585,10 +586,12 @@ int AgxwJ715BootRender(struct agxw_g17_boot *boot, struct agxw_g17_boot_config *
         }
     }
     if (status == 0) {
-        /* Later jobs: every completion sign must hold 100 us (agx16kmd's value). agx16
-         * keeps its own client context 5, as under agx16kmd: AppleAgxWddm's shared
-         * context on J715 is 6 (AgxwG17RenderInitialize). */
-        st->session.settle_us = 100;
+        /* Later jobs: every completion sign must hold AGXW_G16_JOB_SETTLE_US (40 us), so
+         * the KMD's needs_settle spin (25 polls 2 us apart) retires a finished job instead
+         * of the next 250 us tick. agx16kmd keeps 100 us, its hardware value. agx16 keeps
+         * its own client context 5, as under agx16kmd: AppleAgxWddm's shared context on
+         * J715 is 6 (AgxwG17RenderInitialize). */
+        st->session.settle_us = AGXW_G16_JOB_SETTLE_US;
         st->session.poll_us = 20;
     }
     out->boot_status = status;

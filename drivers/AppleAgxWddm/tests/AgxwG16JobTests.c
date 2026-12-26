@@ -9,9 +9,18 @@
  *
  * G2 (FAILURE-MODES-g16g-25g83.md; the case names are the document's):
  *   - flush (C3): J715 never skips the direct WriteBack flush; other profiles keep upstream's rule;
- *   - losses (R6, R7): every path that ends the session (a boot fault, the GPU-off, a failed run
- *     after RUN, a retained stop, a job timeout) publishes S1 through the backend's lost hook
- *     before the ASC stops.
+ *   - context (F8): a queue's USC base is 2^40 only;
+ *   - settle (P3, P4, P6, I3): needs_settle once the last stage's stamp lands, not for a pipe's
+ *     first job; the KMD's spin (25 service calls 2 us apart) retires a compute and a render at
+ *     AGXW_G16_JOB_SETTLE_US and not at 100 us; a sign that drops, or a counter that steps back,
+ *     restarts the settle;
+ *   - refusals (F1-F5, G1-G4, G7, G9, G10): every render refusal fills the refusal record in the
+ *     render translator's terms (and the REFUSAL line names the payload field), attachments are
+ *     all or nothing, no refusal leaves anything armed or faults the job or the boot, a valid
+ *     command still runs after them, a refused open publishes nothing;
+ *   - losses (R5, R6, R7): a pipe that is not idle at the post (-62, -84) is a loss, not a
+ *     refusal; every path that ends the session (a boot fault, the GPU-off, a failed run after
+ *     RUN, a retained stop) publishes S1 through the backend's lost hook before the ASC stops.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,10 +28,14 @@
 
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_boot.h"
+#include "agxw_agx3_refusal.h"
 #include "agxw_g16_boot.h"
+#include "agxw_g16_job.h"
+#include "agxw_contract.h"
 #include "agxw_kernel_uat.h"
 #include "agxw_profile.h"
 #include "agx16_session.h"
+#include "agx16_render.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } else { printf("ok   "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -188,6 +201,24 @@ static void compute_payload(uint8_t *p, uint64_t base, uint64_t end)
     memcpy(p + 16, &end, 8);
 }
 
+/* simulate the firmware retiring the render in flight (agx16's job record names it) */
+static void fw_retire_render(void)
+{
+    struct agx16_obj *g = sess.g;
+    const uint32_t t = sess.job.target;
+    wr32(g[G_TA_USER_STAMP].cpu, 0, t);
+    wr32(g[G_FS_USER_STAMP].cpu, 0, t);
+    wr32(g[G_TA_FW_STAMP].cpu, 0, t);
+    wr32(g[G_FS_FW_STAMP].cpu, 0, t);
+    wr32(g[G_TA_QSTATE].cpu, AGX16_QSTATE_READ, sess.job.ta_head);
+    wr32(g[G_FS_QSTATE].cpu, AGX16_QSTATE_READ, sess.job.fs_head);
+    static const int ch[2] = {AGX16_CH_TA, AGX16_CH_FS};
+    for (int i = 0; i < 2; i++) {
+        wr32(sess.chan_state[ch[i]].cpu, AGX16_STATE_COMPLETION, sess.producer[ch[i]]);
+        wr32(sess.chan_state[ch[i]].cpu, AGX16_STATE_READ, sess.producer[ch[i]]);
+    }
+}
+
 /* the GLOBALS p-state selectors as the firmware reads them */
 static int selectors_are(uint32_t v)
 {
@@ -199,6 +230,63 @@ static int selectors_are(uint32_t v)
             return 0;
     }
     return 1;
+}
+
+/* AgxwG17RenderService's spin after a pending service when needs_settle says so
+ * (km/AppleAgxWddmUnifiedRender.c): up to 25 service calls, each after a 2 us stall. */
+static int kmd_spin(struct agxw_g17_job *job, uint64_t *tag, uint32_t *polls)
+{
+    int rc = AGXW_G17_JOB_SERVICE_PENDING;
+    uint32_t i;
+    for (i = 0; i < AGXW_G16_JOB_KMD_SPIN_POLLS && rc == AGXW_G17_JOB_SERVICE_PENDING; i++) {
+        now_us_v += AGXW_G16_JOB_KMD_SPIN_STALL_US;
+        rc = agxw_g17_job_service(job, tag);
+    }
+    if (polls)
+        *polls = i;
+    return rc;
+}
+
+/* a valid 32x32 render: one layer, one sample, 32x32 utiles, the VDM stream at `vdm` */
+static void render_command(uint8_t p[528], uint64_t vdm)
+{
+    struct agx16_cmd_render c;
+    memset(p, 0, 528);
+    memset(&c, 0, sizeof c);
+    c.vdm_ctrl_stream_base = vdm;
+    c.width_px = 32;
+    c.height_px = 32;
+    c.layers = 1;
+    c.samples = 1;
+    c.utile_width_px = 32;
+    c.utile_height_px = 32;
+    c.sample_size_B = 8;
+    memcpy(p, &c, sizeof c);
+}
+
+/* the refusal record a command check left */
+static int refusal_is(const struct agxw_g17_job *job, int status, uint32_t step, int32_t translate)
+{
+    return job->refusal.status == status && job->refusal.detail.step == step &&
+           job->refusal.translate_status == translate && job->refusal.job_check == 0u;
+}
+
+/* The REFUSAL line the KMD journals for the record (agxw_g17_refusal_account): the payload field
+ * it names, bits [27:16] of `where` (0xfff: none). */
+static uint32_t refusal_field(const struct agxw_g17_job *job, const uint8_t *payload, uint32_t bytes)
+{
+    static uint8_t command[8 + 528];
+    static struct agxw_g17_refusal_ledger ledger;
+    struct agxw_g17_refusal_origin origin;
+    struct agxw_g17_refusal_note note;
+    const uint32_t header[2] = {0u /* RENDER */, bytes};
+    memcpy(command, header, sizeof header);
+    memcpy(command + 8, payload, bytes);
+    agxw_g17_refusal_ledger_init(&ledger);
+    memset(&origin, 0, sizeof origin);
+    origin.site = AGXW_G17_REFUSAL_SITE_SUBMIT;
+    agxw_g17_refusal_account(&ledger, command, 8u + bytes, &job->refusal, &origin, &note);
+    return note.journal ? (note.where >> 16) & 0xfffu : 0xffffffffu;
 }
 
 /* C3: the per-submit direct WriteBack flush (AgxwSkipDirectFlush) */
@@ -225,6 +313,23 @@ static void flush_policy_tests(void)
           "flush: other profiles unchanged: the registry decides (0 cleans, 1 skips)");
 }
 
+/* F8: the USC window of a J715 queue is 2^40 only */
+static void context_tests(void)
+{
+    const struct agxw_hardware_profile *prof = agxw_profile_lookup(AGXW_PROFILE_J715);
+    struct agxw_context_private c;
+    memset(&c, 0, sizeof c);
+    c.version = AGXW_CONTEXT_PRIVATE_VERSION;
+    c.struct_size = sizeof c;
+    c.usc_exec_base = UINT64_C(1) << 40;
+    CHECK(agxw_profile_context_private_validate(prof, &c, sizeof c) == 0, "context: USC base 2^40 admitted");
+    c.usc_exec_base = UINT64_C(0x4c00000000);
+    CHECK(agxw_profile_context_private_validate(prof, &c, sizeof c) == -1,
+          "context: USC base 0x4c_0000_0000 refused (G16G needs bit 40)");
+    c.usc_exec_base = UINT64_C(2) << 40;
+    CHECK(agxw_profile_context_private_validate(prof, &c, sizeof c) == -1, "context: USC base 2^41 refused");
+}
+
 int main(void)
 {
     ram = aligned_alloc(0x4000, RAM_BYTES);
@@ -248,7 +353,7 @@ int main(void)
     sess.c_jobs = 1; sess.producer[AGX16_CH_COMPUTE] = 1;
     wr32(sess.g[G_C_QSTATE].cpu, AGX16_QSTATE_READ, 1); wr32(sess.g[G_C_QSTATE].cpu, AGX16_QSTATE_WRITE, 1);
     wr32(sess.chan_state[AGX16_CH_COMPUTE].cpu, AGX16_STATE_READ, 1);
-    sess.settle_us = 100; sess.poll_us = 20;
+    sess.settle_us = AGXW_G16_JOB_SETTLE_US; sess.poll_us = 20; /* as AgxwJ715BootRender sets them */
 
     /* boot */
     struct agxw_g17_boot_config cfg;
@@ -377,8 +482,264 @@ int main(void)
     CHECK(rc == AGXW_G17_JOB_ERR_STATE && sess.job.kind == 0 && sess.c_jobs == before, "TTBAT mismatch: STATE (%d)", rc);
     rc = agxw_g17_boot_replace_context(&boot, 5, ttbA, 0);
 
-    /* G2 (FAILURE-MODES-g16g-25g83.md C3) */
+    /* ======== G2 on the live job (FAILURE-MODES-g16g-25g83.md) ======== */
     flush_policy_tests();
+    context_tests();
+    const int stops0 = stops;
+
+    /* ---- the settle hook (P3, P4, P6, I3) ---- */
+    uint32_t polls = 0, n = sess.c_jobs + 1u;
+    rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x5000);
+    CHECK(rc == 0, "settle: submit rc %d", rc);
+    rc = agxw_g17_job_service(&job, &tag);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_PENDING && agxw_g17_job_needs_settle(&job) == 0 &&
+              agxw_g17_job_tail_needs_settle(&job) == 0,
+          "settle: nothing to spin for before the stamps land (%d)", rc);
+    fw_retire(n);
+    rc = agxw_g17_job_service(&job, &tag);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_PENDING && agxw_g17_job_needs_settle(&job) == 1 &&
+              agxw_g17_job_tail_needs_settle(&job) == 1,
+          "settle: the stamps landed: the KMD spins (%d)", rc);
+    rc = kmd_spin(&job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x5000,
+          "settle: the KMD's spin retires a compute at %u us (poll %u of %u)", AGXW_G16_JOB_SETTLE_US,
+          polls, AGXW_G16_JOB_KMD_SPIN_POLLS);
+    CHECK(agxw_g17_job_needs_settle(&job) == 0, "settle: nothing in flight, no spin");
+
+    sess.settle_us = 100u; /* agx16kmd's value */
+    n = sess.c_jobs + 1u;
+    rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x5001);
+    fw_retire(n);
+    (void)agxw_g17_job_service(&job, &tag);
+    rc = kmd_spin(&job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_PENDING && polls == AGXW_G16_JOB_KMD_SPIN_POLLS,
+          "settle: at 100 us the KMD's spin does not retire it (%d)", rc);
+    now_us_v += 250u;
+    rc = agxw_g17_job_service(&job, &tag);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x5001, "settle: at 100 us the next 250 us tick does (%d)", rc);
+    sess.settle_us = AGXW_G16_JOB_SETTLE_US;
+
+    n = sess.c_jobs + 1u;
+    rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x5002);
+    fw_retire(n);
+    (void)agxw_g17_job_service(&job, &tag);
+    now_us_v += 30u;
+    {
+        const uint32_t p = sess.producer[AGX16_CH_COMPUTE];
+        wr32(sess.chan_state[AGX16_CH_COMPUTE].cpu, AGX16_STATE_COMPLETION,
+             (p + AGX16_RING_SLOTS - 1u) % AGX16_RING_SLOTS);
+        (void)agxw_g17_job_service(&job, &tag);
+        wr32(sess.chan_state[AGX16_CH_COMPUTE].cpu, AGX16_STATE_COMPLETION, p);
+    }
+    (void)agxw_g17_job_service(&job, &tag);
+    now_us_v += AGXW_G16_JOB_SETTLE_US - 1u;
+    const int held39 = agxw_g17_job_service(&job, &tag);
+    now_us_v += 1u;
+    rc = agxw_g17_job_service(&job, &tag);
+    CHECK(held39 == AGXW_G17_JOB_SERVICE_PENDING && rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x5002,
+          "settle: a sign that drops restarts the settle (%d, %d)", held39, rc);
+
+    n = sess.c_jobs + 1u;
+    rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x5003);
+    fw_retire(n);
+    (void)agxw_g17_job_service(&job, &tag);
+    now_us_v -= 5u; /* another CPU's counter, a little behind */
+    const int back = agxw_g17_job_service(&job, &tag);
+    now_us_v += AGXW_G16_JOB_SETTLE_US - 1u;
+    const int back39 = agxw_g17_job_service(&job, &tag);
+    now_us_v += 1u;
+    rc = agxw_g17_job_service(&job, &tag);
+    CHECK(back == AGXW_G17_JOB_SERVICE_PENDING && back39 == AGXW_G17_JOB_SERVICE_PENDING &&
+              rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x5003 && !job.faulted,
+          "settle: a counter that steps back restarts the settle, no early retirement, no false timeout (%d, %d, %d)",
+          back, back39, rc);
+
+    /* ---- renders: the pipe's first keeps its 50 ms settle, later ones spin (P6, P4); one slot (P2) ---- */
+    static uint8_t rp[528], rbad[528];
+    const uint64_t vdm = UINT64_C(0x200000000) + 0x100u;
+    struct agx16_cmd_render c;
+#define MUTATE(stmt) do { render_command(rbad, vdm); memcpy(&c, rbad, sizeof c); stmt; memcpy(rbad, &c, sizeof c); } while (0)
+    render_command(rp, vdm);
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rp, 320);
+    CHECK(rc == 0 && job.refusal.status == 0, "render: a valid command passes the check, the record empty (%d)", rc);
+    rc = agxw_g17_job_submit_ex(&job, rp, 320, NULL, 0x6000, NULL);
+    CHECK(rc == 0 && sess.job.kind == AGX16_JOB_RENDER && sess.job.first, "render: the pipe's first render posted (%d)", rc);
+    rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x6001);
+    CHECK(rc == AGXW_G17_JOB_ERR_BUSY && !job.faulted && job.refusal.status == 0,
+          "compute while a render is in flight: BUSY, no evidence (%d)", rc);
+    fw_retire_render();
+    rc = agxw_g17_job_service(&job, &tag);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_PENDING && agxw_g17_job_needs_settle(&job) == 0,
+          "settle: no spin for the pipe's first job (its 50 ms settle) (%d)", rc);
+    now_us_v += 50000u;
+    rc = agxw_g17_job_service(&job, &tag);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x6000, "render: the first render retired after its 50 ms settle (%d)", rc);
+    rc = agxw_g17_job_submit_ex(&job, rp, 320, NULL, 0x6002, NULL);
+    CHECK(rc == 0 && !sess.job.first, "render: a second render posted (%d)", rc);
+    fw_retire_render();
+    rc = agxw_g17_job_service(&job, &tag);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_PENDING && agxw_g17_job_needs_settle(&job) == 1, "settle: a later render's stamps landed: spin (%d)", rc);
+    rc = kmd_spin(&job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x6002,
+          "settle: the KMD's spin retires a render at %u us (poll %u)", AGXW_G16_JOB_SETTLE_US, polls);
+    n = sess.c_jobs + 1u;
+    rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x6003);
+    const int rbusy = agxw_g17_job_submit_ex(&job, rp, 320, NULL, 0x6004, NULL);
+    CHECK(rc == 0 && rbusy == AGXW_G17_JOB_ERR_BUSY && !job.faulted, "render while a compute is in flight: BUSY (%d)", rbusy);
+    fw_retire(n);
+    (void)agxw_g17_job_service(&job, &tag);
+    rc = kmd_spin(&job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x6003, "render: the compute retired (%d)", rc);
+
+    /* ---- render refusals: evidence, nothing faulted (F1, F3, G1-G4, G7, G10) ---- */
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rp, 100);
+    CHECK(rc == AGXW_G17_JOB_ERR_TRANSLATE &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_TRANSLATE, AGXW_G17_TRANSLATE_STEP_PARSE, AGXW_G17_TRANSLATE_PAYLOAD_TRUNCATED),
+          "refusal: a 100-byte render: PAYLOAD_TRUNCATED (%d)", rc);
+    render_command(rbad, vdm);
+    rbad[AGXW_G17_UAPI_RENDER_PRIOR_VDM] = 1u;
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 336);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_PRIOR, AGXW_G17_TRANSLATE_PRIOR_REFUSED) &&
+              refusal_field(&job, rbad, 336) == AGXW_G17_UAPI_RENDER_PRIOR_VDM,
+          "refusal: render prior_vdm: PRIOR_REFUSED, the line names 0x140 (%d, field 0x%x)", rc, refusal_field(&job, rbad, 336));
+    render_command(rbad, vdm);
+    rbad[AGXW_G17_UAPI_RENDER_RAY_QUERY] = 1u;
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, AGXW_G17_UAPI_RENDER_SIZE);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_PARSE, AGXW_G17_TRANSLATE_PAYLOAD_TAIL) &&
+              refusal_field(&job, rbad, AGXW_G17_UAPI_RENDER_SIZE) == AGXW_G17_UAPI_RENDER_RAY_QUERY,
+          "refusal: render with a ray-query word: PAYLOAD_TAIL, the line names 0x150 (%d)", rc);
+    MUTATE(c.ts_frag_end_copies[0].handle = 1u);
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_PARSE, AGXW_G17_TRANSLATE_PAYLOAD_TAIL) &&
+              refusal_field(&job, rbad, 320) == AGXW_G17_UAPI_RENDER_TIMESTAMP_COPIES,
+          "refusal: render with a timestamp copy: PAYLOAD_TAIL, the line names 0x100 (%d)", rc);
+    MUTATE(c.layers = 2u);
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_LAYERS) &&
+              job.refusal.command[2] == 2u && refusal_field(&job, rbad, 320) == 0x98u,
+          "refusal: render layers 2: LAYERS, the line names 0x98 (%d)", rc);
+    MUTATE(c.samples = 3u);
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_SAMPLES) &&
+              refusal_field(&job, rbad, 320) == 0x9eu,
+          "refusal: render samples 3: SAMPLES, the line names 0x9e (%d)", rc);
+    MUTATE(c.utile_width_px = 8u);
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_UTILE_DIMENSIONS) &&
+              refusal_field(&job, rbad, 320) == 0x9cu,
+          "refusal: render utile 8: UTILE_DIMENSIONS, the line names 0x9c (%d)", rc);
+    MUTATE(c.width_px = 0u);
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_DIMENSIONS) &&
+              refusal_field(&job, rbad, 320) == 0x94u,
+          "refusal: render width 0: DIMENSIONS, the line names 0x94 (%d)", rc);
+    MUTATE(c.vdm_ctrl_stream_base |= 2u);
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_TRANSLATE &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_TRANSLATE, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_ALIGNMENT) &&
+              refusal_field(&job, rbad, 320) == 0x08u,
+          "refusal: render VDM stream misaligned: ADDRESS_ALIGNMENT, the line names 0x08 (%d)", rc);
+    MUTATE(c.vdm_ctrl_stream_base = UINT64_C(0x300000000));
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_TRANSLATE &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_TRANSLATE, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_RANGE) &&
+              job.refusal.detail.range_refused == 1u && job.refusal.detail.range_address == UINT64_C(0x300000000) &&
+              job.refusal.detail.range_size == 4u && job.refusal.detail.range_access == (uint32_t)AGXW_G17_GPU_READ &&
+              job.refusal.detail.covers_calls == 1u && refusal_field(&job, rbad, 320) == 0x08u,
+          "refusal: render VDM stream not mapped: ADDRESS_RANGE with the range, the line names 0x08 (%d)", rc);
+    {
+        struct ntasi_agx_uat_prot ro;
+        struct ntasi_agx_uat_path_snapshot jr[1];
+        uint64_t pa; uint8_t *cpu;
+        ntasi_agx_uat_user_protection(true, false, &ro);
+        p_alloc(NULL, 0x4000, &pa, &cpu);
+        rc = agxw_kernel_uat_map_pages(&A.m, UINT64_C(0x200004000), &pa, 1, &ro, jr, 1);
+        CHECK(rc == 0, "a read-only client page at 0x200004000 (%d)", rc);
+    }
+    MUTATE(c.depth.base = UINT64_C(0x200004000));
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_TRANSLATE &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_TRANSLATE, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_RANGE) &&
+              job.refusal.detail.range_address == UINT64_C(0x200004000) &&
+              job.refusal.detail.range_access == (uint32_t)AGXW_G17_GPU_WRITE && job.refusal.detail.covers_calls == 2u &&
+              refusal_field(&job, rbad, 320) == 0x48u,
+          "refusal: render depth buffer read-only: ADDRESS_RANGE, write, the line names 0x48 (%d)", rc);
+    /* agx16's own post refuses a target beyond pass slot 0's TPC: evidence, no fault, nothing posted */
+    MUTATE(c.width_px = 16384u; c.height_px = 16384u);
+    rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
+    const int big = agxw_g17_job_submit_ex(&job, rbad, 320, NULL, 0x6005, NULL);
+    CHECK(rc == 0 && big == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, -83) &&
+              sess.job.kind == 0u && !job.faulted,
+          "refusal: render 16384x16384 (TPC beyond pass slot 0): agx16's -83 in the record (%d, %d)", rc, big);
+    CHECK(!job.faulted && !boot.faulted && boot.running && stops == stops0,
+          "refusal: render refusals leave the job and boot unfaulted, no ASC stop");
+    rc = agxw_g17_job_submit_ex(&job, rp, 320, NULL, 0x6006, NULL);
+    fw_retire_render();
+    (void)agxw_g17_job_service(&job, &tag);
+    const int after = kmd_spin(&job, &tag, &polls);
+    CHECK(rc == 0 && job.refusal.status == 0 && after == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x6006,
+          "refusal: a valid render runs after them, the record cleared (%d, %d)", rc, after);
+
+    /* ---- attachments: all or nothing, and no refusal leaves a list armed (G9, F2) ---- */
+    {
+        struct att { uint64_t pointer, size; uint32_t pad, flags; };
+        const struct att good = {UINT64_C(0x200000000), 0x4000, 0, 0};
+        const struct att two[2] = {{UINT64_C(0x200000000), 0x4000, 0, 0}, {UINT64_C(0x7041000000), 0x4000, 0, 7}};
+        static struct att many[17];
+        for (int i = 0; i < 17; i++)
+            many[i] = good;
+        rc = agxw_g17_job_set_attachments(&job, NULL, 0, NULL, 0, &good, 1);
+        CHECK(rc == 0, "attachments: a good compute list armed (%d)", rc);
+        rc = agxw_g17_job_set_attachments(&job, NULL, 0, NULL, 0, two, 2);
+        CHECK(rc == AGXW_G17_JOB_ERR_TRANSLATE &&
+                  refusal_is(&job, AGXW_G17_JOB_ERR_TRANSLATE, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_RANGE) &&
+                  job.refusal.command[0] == 2u && job.refusal.command[1] == 1u && job.refusal.command[2] == 7u &&
+                  job.refusal.detail.range_address == UINT64_C(0x7041000000) && job.refusal.detail.range_size == 0x4000u &&
+                  job.refusal.detail.range_access == (uint32_t)AGXW_G17_GPU_WRITE,
+              "attachments: a list with an entry in the driver range refused, the record names list 2 entry 1 (%d)", rc);
+        n = sess.c_jobs + 1u;
+        rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x6100);
+        fw_retire(n);
+        (void)agxw_g17_job_service(&job, &tag);
+        (void)kmd_spin(&job, &tag, &polls);
+        CHECK(rc == 0 && agx16_get32(sess.g[G_CU_SEQ].cpu, 0x158) == 0u,
+              "refusal leaves no attachments armed: after a refused list the next compute ran with none (%u)",
+              agx16_get32(sess.g[G_CU_SEQ].cpu, 0x158));
+        rc = agxw_g17_job_set_attachments(&job, NULL, 0, NULL, 0, &good, 1);
+        rc = agxw_g17_job_submit_compute_ex(&job, bad, sizeof pay, NULL, 0x6101);
+        CHECK(rc == AGXW_G17_JOB_ERR_TRANSLATE, "attachments: then a refused compute command (%d)", rc);
+        n = sess.c_jobs + 1u;
+        rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x6102);
+        fw_retire(n);
+        (void)agxw_g17_job_service(&job, &tag);
+        (void)kmd_spin(&job, &tag, &polls);
+        CHECK(rc == 0 && agx16_get32(sess.g[G_CU_SEQ].cpu, 0x158) == 0u,
+              "refusal leaves no attachments armed: after a refused command the next compute ran with none (%u)",
+              agx16_get32(sess.g[G_CU_SEQ].cpu, 0x158));
+        rc = agxw_g17_job_set_attachments(&job, NULL, 0, NULL, 0, &good, 1);
+        n = sess.c_jobs + 1u;
+        const int used = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x6103);
+        fw_retire(n);
+        (void)agxw_g17_job_service(&job, &tag);
+        (void)kmd_spin(&job, &tag, &polls);
+        CHECK(rc == 0 && used == 0 && agx16_get32(sess.g[G_CU_SEQ].cpu, 0x158) == 1u,
+              "attachments: an armed list reaches the post once (%u)", agx16_get32(sess.g[G_CU_SEQ].cpu, 0x158));
+        rc = agxw_g17_job_set_attachments(&job, many, 17, NULL, 0, NULL, 0);
+        CHECK(rc == AGXW_G17_JOB_ERR_ARGUMENT &&
+                  refusal_is(&job, AGXW_G17_JOB_ERR_ARGUMENT, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ATTACHMENT_COUNT) &&
+                  job.refusal.command[0] == 0u && job.refusal.command[1] == 17u,
+              "attachments: 17 vertex attachments refused, ATTACHMENT_COUNT (%d)", rc);
+        CHECK(!job.faulted && !boot.faulted && stops == stops0,
+              "refusal: attachment and compute refusals leave the job and boot unfaulted, no ASC stop");
+    }
 
     /* a job that never retires: agx16's host timeout (AGX16_JOB_TIMEOUT_US, 5 s) faults the job and the boot,
      * run at a raised state: S1 again before the ASC stops (R2, R6) */
@@ -395,8 +756,43 @@ int main(void)
     rc = agxw_g17_job_service(&job, &tag);
     CHECK(rc < 0, "service after fault (%d)", rc);
 
-    /* ======== the KMD's own losses, each on a boot of its own (R6, R7) ======== */
-    static struct agxw_g17_boot boot4, boot5, boot6, boot7;
+    /* ======== losses and a refused open, each on a boot of its own (R5, R6, R7, F5) ======== */
+    static struct agxw_g17_boot boot2, boot3, boot4, boot5, boot6, boot7;
+    static struct agxw_g17_job job2, job2b, job3;
+    rc = agxw_g17_boot_run(&boot2, &bops, &cfg);
+    rc |= agxw_g17_boot_replace_context(&boot2, 5, ttbA, 0);
+    CHECK(rc == 0 && boot2.running, "boot 2 running, TTBAT[5] = A (%d)", rc);
+    MUTATE(c.layers = 2u);
+    rc = agxw_g17_job_open(&job2, &boot2, &jops, NULL, &jvm, rbad, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED && !job2.published && boot2.job_contexts == 0u &&
+              refusal_is(&job2, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_LAYERS),
+          "open refused: nothing published, the record says LAYERS (%d)", rc);
+    rc = agxw_g17_job_open_compute(&job2b, &boot2, &jops, NULL, &jvm, pay, sizeof pay);
+    CHECK(rc == 0 && job2b.published, "boot 2: a compute job opened after the refused one (%d)", rc);
+    /* the timed-out job left compute pipe 0 not idle (its WRITE advanced, its READ not) */
+    CHECK(agx16_session_set_pstate(&sess, 9) == 0 && selectors_are(900), "raised to S9 before the post");
+    events_reset();
+    rc = agxw_g17_job_submit_compute_ex(&job2b, pay, sizeof pay, NULL, 0x7000);
+    CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && job2b.faulted && boot2.faulted && job2b.refusal.status == 0 &&
+              strcmp(events, "LS") == 0 && selectors_are(100),
+          "loss: a compute pipe that is not idle at the post (-62) is a loss, S1 before the ASC stop (%d, %s)", rc, events);
+
+    rc = agxw_g17_boot_run(&boot3, &bops, &cfg);
+    rc |= agxw_g17_boot_replace_context(&boot3, 5, ttbA, 0);
+    rc |= agxw_g17_job_open_compute(&job3, &boot3, &jops, NULL, &jvm, pay, sizeof pay);
+    CHECK(rc == 0 && job3.published, "boot 3: a compute job opened (%d)", rc);
+    {
+        /* the firmware's TA queue is no longer where agx16 left it */
+        const uint32_t w = agx16_get32(sess.g[G_TA_QSTATE].cpu, AGX16_QSTATE_WRITE);
+        wr32(sess.g[G_TA_QSTATE].cpu, AGX16_QSTATE_READ, (w + 1u) % AGX16_QUEUE_CAP);
+    }
+    CHECK(agx16_session_set_pstate(&sess, 9) == 0 && selectors_are(900), "raised to S9 before the render");
+    events_reset();
+    rc = agxw_g17_job_submit_ex(&job3, rp, 320, NULL, 0x7100, NULL);
+    CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && job3.faulted && boot3.faulted && job3.refusal.status == 0 &&
+              strcmp(events, "LS") == 0 && selectors_are(100),
+          "loss: a render pair that is not idle at the post (-84) is a loss, S1 before the ASC stop (%d, %s)", rc, events);
+
     /* the KMD's own losses: a boot fault (AgxwG17rHaltLocked, a TDR), the GPU-off, a run that fails after RUN, a
      * retained stop */
     rc = agxw_g17_boot_run(&boot4, &bops, &cfg);

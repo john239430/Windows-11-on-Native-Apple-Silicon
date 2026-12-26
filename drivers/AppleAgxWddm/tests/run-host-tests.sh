@@ -841,6 +841,7 @@ run_suite plain agxw-g16-job "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Werr
     "$root/core/agxw_agx3_render.c" \
     "$root/core/agxw_agx3_translate.c" \
     "$root/core/agxw_agx3_compute.c" \
+    "$root/core/agxw_agx3_refusal.c" \
     "$root/core/agxw_kernel_uat.c" \
     "$root/core/agxw_profile.c" \
     "$root/core/agxw_contract.c" \
@@ -1188,6 +1189,7 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_agx3_render.c" \
         "$root/core/agxw_agx3_translate.c" \
         "$root/core/agxw_agx3_compute.c" \
+        "$root/core/agxw_agx3_refusal.c" \
         "$root/core/agxw_kernel_uat.c" \
         "$root/core/agxw_profile.c" \
         "$root/core/agxw_contract.c" \
