@@ -45,6 +45,14 @@ struct agxw_g16_backend {
     /* The running agx16 session the job backend (core/agxw_g16_job.c) drives,
      * or NULL. Every agx16 call is serialized by the KMD (Adapter->DeviceLock). */
     struct agx16_session *(*session)(struct agxw_g17_boot *b);
+    /* The firmware's session ends without a clean stop: a boot fault, the
+     * GPU-off, a failed run after RUN, a retained stop. Called before the ASC
+     * stops: publish the boot performance state (S1) in the session's GLOBALS
+     * selectors and read no GPU register through the session again. Host memory
+     * only, so it is safe after any failure (upstream aurora writes S1 back
+     * after a fail-stop; agx16 does the same for the failures it finds itself).
+     * May be NULL. */
+    void (*lost)(struct agxw_g17_boot *b);
 };
 
 int agxw_g16_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,

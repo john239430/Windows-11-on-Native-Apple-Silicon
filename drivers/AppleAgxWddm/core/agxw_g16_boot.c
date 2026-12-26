@@ -51,6 +51,14 @@ static void barrier(struct agxw_g17_boot *b)
     b->ops.barrier(b->ops.context);
 }
 
+/* Every path that ends the firmware's session publishes S1 first (the backend's lost hook),
+ * then stops the ASC (FAILURE-MODES-g16g-25g83.md R6). */
+static void session_lost(struct agxw_g17_boot *b)
+{
+    if (b->config.g16 != NULL && b->config.g16->lost != NULL)
+        b->config.g16->lost(b);
+}
+
 int agxw_g16_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config)
 {
@@ -94,9 +102,11 @@ int agxw_g16_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     status = config->g16->run(b);
     if (status != 0) {
         b->faulted = 1u;
-        /* the backend sets cpu_started_mask when it starts the ASC: stop it again */
-        if (b->trace.cpu_started_mask != 0u)
+        /* the backend sets cpu_started_mask when it starts the ASC: S1, then stop it again */
+        if (b->trace.cpu_started_mask != 0u) {
+            session_lost(b);
             config->g16->stop(b);
+        }
         return fail(b, status, b->trace.detail);
     }
     b->running = 1u;
@@ -252,6 +262,7 @@ int agxw_g16_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
     if (b->powered_off)
         return 0;
     b->running = 0u;
+    session_lost(b);
     b->config.g16->stop(b);
     start = ticks(b);
     for (;;) {
@@ -295,6 +306,8 @@ void agxw_g16_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
     b->faulted = 1u;
     b->running = 0u;
     (void)fail(b, status, detail);
+    /* S1 even after a GPU-off: host memory only */
+    session_lost(b);
     /* after a GPU-off the ASC is already stopped: no register access */
     if (!b->powered_off && b->config.g16 != NULL && b->config.g16->stop != NULL)
         b->config.g16->stop(b);
@@ -306,6 +319,7 @@ int agxw_g16_boot_stop_retained(struct agxw_g17_boot *b)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
     b->running = 0u;
     b->retained_stop = 1u;
+    session_lost(b); /* J715 never starts this firmware again (one session per boot) */
     b->config.g16->stop(b);
     b->retained_stop = 2u;
     if (b->ops.on_power_state != NULL)

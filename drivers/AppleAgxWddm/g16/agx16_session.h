@@ -159,8 +159,9 @@ struct agx16_session {
    /* agx16_session_ready succeeded: the firmware holds the GPU on (IDLE_POWER_OFF 0), so the GPU's registers
     * answer. agx16 clears it when the firmware's state becomes unknown: a firmware crash seen on the mailbox (-30,
     * from any call), a halt for recovery (-35, -63, -85) or a registration or job that ran out of time (-51, -64,
-    * -86). A platform that powers the GPU off, or finds it off (Windows back from hibernation), clears it too:
-    * agx16 cannot see the GPU's power itself. */
+    * -86); each of those also publishes S1 again in the GLOBALS selectors (upstream aurora's write-back after a
+    * fail-stop). A platform that powers the GPU off, or finds it off (Windows back from hibernation), clears it
+    * too, and should publish S1 itself (agx16_session_set_pstate): agx16 cannot see the GPU's power. */
    bool ready;
 };
 
@@ -239,7 +240,8 @@ int agx16_session_run_package(struct agx16_session *s, const uint8_t *pkg, uint6
  * is in flight). ctx 0 means AGX16_CLIENT_CTX. agx16_session_poll never blocks: 1 once the job has
  * retired (and settled), 0 while it runs or there is none, negative when it failed (halt -63/-85,
  * the completion signs still not all holding AGX16_JOB_TIMEOUT_US after the post -64/-86, mailbox -30); the job is
- * then dropped, the firmware's state is unknown and the session is no longer ready (s->ready cleared).
+ * then dropped, the firmware's state is unknown, the session is no longer ready (s->ready cleared) and S1 is published
+ * again in the GLOBALS selectors (as every agx16 failure that clears ready does).
  * (Added 2026-12-11. Its first run on hardware is session 184; every synchronous call above goes through it.) */
 #define AGX16_JOB_COMPUTE 1
 #define AGX16_JOB_RENDER  2
@@ -270,8 +272,9 @@ int agx16_session_service(struct agx16_session *s);
  * the selectors itself (aurora service_power). Before agx16_session_ready it changes what InitData publishes (the
  * firmware imports the globals at IMPORT_GLOBALS). Unverified on hardware: on a GPU booted without the PMP the
  * firmware may follow a raise, ignore it or stall. The J715 is fanless and agx16 has no GPU temperature: keep raised
- * states opt-in and short (agx16 itself never ends a raise: a platform that allows one should end it on its own
- * clock). Host memory only: it does not look at ready, so S1 can still be published after a failure. Returns 0,
+ * states opt-in and short (agx16 itself ends a raise only when it loses the firmware: a platform that allows one
+ * should end it on its own clock). Host memory only: it does not look at ready, so S1 can still be published after a failure (agx16 publishes
+ * S1 itself on every failure that clears ready, and a platform's own loss path should too). Returns 0,
  * -110 before prepare, -111 for state 0, above the top or with no valid perf table (nothing written then). */
 int agx16_session_set_pstate(struct agx16_session *s, uint32_t state);
 /* The published selectors (sel[3], hundredths of a state) and the state the GPU runs at (*live: sgx +

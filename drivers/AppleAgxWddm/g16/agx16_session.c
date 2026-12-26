@@ -144,15 +144,6 @@ static int fail(struct agx16_session *s, const char *why, int code)
    return code;
 }
 
-/* A failure after which the firmware's state is unknown (it crashed, halted for recovery, or let a job or a
- * registration run out of time): nothing says the GPU is still on, so the session is no longer ready and
- * agx16_session_read_pstate reads no register from here on. */
-static int lost(struct agx16_session *s, const char *why, int code)
-{
-   s->ready = false;
-   return fail(s, why, code);
-}
-
 static uint32_t o32(struct agx16_session *s, const struct agx16_obj *o, uint64_t off)
 {
    s->ops->invalidate(s->ctx, o->cpu + (off & ~63ull), 64);
@@ -169,6 +160,23 @@ static void wbytes(struct agx16_session *s, const struct agx16_obj *o, uint64_t 
 {
    agx16_memcpy(o->cpu + off, src, n);
    s->ops->clean(s->ctx, o->cpu + off, n);
+}
+
+/* The three GLOBALS selectors the firmware takes its performance state from (aurora g16/power.rs). */
+static const uint32_t pstate_word[3] = {AGX16_GLOBALS_PSTATE0, AGX16_GLOBALS_PSTATE1, AGX16_GLOBALS_PSTATE2};
+
+/* A failure after which the firmware's state is unknown (it crashed, halted for recovery, or let a job or a
+ * registration run out of time): nothing says the GPU is still on, so the session is no longer ready and
+ * agx16_session_read_pstate reads no register from here on. S1 is published again in the three selectors, as
+ * upstream aurora does after a fail-stop (a J773g left at a raised state idled at 98 C), in case the firmware still
+ * reads them: host memory only, each word written and cleaned like every other host word the firmware reads. */
+static int lost(struct agx16_session *s, const char *why, int code)
+{
+   const struct agx16_obj *g = &s->obj[AGX16_GLOBALS];
+   s->ready = false;
+   for (int k = 0; g->cpu && k < 3; k++)
+      w32(s, g, pstate_word[k], 100 * AGX16_PSTATE_BOOT);
+   return fail(s, why, code);
 }
 
 static int alloc_obj(struct agx16_session *s, struct agx16_obj *o, uint64_t size)
@@ -639,8 +647,6 @@ int agx16_session_ready(struct agx16_session *s)
 }
 
 /* ---- performance state (aurora g16/power.rs) ----------------------------------------------- */
-
-static const uint32_t pstate_word[3] = {AGX16_GLOBALS_PSTATE0, AGX16_GLOBALS_PSTATE1, AGX16_GLOBALS_PSTATE2};
 
 int agx16_session_set_pstate(struct agx16_session *s, uint32_t state)
 {

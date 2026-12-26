@@ -8,7 +8,10 @@
  * attachment lists, a TTBAT mismatch, a timeout that faults the boot and stops the ASC.
  *
  * G2 (FAILURE-MODES-g16g-25g83.md; the case names are the document's):
- *   - flush (C3): J715 never skips the direct WriteBack flush; other profiles keep upstream's rule.
+ *   - flush (C3): J715 never skips the direct WriteBack flush; other profiles keep upstream's rule;
+ *   - losses (R6, R7): every path that ends the session (a boot fault, the GPU-off, a failed run
+ *     after RUN, a retained stop, a job timeout) publishes S1 through the backend's lost hook
+ *     before the ASC stops.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,11 +68,21 @@ static struct agx16_session sess;
 static uint8_t handoff_buf[0x4000], ttbat_buf[0x4000];
 static int b_run(struct agxw_g17_boot *b) { (void)b; return 0; }
 static int b_poll(struct agxw_g17_boot *b) { (void)b; return 0; }
-static int stops;
-static void b_stop(struct agxw_g17_boot *b) { (void)b; stops++; }
+static int stops, losts;
+/* the order of the backend's lost hook (L) and ASC stops (S) */
+static char events[64];
+static size_t n_events;
+static void event(char c) { if (n_events + 1 < sizeof(events)) { events[n_events++] = c; events[n_events] = 0; } }
+static void events_reset(void) { n_events = 0; events[0] = 0; }
+static void b_stop(struct agxw_g17_boot *b) { (void)b; stops++; event('S'); }
 static void b_asc(struct agxw_g17_boot *b, uint32_t *x, uint32_t *y, uint32_t *z) { (void)b; *x = *y = *z = 0; }
 static struct agx16_session *b_sess(struct agxw_g17_boot *b) { (void)b; return &sess; }
-static const struct agxw_g16_backend backend = {b_run, b_poll, b_stop, b_asc, b_sess};
+/* what km/AppleAgxWddmJ715Gpu.c J715Lost does */
+static void b_lost(struct agxw_g17_boot *b) { (void)b; losts++; event('L'); sess.ready = false; (void)agx16_session_set_pstate(&sess, AGX16_PSTATE_BOOT); }
+static const struct agxw_g16_backend backend = {b_run, b_poll, b_stop, b_asc, b_sess, b_lost};
+/* a run that fails after it started the ASC */
+static int b_run_fails(struct agxw_g17_boot *b) { b->trace.cpu_started_mask = 1u; return AGXW_G17_BOOT_ERR_PROTOCOL; }
+static const struct agxw_g16_backend backend_fails = {b_run_fails, b_poll, b_stop, b_asc, b_sess, b_lost};
 static uint32_t o_r32(void *c, uint32_t w, uint32_t o) { (void)c; (void)w; (void)o; return 0; }
 static void o_w32(void *c, uint32_t w, uint32_t o, uint32_t v) { (void)c; (void)w; (void)o; (void)v; }
 static uint64_t o_r64(void *c, uint32_t w, uint32_t o) { (void)c; (void)w; (void)o; return 0; }
@@ -173,6 +186,19 @@ static void compute_payload(uint8_t *p, uint64_t base, uint64_t end)
     memset(p, 0, AGXW_G17_UAPI_COMPUTE_SIZE);
     memcpy(p + 8, &base, 8);
     memcpy(p + 16, &end, 8);
+}
+
+/* the GLOBALS p-state selectors as the firmware reads them */
+static int selectors_are(uint32_t v)
+{
+    static const uint32_t at[3] = {AGX16_GLOBALS_PSTATE0, AGX16_GLOBALS_PSTATE1, AGX16_GLOBALS_PSTATE2};
+    for (int k = 0; k < 3; k++) {
+        uint32_t x;
+        memcpy(&x, sess.obj[AGX16_GLOBALS].cpu + at[k], 4);
+        if (x != v)
+            return 0;
+    }
+    return 1;
 }
 
 /* C3: the per-submit direct WriteBack flush (AgxwSkipDirectFlush) */
@@ -354,16 +380,61 @@ int main(void)
     /* G2 (FAILURE-MODES-g16g-25g83.md C3) */
     flush_policy_tests();
 
-    /* a job that never retires: agx16's host timeout (AGX16_JOB_TIMEOUT_US, 5 s) faults the job and the boot */
+    /* a job that never retires: agx16's host timeout (AGX16_JOB_TIMEOUT_US, 5 s) faults the job and the boot,
+     * run at a raised state: S1 again before the ASC stops (R2, R6) */
+    CHECK(agx16_session_set_pstate(&sess, 9) == 0 && selectors_are(900), "raised to S9 before the timeout");
+    events_reset();
     rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x4000);
     CHECK(rc == 0, "submit (to time out) rc %d", rc);
     now_us_v += AGX16_JOB_TIMEOUT_US + 100000u;
     rc = agxw_g17_job_service(&job, &tag);
     CHECK(rc == AGXW_G17_JOB_ERR_TIMEOUT && job.faulted && boot.faulted && stops == 1,
           "timeout -> %d faulted %u boot faulted %u stops %d", rc, job.faulted, boot.faulted, stops);
+    CHECK(strcmp(events, "LS") == 0 && selectors_are(100), "loss: S1 before the ASC stop after the timeout (%s)", events);
     CHECK(agxw_g17_job_retirement_proven(&job) == 0, "faulted: retirement not proven");
     rc = agxw_g17_job_service(&job, &tag);
     CHECK(rc < 0, "service after fault (%d)", rc);
+
+    /* ======== the KMD's own losses, each on a boot of its own (R6, R7) ======== */
+    static struct agxw_g17_boot boot4, boot5, boot6, boot7;
+    /* the KMD's own losses: a boot fault (AgxwG17rHaltLocked, a TDR), the GPU-off, a run that fails after RUN, a
+     * retained stop */
+    rc = agxw_g17_boot_run(&boot4, &bops, &cfg);
+    CHECK(rc == 0 && agx16_session_set_pstate(&sess, 9) == 0, "boot 4 running, S9");
+    sess.ready = true;
+    events_reset();
+    agxw_g17_boot_fault(&boot4, AGXW_G17_BOOT_ERR_REPORT, UINT64_C(0x544452));
+    CHECK(boot4.faulted && !sess.ready && strcmp(events, "LS") == 0 && selectors_are(100),
+          "loss: a boot fault publishes S1 before the ASC stop (%s)", events);
+    rc = agxw_g17_boot_run(&boot5, &bops, &cfg);
+    CHECK(rc == 0 && agx16_session_set_pstate(&sess, 9) == 0, "boot 5 running, S9");
+    events_reset();
+    {
+        struct agxw_g17_gpu_off_result off;
+        rc = agxw_g17_boot_gpu_off(&boot5, &off);
+    }
+    CHECK(rc == 0 && boot5.powered_off && strcmp(events, "LS") == 0 && selectors_are(100),
+          "loss: S1 before the ASC stop (GPU-off; the stop accepted with RUN clear) (%d, %s)", rc, events);
+    CHECK(agx16_session_set_pstate(&sess, 9) == 0, "S9 again");
+    events_reset();
+    agxw_g17_boot_fault(&boot5, AGXW_G17_BOOT_ERR_REPORT, 0u);
+    CHECK(strcmp(events, "L") == 0 && selectors_are(100),
+          "loss: a fault after the GPU-off publishes S1 and stops nothing again (%s)", events);
+    {
+        struct agxw_g17_boot_config cfg_fails = cfg;
+        cfg_fails.g16 = &backend_fails;
+        CHECK(agx16_session_set_pstate(&sess, 9) == 0, "S9 before a failing run");
+        events_reset();
+        rc = agxw_g17_boot_run(&boot6, &bops, &cfg_fails);
+        CHECK(rc == AGXW_G17_BOOT_ERR_PROTOCOL && boot6.faulted && strcmp(events, "LS") == 0 && selectors_are(100),
+              "loss: a run that fails after RUN publishes S1 before the ASC stop (%d, %s)", rc, events);
+    }
+    rc = agxw_g17_boot_run(&boot7, &bops, &cfg);
+    CHECK(rc == 0 && agx16_session_set_pstate(&sess, 9) == 0, "boot 7 running, S9");
+    events_reset();
+    rc = agxw_g17_boot_stop_retained(&boot7);
+    CHECK(rc == 0 && strcmp(events, "LS") == 0 && selectors_are(100),
+          "loss: a retained stop publishes S1 before the ASC stop (%d, %s)", rc, events);
 
     printf("%s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails != 0;

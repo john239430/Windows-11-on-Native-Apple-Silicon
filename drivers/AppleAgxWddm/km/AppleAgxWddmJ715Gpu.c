@@ -467,8 +467,21 @@ static struct agx16_session *J715Session(struct agxw_g17_boot *b)
     return st != NULL ? &st->session : NULL;
 }
 
+/* The session ends without a clean stop (core/agxw_g16_boot.c calls this before every ASC
+ * stop): no GPU register is read through it again, and S1 goes back into the GLOBALS
+ * selectors, host memory only (agx16 refuses, writing nothing, before prepare). agx16 does the
+ * same itself for the failures it finds. */
+static void J715Lost(struct agxw_g17_boot *b)
+{
+    struct j715_state *st = b != NULL ? (struct j715_state *)b->g16 : NULL;
+    if (st == NULL)
+        return;
+    st->session.ready = false;
+    (void)agx16_session_set_pstate(&st->session, AGX16_PSTATE_BOOT);
+}
+
 static const struct agxw_g16_backend g_j715_backend = {
-    J715Run, J715Poll, J715Stop, J715ReadAsc, J715Session,
+    J715Run, J715Poll, J715Stop, J715ReadAsc, J715Session, J715Lost,
 };
 
 static const struct agxw_g17_boot_ops g_j715_boot_ops = {
