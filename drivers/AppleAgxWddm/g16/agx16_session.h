@@ -121,10 +121,16 @@ struct agx16_recovery {
    uint32_t job_kind, job_n, job_target; /* the job in flight at the last phase 1 (kind 0: none) */
    uint32_t ta_unfinished;               /* a render whose TA stage had not finished at phase 1 */
    uint32_t tpc_cleared;                 /* bytes of its TPC storage cleared before the answer */
-   uint32_t fault_bank;                  /* first bank with a fault recorded at phase 1, or AGX16_FAULT_NONE */
+   uint32_t fault_bank;                  /* first bank with a fault recorded at phase 1, or AGX16_FAULT_NONE: the one
+                                          * selected already if its first read shows one, else the scan's first */
    uint32_t banks_read;                  /* banks scanned (0: no 64-bit register access in the platform) */
    uint64_t fault_selector;              /* the bank selector as found; written back after the scan */
-   uint64_t fault_status[AGX16_FAULT_BANKS], fault_addr[AGX16_FAULT_BANKS]; /* addr: the register << 6 */
+   /* the scan's reads, one per bank; addr: the register << 6 */
+   uint64_t fault_status[AGX16_FAULT_BANKS], fault_addr[AGX16_FAULT_BANKS];
+   /* fault_bank's status and address (<< 6), 0 without one. For the bank selected already, the read before any
+    * selector write (Glass's G15C first_fault_status/addr): the scan reads that bank again, and a status that
+    * clears on read would leave the second read empty. */
+   uint64_t first_fault_status, first_fault_addr;
    uint32_t snapshot_count;              /* nonzero entries of the FirmwareData snapshot at phase 1 */
    uint32_t snapshot_index[4];
    uint64_t snapshot[4];                 /* the first four nonzero entries */
@@ -334,17 +340,21 @@ static inline uint32_t agx16_session_busy(const struct agx16_session *s) { retur
 #define AGX16_RECOVER_PHASE_US 1000000u  /* one handshake: phase 1 (with a job in flight) and phase 3, from its start */
 #define AGX16_RECOVER_PHANTOM_US 50000u  /* nothing in flight and phase 0 this long: no halt (a phantom report) */
 #define AGX16_RECOVER_TOTAL_US 1500000u  /* the whole attempt (a caller under dxgkrnl's 2 s TdrDelay) */
-#define AGX16_RECOVER_WINDOW_US 500000u  /* the drain after each handshake */
+#define AGX16_RECOVER_WINDOW_US 500000u  /* the drain after each handshake, up to the next halt or drained */
 #define AGX16_RECOVER_IDLE_US 20000u     /* consumed and idle this long: drained (aborted work writes no stamps) */
 #define AGX16_RECOVER_MAX_HALTS 32u      /* further halts answered while draining */
 /* The FirmwareData phase word: 0 running, 1 halted, 2 answered, 3 aborted; 0 before prepare. */
 uint32_t agx16_session_phase(struct agx16_session *s);
-/* All of it: the handshake, the drain (answering at most AGX16_RECOVER_MAX_HALTS further halts, within
- * AGX16_RECOVER_TOTAL_US), the resync. 0: recovered, or there was no halt (nothing in flight and phase 0 for
- * AGX16_RECOVER_PHANTOM_US). Negative: a loss (-30 a crash on the mailbox, -90 not ready or recover not set, -91 a
- * phase out of order, -92 the generation changed, -93 no phase 1 (a job in flight) or no phase 3 in
- * AGX16_RECOVER_PHASE_US, -94 the rate limit, -104 the drain did not end, -105 too many further halts, -106 the
- * snapshot names no job (recover_snapshot only)). s->rec records the attempt. */
+/* All of it: the handshake, the drain (answering at most AGX16_RECOVER_MAX_HALTS further halts), the resync. The
+ * budgets hold however often the firmware halts again: the whole attempt ends within AGX16_RECOVER_TOTAL_US of its
+ * start and each drain within AGX16_RECOVER_WINDOW_US of its handshake (both checked before every further answer as
+ * well), and a further handshake waits at most what is left of AGX16_RECOVER_TOTAL_US, so a caller holding a lock
+ * holds it that long at most (plus one poll step). 0: recovered, or there was no halt (nothing in flight and phase 0
+ * for AGX16_RECOVER_PHANTOM_US). Negative: a loss (-30 a crash on the mailbox, -90 not ready or recover not set, -91
+ * a phase out of order, -92 the generation changed, -93 no phase 1 (a job in flight) or no phase 3 in
+ * AGX16_RECOVER_PHASE_US, -94 the rate limit, -104 the drain did not end within its window or the attempt's budget
+ * (a further handshake that ran out of it included), -105 too many further halts, -106 the snapshot names no job
+ * (recover_snapshot only)). s->rec records the attempt. */
 int agx16_session_recover(struct agx16_session *s);
 /* Step 1, one handshake. At phase 1, before the answer: the generation, the 8 fault banks (the selector restored
  * after), the snapshot, and a render in flight whose TA stage has not finished gets its TPC storage cleared; then
@@ -353,6 +363,11 @@ int agx16_session_recover(struct agx16_session *s);
  * answered (the firmware runs again), 1 no halt (phantom), or a loss as above. */
 int agx16_session_recover_handshake(struct agx16_session *s, bool has_inflight, void (*on_phase1)(void *ctx),
                                     void *ctx);
+/* The same, waiting at most limit_us from its start (0, or more than AGX16_RECOVER_PHASE_US: AGX16_RECOVER_PHASE_US):
+ * for a further halt while a caller drains, with what is left of its AGX16_RECOVER_TOTAL_US. Running out of a limit
+ * shorter than AGX16_RECOVER_PHASE_US is the attempt's budget: a loss, -104 (step AGX16_RECOVER_STEP_DRAIN). */
+int agx16_session_recover_handshake_within(struct agx16_session *s, bool has_inflight, void (*on_phase1)(void *ctx),
+                                           void *ctx, uint32_t limit_us);
 /* Step 2's test, after the handshake: 2 drained (every queue consumed, every channel caught up, every completion
  * stamp at its target), 1 consumed and idle with a stamp short (an aborted job never writes its stamps: drained
  * once it holds AGX16_RECOVER_IDLE_US), 0 not yet. */

@@ -1454,7 +1454,9 @@ int agx16_session_run_package(struct agx16_session *s, const uint8_t *pkg, uint6
  * halted the GPU; the host captures what it needs, clears the unfinished TA's TPC storage and answers
  * 2; the firmware aborts the work in flight and writes 3 with the generation unchanged; the host
  * writes 0. The queues then drain without the aborted work's completion stamps, and the host gives
- * every completion sign the value a finished job leaves and installs the units again. Built and
+ * every completion sign the value a finished job leaves and installs the units again. The drain's
+ * budgets hold between further halts too (G15C skips them there): the attempt's total is checked
+ * before every further answer, and that answer waits at most what is left of it. Built and
  * host-tested; untested on the Air (the first hardware run is session 189). */
 
 static uint64_t o64(struct agx16_session *s, const struct agx16_obj *o, uint64_t off)
@@ -1487,13 +1489,17 @@ static int rec_lost(struct agx16_session *s, uint32_t step, const char *why, int
    return lost(s, why, code);
 }
 
-/* The GPU MMU's 8 fault banks, the selector written back after (Glass's capture_gmmu_fault_banks). */
+/* The GPU MMU's 8 fault banks, the selector written back after (Glass's capture_gmmu_fault_banks). The bank
+ * selected already is read first, before any selector write, and that read is kept as the first fault (G15C's
+ * first_fault_status/addr): the scan reads the bank again, and a status that clears on read would leave the second
+ * read without the fault. */
 static void scan_fault_banks(struct agx16_session *s)
 {
    struct agx16_recovery *r = &s->rec;
    r->fault_bank = AGX16_FAULT_NONE;
    r->banks_read = 0;
    r->fault_selector = 0;
+   r->first_fault_status = r->first_fault_addr = 0;
    agx16_memset(r->fault_status, 0, sizeof(r->fault_status));
    agx16_memset(r->fault_addr, 0, sizeof(r->fault_addr));
    if (!s->ops->rd64 || !s->ops->wr64 || !s->r.sgx)
@@ -1501,16 +1507,24 @@ static void scan_fault_banks(struct agx16_session *s)
    const uint64_t sel = s->r.sgx + AGX16_SGX_FAULT_BANK, st = s->r.sgx + AGX16_SGX_FAULT_STATUS,
                   ad = s->r.sgx + AGX16_SGX_FAULT_ADDR;
    const uint64_t saved = s->ops->rd64(s->ctx, sel);
+   const uint64_t st0 = s->ops->rd64(s->ctx, st);
+   const uint64_t ad0 = s->ops->rd64(s->ctx, ad) << 6;
    r->fault_selector = saved;
    /* a fault in the bank selected already is the first one reported */
-   if ((s->ops->rd64(s->ctx, st) & 1) && saved < AGX16_FAULT_BANKS)
+   if ((st0 & 1) && saved < AGX16_FAULT_BANKS) {
       r->fault_bank = (uint32_t)saved;
+      r->first_fault_status = st0;
+      r->first_fault_addr = ad0;
+   }
    for (uint32_t b = 0; b < AGX16_FAULT_BANKS; b++) {
       s->ops->wr64(s->ctx, sel, b);
       r->fault_status[b] = s->ops->rd64(s->ctx, st);
       r->fault_addr[b] = s->ops->rd64(s->ctx, ad) << 6;
-      if (r->fault_bank == AGX16_FAULT_NONE && (r->fault_status[b] & 1))
+      if (r->fault_bank == AGX16_FAULT_NONE && (r->fault_status[b] & 1)) {
          r->fault_bank = b;
+         r->first_fault_status = r->fault_status[b];
+         r->first_fault_addr = r->fault_addr[b];
+      }
    }
    s->ops->wr64(s->ctx, sel, saved);
    r->banks_read = AGX16_FAULT_BANKS;
@@ -1576,14 +1590,19 @@ static bool rate_allows(const struct agx16_session *s, uint64_t t)
    return t > oldest && t - oldest >= AGX16_RECOVER_RATE_US;
 }
 
-int agx16_session_recover_handshake(struct agx16_session *s, bool has_inflight, void (*on_phase1)(void *ctx),
-                                    void *ctx)
+/* One handshake, waiting at most limit_us (at most AGX16_RECOVER_PHASE_US) from its start. A limit shorter than
+ * AGX16_RECOVER_PHASE_US is what is left of a recovery's budget (a further halt while it drains): running out of it
+ * is the attempt's loss (-104), not the handshake's. */
+static int handshake(struct agx16_session *s, bool has_inflight, void (*on_phase1)(void *ctx), void *ctx,
+                     uint64_t limit_us)
 {
    struct agx16_recovery *r = &s->rec;
    const struct agx16_obj *fd = &s->obj[AGX16_FIRMWARE_DATA];
    if (!s->recover || !s->ready || !fd->cpu)
       return rec_lost(s, AGX16_RECOVER_STEP_PRECHECK, "agx16: no recovery without a running session that allows it",
                       -90);
+   if (!limit_us || limit_us > AGX16_RECOVER_PHASE_US)
+      limit_us = AGX16_RECOVER_PHASE_US;
    const uint64_t start = s->ops->now_us(s->ctx);
    uint64_t answered_at = 0;
    bool answered = false;
@@ -1649,13 +1668,29 @@ int agx16_session_recover_handshake(struct agx16_session *s, bool has_inflight, 
          r->step = AGX16_RECOVER_STEP_OK;
          return 1;
       }
-      if (since >= AGX16_RECOVER_PHASE_US)
+      if (since >= limit_us) {
+         if (limit_us < AGX16_RECOVER_PHASE_US)
+            return rec_lost(s, AGX16_RECOVER_STEP_DRAIN,
+                            "agx16: the recovery's budget ran out while it answered a further halt", -104);
          return rec_lost(s, AGX16_RECOVER_STEP_HANDSHAKE,
                          answered ? "agx16: no recovery phase 3 within 1 s of the answer"
                                   : "agx16: no recovery phase 1 within 1 s",
                          -93);
+      }
       s->ops->udelay(s->ctx, 100);
    }
+}
+
+int agx16_session_recover_handshake(struct agx16_session *s, bool has_inflight, void (*on_phase1)(void *ctx),
+                                    void *ctx)
+{
+   return handshake(s, has_inflight, on_phase1, ctx, AGX16_RECOVER_PHASE_US);
+}
+
+int agx16_session_recover_handshake_within(struct agx16_session *s, bool has_inflight, void (*on_phase1)(void *ctx),
+                                           void *ctx, uint32_t limit_us)
+{
+   return handshake(s, has_inflight, on_phase1, ctx, limit_us);
 }
 
 int agx16_session_recover_quiet(struct agx16_session *s)
@@ -1782,32 +1817,39 @@ int agx16_session_recover(struct agx16_session *s)
       }
       /* a halt first: the firmware aborts one piece of work per halt, and what is left may halt again
        * (drained queues with the firmware halted again are not drained) */
-      if (agx16_session_phase(s) == AGX16_PHASE_HALTED) {
+      const bool halted = agx16_session_phase(s) == AGX16_PHASE_HALTED;
+      if (!halted) {
+         const int q = agx16_session_recover_quiet(s);
+         if (q == 2)
+            break;
+         if (q == 1) {
+            /* consumed and idle: the aborted work's stamps never come; settled once it holds */
+            if (!idle) {
+               idle = true;
+               idle_since = s->ops->now_us(s->ctx);
+            } else if (elapsed_us(s, idle_since) >= AGX16_RECOVER_IDLE_US) {
+               break;
+            }
+         } else {
+            idle = false;
+         }
+      }
+      /* the budgets, before a further answer too: however often the firmware halts again, the attempt ends within
+       * AGX16_RECOVER_TOTAL_US of its start and each drain within AGX16_RECOVER_WINDOW_US of its handshake */
+      const uint64_t spent = elapsed_us(s, start);
+      if (spent >= AGX16_RECOVER_TOTAL_US || elapsed_us(s, window) >= AGX16_RECOVER_WINDOW_US)
+         return rec_lost(s, AGX16_RECOVER_STEP_DRAIN, "agx16: the queues did not drain after the recovery", -104);
+      if (halted) {
          if (r->further_halts >= AGX16_RECOVER_MAX_HALTS)
             return rec_lost(s, AGX16_RECOVER_STEP_HALTS, "agx16: too many halts while the queues drained", -105);
          r->further_halts++;
-         if ((rc = agx16_session_recover_handshake(s, true, 0, 0)) < 0)
+         /* its answer waits at most what is left of the attempt's budget */
+         if ((rc = handshake(s, true, 0, 0, AGX16_RECOVER_TOTAL_US - spent)) < 0)
             return rc;
          window = s->ops->now_us(s->ctx);
          idle = false;
          continue;
       }
-      const int q = agx16_session_recover_quiet(s);
-      if (q == 2)
-         break;
-      if (q == 1) {
-         /* consumed and idle: the aborted work's stamps never come; settled once it holds */
-         if (!idle) {
-            idle = true;
-            idle_since = s->ops->now_us(s->ctx);
-         } else if (elapsed_us(s, idle_since) >= AGX16_RECOVER_IDLE_US) {
-            break;
-         }
-      } else {
-         idle = false;
-      }
-      if (elapsed_us(s, start) >= AGX16_RECOVER_TOTAL_US || elapsed_us(s, window) >= AGX16_RECOVER_WINDOW_US)
-         return rec_lost(s, AGX16_RECOVER_STEP_DRAIN, "agx16: the queues did not drain after the recovery", -104);
       s->ops->udelay(s->ctx, 100);
    }
    r->drain_us = (uint32_t)elapsed_us(s, drain);
