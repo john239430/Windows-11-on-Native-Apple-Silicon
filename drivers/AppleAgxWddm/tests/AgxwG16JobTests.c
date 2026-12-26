@@ -563,9 +563,9 @@ static uint32_t census_snapshot(struct agxw_g17_job *job, uint64_t *va, uint64_t
 
 /* G6 part 3 (session 191's evidence): the AgxwJ715Room record after g6_tests' renders, against the record taken
  * before them (r0): agx16's room as the session holds it (caps, chunks per span, bytes, refusals, the last
- * render's PB shortfall), the room preparations that succeeded (5: the cube map, 64 layers, 64x64, 16384x16384,
- * 96 layers; the refused, busy and failed ones not counted), 3 of them layered, the most layers 96, the largest
- * size 16384x16384, one left short of PB; then scripted event records (a stage event, a kind agx16 does not
+ * render's PB shortfall), the room preparations that succeeded (6: the cube map, 64 layers, 64x64, 4096x64,
+ * 16384x16384, 96 layers; the refused, busy and failed ones not counted), 3 of them layered, the most layers 96, the
+ * largest size 16384x16384, one left short of PB; then scripted event records (a stage event, a kind agx16 does not
  * answer, a stage event) counted by type in it, the unknown one kept whole; no job, no record. */
 static void room_record_tests(struct agxw_g17_job *job, const struct agxw_g16_room_record *r0)
 {
@@ -586,10 +586,10 @@ static void room_record_tests(struct agxw_g17_job *job, const struct agxw_g16_ro
           "G6 room record: agx16's room as the session holds it (TPC %u, tilemap %u, PB %u chunks; PB %llu blocks; "
           "1 refusal, 1 failed chunk)", r.grown[0], r.grown[1], r.grown[2],
           (unsigned long long)(r.span_bytes[AGX16_SPAN_PB] / AGX16_PB_BLOCK_BYTES));
-    CHECK(r.renders == r0->renders + 5u && r.layered_renders == r0->layered_renders + 3u &&
+    CHECK(r.renders == r0->renders + 6u && r.layered_renders == r0->layered_renders + 3u &&
               r.max_render_layers == 96u && r.max_render_width == 16384u && r.max_render_height == 16384u &&
               r.pb_short_renders == r0->pb_short_renders + 1u,
-          "G6 room record: 5 renders prepared, 3 layered, at most 96 layers and 16384x16384, 1 short of PB "
+          "G6 room record: 6 renders prepared, 3 layered, at most 96 layers and 16384x16384, 1 short of PB "
           "(%u, %u, %u, %ux%u, %u)", r.renders - r0->renders, r.layered_renders - r0->layered_renders,
           r.max_render_layers, r.max_render_width, r.max_render_height, r.pb_short_renders - r0->pb_short_renders);
     /* the firmware's event ring: a stage event, a kind agx16 does not answer, a stage event */
@@ -769,6 +769,20 @@ static void g6_tests(struct agxw_g17_job *job, struct vmx *A, struct vmx *B, con
     const int ok_after = kmd_spin(job, &tag, &polls);
     CHECK(rc == 0 && job->refusal.status == 0 && ok_after == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9200,
           "G6 bound: a valid render after it runs, the record cleared (%d, %d)", rc, ok_after);
+    /* G6 part 3: a render wider than tall, so the room record's largest width and height are told apart */
+    G6CMD(c.width_px = 4096u; c.height_px = 64u);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    rc |= agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9250, NULL);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc |= kmd_spin(job, &tag, &polls) == AGXW_G17_JOB_SERVICE_RETIRED ? 0 : 1;
+    {
+        struct agxw_g16_room_record wide;
+        rc |= agxw_g16_job_room_record(job, &wide);
+        CHECK(rc == 0 && tag == 0x9250 && wide.max_render_width == 4096u && wide.max_render_height < 4096u,
+              "G6 room record: a 4096x64 render: the largest width 4096, the largest height below it (%u x %u) (%d)",
+              wide.max_render_width, wide.max_render_height, rc);
+    }
 
     /* ---- partial render: 16384x16384 wants 2048 PB blocks; depth bound, its ZLS without a store ---- */
     G6CMD(c.width_px = 16384u; c.height_px = 16384u; c.depth.base = UINT64_C(0x200008000));
