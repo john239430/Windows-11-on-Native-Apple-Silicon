@@ -18,5 +18,6 @@ QueryPerformanceCounter
 QueryPerformanceFrequency
 ReadFile
 ResetEvent
+Sleep
 WaitForSingleObject
 WriteFile
