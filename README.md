@@ -61,10 +61,11 @@ source in this fork's [aura](https://github.com/john239430/aura/tree/m4-windows)
 Glass.
 
 On the MacBook Air 15″ (M4), Windows draws its desktop on the M4 GPU with this fork's driver. Vulkan and
-OpenGL run on it, and DirectX 11 apps at feature level 10_1; DirectX 12 doesn't run yet. Windows lists the GPU
-twice, as "Apple M4 Metal Graphics": the second entry is a leftover copy of the same driver, and the fix is
-queued. Glass's own GPU driver now runs compute and draws on the M4 GPU from Windows (December 25, 2026):
-every result exact. Vulkan, Direct3D and the desktop on it come next.
+OpenGL run on it, and DirectX 11 apps at feature level 10_1; DirectX 12 doesn't run yet. Windows lists one
+GPU, "Apple M4 Metal Graphics". The GPU starts at its base clock, 338 MHz; it also runs at 1,470 MHz with every
+result exact, and will speed up by itself once the Mac reads the chip's temperatures. Glass's own GPU driver
+now runs compute and draws on the M4 GPU from Windows (December 25, 2026): every result exact. Vulkan,
+Direct3D and the desktop on it come next.
 
 Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac mini are ready to test:
 [help test](targets/m4/README.md).
