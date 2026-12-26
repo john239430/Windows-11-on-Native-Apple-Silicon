@@ -972,6 +972,10 @@ static int compute_post(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm
       wbytes(s, &g[G_CU_WORK], 0, work, 0x180);
       wbytes(s, &g[G_CU_WORK], 0x720, work + 0x720, 0x900 - 0x720);
    }
+   if (s->its_per_job) { /* G6: empty ITS cells, so the firmware writes this job's start (agx16_session.h) */
+      static const uint8_t none[16];
+      wbytes(s, &g[G_CU_ITS], 0, none, sizeof(none));
+   }
    if (o32(s, &g[G_C_QSTATE], AGX16_QSTATE_READ) != slot || o32(s, &g[G_C_QSTATE], AGX16_QSTATE_WRITE) != slot ||
        o32(s, &s->chan_state[AGX16_CH_COMPUTE], AGX16_STATE_READ) != s->producer[AGX16_CH_COMPUTE])
       return fail(s, "agx16: compute pipe 0 not idle", -62);
@@ -1001,6 +1005,24 @@ int agx16_session_compute_post(struct agx16_session *s, uint64_t cdm_base, uint6
 }
 
 static void render_status(struct agx16_session *s, struct agx16_render_status *st, uint32_t target);
+
+/* G6: the retired job's ITS cells (agx16_job_result.its), with its_per_job only: no platform call without it. */
+static void read_its(struct agx16_session *s, struct agx16_job_result *res, uint32_t kind)
+{
+   const bool compute = kind == AGX16_JOB_COMPUTE;
+   const struct agx16_obj *o = compute ? &s->g[G_CU_ITS] : &s->g[G_PS_SCENE];
+   const uint64_t at = compute ? 0 : AGX16_SCENE_ITS;
+   const unsigned n = compute ? 2 : 4;
+   for (unsigned i = 0; i < 4; i++)
+      res->its[i] = 0;
+   if (!s->its_per_job || !o->cpu)
+      return;
+   s->ops->invalidate(s->ctx, o->cpu + at, compute ? 16 : 0x30);
+   for (unsigned i = 0; i < n; i++) {
+      const uint64_t off = at + (i / 2) * 0x20 + (i % 2) * 8; /* start, end; the FS pair 0x20 on */
+      res->its[i] = (uint64_t)agx16_get32(o->cpu, off) | (uint64_t)agx16_get32(o->cpu, off + 4) << 32;
+   }
+}
 
 /* The job in flight: retired (1, after its settle), running (0) or failed (negative). Its
  * completion signs: the service and firmware stamps at the target, the queue consumed and the
@@ -1049,6 +1071,7 @@ int agx16_session_poll(struct agx16_session *s, struct agx16_job_result *res)
       /* the first job of a pipe proves it with a long settle; later jobs only need the stamps */
       if (now - s->job.stable_us >= (s->job.first ? 50000u : s->settle_us ? s->settle_us : 1000u)) {
          res->kind = kind;
+         read_its(s, res, kind);
          if (kind == AGX16_JOB_COMPUTE) {
             s->ops->invalidate(s->ctx, g[G_CU_ITS].cpu, 16);
             res->its_ticks = agx16_get32(g[G_CU_ITS].cpu, 8) - agx16_get32(g[G_CU_ITS].cpu, 0);
@@ -1471,8 +1494,9 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
       wbytes(s, &g[G_PS_SCENE], 0x80, scene + 0x80, 0x280);  /* fill(0x80, 0, 0x280) */
       wbytes(s, &g[G_PS_SCENE], 0x300, scene + 0x300, 0x80); /* scene_prefix */
       w64(s, &g[G_PS_SCENE], 0x500, r.uma_submitted);
-      agx16_memset(scene + 0x600, 0, 0x40);
-      wbytes(s, &g[G_PS_SCENE], 0x600, scene + 0x600, 0x40);
+      /* the ITS cells (read at the retirement, G6) and the user timestamp pointers */
+      agx16_memset(scene + AGX16_SCENE_ITS, 0, 0x40);
+      wbytes(s, &g[G_PS_SCENE], AGX16_SCENE_ITS, scene + AGX16_SCENE_ITS, 0x40);
    }
    wbytes(s, &g[G_PS_TA_SEQ], 0, tq, AGX16_TA_SEQ_SIZE);
    wbytes(s, &g[G_PS_FS_SEQ], 0, fq, AGX16_FS_SEQ_SIZE);

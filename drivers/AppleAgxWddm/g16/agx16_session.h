@@ -245,6 +245,14 @@ struct agx16_session {
    uint64_t r_submitted;               /* the render UMA descriptor's submitted count */
    uint64_t r_tilemap_dirty, r_heap_dirty; /* pass slot 0 spans the last render dirtied */
    struct agx16_room room; /* render coverage (G6): layered targets, growth; opt-in (above) */
+   /* Firmware timestamps (G6, part 2), opt-in, settable while no job is in flight. With its_per_job set, every
+    * compute post clears the compute unit's ITS cells (G_CU_ITS, start and end) first, as Glass's G15C clears its
+    * units' ITS before every job: the firmware writes a start only into an empty cell (an inference from aura's
+    * logged repeated compute runs, whose ITS ticks span from the first job's start to the last job's end), so
+    * without the clear every later job reports the first job's start. A render's cells (its scene's
+    * AGX16_SCENE_ITS) are cleared by every render already. agx16_session_poll then also reports the retired job's
+    * ITS (agx16_job_result.its). Unset (the default): agx16 as before (agx16kmd, aura), nothing cleared, its[] 0. */
+   bool its_per_job;
    /* the package whose mappings are installed (agx16_session_run_package replays it) */
    uint32_t pkg_backings;
    uint64_t pkg_size[64];
@@ -383,6 +391,11 @@ struct agx16_job_result {
    uint32_t kind;                  /* the retired job: AGX16_JOB_COMPUTE or AGX16_JOB_RENDER */
    uint32_t its_ticks;             /* compute: the dispatch's ITS ticks */
    struct agx16_render_status st;  /* render: the stamps and cursors at the last poll */
+   /* With its_per_job (G6): the retired job's ITS as the firmware wrote them (0: not written), read after its
+    * settle and the platform's invalidate. Compute: [0] start, [1] end (G_CU_ITS +0, +8), [2] [3] 0. Render: [0] TA
+    * start, [1] TA end, [2] FS start, [3] FS end (the scene's AGX16_SCENE_ITS +0x00, +0x08, +0x20, +0x28). The tick
+    * rate is unverified on 25G83: 24 MHz fits aura's logged compute runs; the M4's CPU counter runs at 1 GHz. */
+   uint64_t its[4];
 };
 int agx16_session_compute_post(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm_end,
                                const uint64_t (*att)[2], unsigned n_att, uint64_t usc_base, uint32_t ctx);

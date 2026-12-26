@@ -212,7 +212,7 @@ static void internal_pair(uint8_t *w, size_t len, const struct agx16_pass_refs *
                           const uint64_t ts[4])
 {
    const size_t off = engine == 0 ? 0x8c8 : 0xc10;
-   const uint64_t result = p->scene + 0x600 + 0x20ull * engine;
+   const uint64_t result = p->scene + AGX16_SCENE_ITS + 0x20ull * engine;
    p64(w, len, off, result);
    p64(w, len, off + 8, result + 8);
    p64(w, len, off + 0x10, ts[2 * engine]);
@@ -604,7 +604,7 @@ void agx16_scene_render(const struct agx16_render_refs *r, const struct agx16_pa
    agx16_render_barrier(out + 0x340, r->fw_stamp[0], target, r->event[0], target,
                         AGX16_BARRIER_STAMP);
    for (unsigned i = 0; i < 4; i++)
-      agx16_put64(out, 0x610 + i / 2 * 0x20 + i % 2 * 8, ts[i]);
+      agx16_put64(out, AGX16_SCENE_ITS + 0x10 + i / 2 * 0x20 + i % 2 * 8, ts[i]);
 }
 
 size_t agx16_append_fs_timestamp_copies(uint8_t w[AGX16_FS_WORK_SIZE], uint8_t *q, size_t q_len,

@@ -79,6 +79,11 @@ extern const char *const agx16_object_name[AGX16_OBJECT_COUNT];
 #define AGX16_FD_SCHEDULER   0x4fd4
 #define AGX16_CONTROL_READY  0x14
 #define AGX16_GLOBALS_IDLE_POWER_OFF 0x30
+/* The soft-fault word InitData publishes: 3 (aurora g16 fw/initdata.rs, 25G83; Glass's G15C writes 3 at its
+ * 26B123 offsets, +0x1235 on T6031 and +0xe2c on T8132). What it does on 25G83 (an out-of-bounds read gives zeros
+ * and no halt) is unverified on the Air: a client may advertise SOFT_FAULTS only after a test shows it (G6). */
+#define AGX16_GLOBALS_SOFT_FAULTS    0xe28
+#define AGX16_SOFT_FAULTS_ON         3u
 
 /* Same-boot recovery (agx16_session_recover). The phase word's handshake, as G15C's 26B123 firmware has it at
  * FirmwareData +0x5190/+0x5180 (Glass core/agxw_g15_boot.c, MIT) and 25G83 at +0x4fb0/+0x4fa0: the firmware

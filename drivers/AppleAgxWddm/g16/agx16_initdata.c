@@ -57,8 +57,8 @@ const struct agx16_loader agx16_loaders[AGX16_LOADER_COUNT] = {
 static const struct {
    uint32_t at, value;
 } globals_fixed[] = {
-   {0x78, 1}, {0xe28, 3}, {0x24, 3000}, {0x998, 1500}, {0x99c, 1000}, {0x9a0, 1500},
-   {0x9b8, 2}, {0x9bc, 40}, {0x9c0, 5}, {0x9c8, 750}, {0x9cc, 800},
+   {0x78, 1}, {AGX16_GLOBALS_SOFT_FAULTS, AGX16_SOFT_FAULTS_ON}, {0x24, 3000}, {0x998, 1500}, {0x99c, 1000},
+   {0x9a0, 1500}, {0x9b8, 2}, {0x9bc, 40}, {0x9c0, 5}, {0x9c8, 750}, {0x9cc, 800},
 };
 static const uint32_t pstate_selectors[] = {AGX16_GLOBALS_PSTATE0, AGX16_GLOBALS_PSTATE1, AGX16_GLOBALS_PSTATE2};
 static const uint32_t power_fixed_u32[] = {4, 8, 0x10, 0x14, 0x2c, 0x30};

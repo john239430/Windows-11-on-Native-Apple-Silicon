@@ -53,6 +53,11 @@ extern "C" {
 
 #define AGX16_SCENE_SIZE     0x4000u
 #define AGX16_SCENE_ACTIVE   0x800u
+/* The firmware's internal timestamps (ITS) of a render, in its pass slot's scene: the TA work's internal pair
+ * (+0x8c8, +0x8d0) points at +0x00/+0x08 from here and the FS work's (+0xc10, +0xc18) at +0x20/+0x28 (start, end;
+ * aurora's encoders; Glass's G15C points the same work words at its ITS slab at the same offsets). +0x10/+0x18 and
+ * +0x30/+0x38 hold the user timestamp pointers. Every render clears the 0x40 bytes before its post. */
+#define AGX16_SCENE_ITS      0x600u
 #define AGX16_INITBM_SIZE    0x20u
 #define AGX16_RENDER_BARRIER_SIZE 0x40u
 #define AGX16_RENDER_WAIT_UUID 0x3d420u
