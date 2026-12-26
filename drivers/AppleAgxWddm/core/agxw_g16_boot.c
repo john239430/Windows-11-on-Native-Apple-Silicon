@@ -452,6 +452,12 @@ static void log_halt(struct agxw_g17_boot *b, const struct agxw_g16_halt *h, int
 int agxw_g16_boot_recover(struct agxw_g17_boot *b, int has_inflight, void (*on_phase1)(void *ctx),
                           void *ctx)
 {
+    return agxw_g16_boot_recover_within(b, has_inflight, on_phase1, ctx, 0u);
+}
+
+int agxw_g16_boot_recover_within(struct agxw_g17_boot *b, int has_inflight,
+                                 void (*on_phase1)(void *ctx), void *ctx, uint32_t limit_us)
+{
     struct agxw_g15_recover_diag *d;
     struct agxw_g17_recovery *r;
     struct agxw_g16_halt h;
@@ -466,7 +472,7 @@ int agxw_g16_boot_recover(struct agxw_g17_boot *b, int has_inflight, void (*on_p
     h.fault_bank = 0xffffffffu;
     h.snapshot_match = -1;
     r->answering = 1u;
-    (void)b->config.g16->handshake(b, has_inflight, on_phase1, ctx, &h);
+    (void)b->config.g16->handshake(b, has_inflight, on_phase1, ctx, limit_us, &h);
     r->answering = 0u;
     r->phase_first = h.phase_first;
     r->phase_last = h.phase_last;
@@ -494,10 +500,11 @@ int agxw_g16_boot_recover(struct agxw_g17_boot *b, int has_inflight, void (*on_p
             d->boot_recoveries_ok++;
         return AGXW_G17_BOOT_OK;
     }
-    /* A loss: agx16 published S1 and no longer drives the session; the caller fails stop. */
-    status = h.status == -93 ? AGXW_G17_BOOT_ERR_TIMEOUT
-             : h.status == -30 ? AGXW_G17_BOOT_ERR_CRASHED
-                               : AGXW_G17_BOOT_ERR_PROTOCOL;
+    /* A loss: agx16 published S1 and no longer drives the session; the caller fails stop. -104: the
+     * answer ran out of the drain budget it was given. */
+    status = (h.status == -93 || h.status == -104) ? AGXW_G17_BOOT_ERR_TIMEOUT
+             : h.status == -30                     ? AGXW_G17_BOOT_ERR_CRASHED
+                                                   : AGXW_G17_BOOT_ERR_PROTOCOL;
     r->pending = 1u; /* still halted, as far as the host knows */
     r->failed++;
     r->last_error = h.status;

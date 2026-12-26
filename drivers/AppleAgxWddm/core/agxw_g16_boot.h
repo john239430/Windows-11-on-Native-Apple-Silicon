@@ -40,9 +40,10 @@ struct agxw_g16_halt {
     uint32_t job_kind, job_n; /* the agx16 job in flight at phase 1: 1 compute, 2 render, 0 none */
     uint32_t banks_read;      /* 8 on T8132, 0 when not scanned */
     uint32_t fault_bank;      /* the first bank with a fault recorded, or 0xffffffff */
-    uint32_t bank_mask;       /* banks whose status has bit 0 */
+    uint32_t bank_mask;       /* banks whose status has bit 0 (fault_bank's always) */
     uint32_t tpc_cleared;     /* bytes of an unfinished TA stage's TPC storage cleared before the answer */
-    uint64_t fault_status;    /* that bank's status (SGX +0xd8c0), else bank 0's */
+    uint64_t fault_status;    /* that bank's status (SGX +0xd8c0; for the bank selected already, the
+                               * read before agx16's scan), else bank 0's */
     uint64_t fault_address;   /* its address register (SGX +0xd8c8, units of 64 bytes) */
     uint32_t snapshot_count;  /* nonzero entries in the firmware's snapshot (FirmwareData +0x40b8) */
     int32_t snapshot_match;   /* the entry naming the job's target stamp, or -1 */
@@ -78,12 +79,15 @@ struct agxw_g16_backend {
      * May be NULL. */
     void (*lost)(struct agxw_g17_boot *b);
     /* Same-boot recovery (G4). All three NULL: no recovery, a halt stays a loss (as before G4).
-     * handshake: one answer to the firmware's halt on the session (agx16_session_recover_handshake;
-     * agxw_g16_job_backend_handshake is the implementation): fills *out and returns its status.
+     * handshake: one answer to the firmware's halt on the session
+     * (agx16_session_recover_handshake_within; agxw_g16_job_backend_handshake is the
+     * implementation), waiting at most limit_us (0: agx16's 1 s; less: what is left of the job
+     * layer's drain budget, and running out of it is a loss, status -104): fills *out and returns
+     * its status.
      * phase: the FirmwareData recovery phase word (0 running, 1 halted, 2 answered, 3 aborted).
      * recover_diag: storage for the AgxwG15RecoverDiag record, kept with the session (NULL: none). */
     int (*handshake)(struct agxw_g17_boot *b, int has_inflight, void (*on_phase1)(void *ctx),
-                     void *ctx, struct agxw_g16_halt *out);
+                     void *ctx, uint32_t limit_us, struct agxw_g16_halt *out);
     uint32_t (*phase)(struct agxw_g17_boot *b);
     struct agxw_g15_recover_diag *(*recover_diag)(struct agxw_g17_boot *b);
 };
@@ -122,6 +126,11 @@ int agxw_g16_boot_halted(struct agxw_g17_boot *b);
  * stop). */
 int agxw_g16_boot_recover(struct agxw_g17_boot *b, int has_inflight, void (*on_phase1)(void *ctx),
                           void *ctx);
+/* The same, waiting at most limit_us (0: 1 s): a further halt while the job layer drains, with what
+ * is left of its budget. Running out of a shorter limit is a loss: TIMEOUT, b->recovery.last_error
+ * -104 (agx16's code for a recovery whose budget ran out). */
+int agxw_g16_boot_recover_within(struct agxw_g17_boot *b, int has_inflight,
+                                 void (*on_phase1)(void *ctx), void *ctx, uint32_t limit_us);
 /* The AgxwG15RecoverDiag record ('G15R') for J715, its boot counters refreshed; NULL without storage. */
 struct agxw_g15_recover_diag *agxw_g16_boot_recover_diag(struct agxw_g17_boot *b);
 /* The GPU VA the newest halt's fault banks reported (address << 6), 0 if none. */

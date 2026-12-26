@@ -28,14 +28,19 @@
  *     the halt (AgxwG17Recovery, one AgxwG17RecoveryLog event with the fault bank's status and
  *     address, AgxwG15RecoverDiag), bumps the binding generation, loses nothing (no S1, no ASC
  *     stop), and the next compute runs and retires in the same boot;
- *   - a render that halts before its TA stage ends: its TPC storage cleared before the answer, the
- *     next render installs the unit again behind an InitBM and retires;
+ *   - the faulting bank selected already with a status that clears on read: the event keeps the
+ *     read agx16 took before its scan;
+ *   - a render that halts before its TA stage ends: its TPC storage cleared before the answer (zero
+ *     when the host writes its 2, before the resync's scrub), the next render installs the unit
+ *     again behind an InitBM and retires;
  *   - further halts while draining are answered (the job layer's drain); a halt with nothing in
  *     flight is reported by the boot poll and answered by the boot hook; a phantom (phase 0 for
  *     50 ms) answers nothing;
  *   - losses, each on a boot of its own: no phase 1 within 1 s, the generation changed, queues that
- *     never drain: recover fails, the KMD's fail-stop publishes S1 before the ASC stop; with the
- *     session's recovery off a halt is the loss it always was.
+ *     never drain (at the 500 ms window), further halts without end (at the 1.5 s total, agx16's
+ *     last answer cut to what was left), a halt every 300 ms with queues that never drain (at the
+ *     1.5 s total, no window running out): recover fails, the KMD's fail-stop publishes S1 before the
+ *     ASC stop; with the session's recovery off a halt is the loss it always was.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,11 +90,17 @@ static void p_wr32(void *c, uint64_t pa, uint32_t v) { (void)c; (void)pa; (void)
 #define FAKE_SGX UINT64_C(0x300000000)
 static uint64_t bank_sel = 5, bank_status[8], bank_addr[8];
 static unsigned bank_sel_writes;
+static int bank_clear_on_read; /* a status register that clears when read (the address stays) */
 static uint64_t p_rd64(void *c, uint64_t pa)
 {
     (void)c;
     if (pa == FAKE_SGX + 0xd800u) return bank_sel;
-    if (pa == FAKE_SGX + 0xd8c0u) return bank_sel < 8u ? bank_status[bank_sel] : 0u;
+    if (pa == FAKE_SGX + 0xd8c0u) {
+        if (bank_sel >= 8u) return 0u;
+        const uint64_t v = bank_status[bank_sel];
+        if (bank_clear_on_read) bank_status[bank_sel] = 0u;
+        return v;
+    }
     if (pa == FAKE_SGX + 0xd8c8u) return bank_sel < 8u ? bank_addr[bank_sel] : 0u;
     return 0;
 }
@@ -105,16 +116,19 @@ static struct agx16_session sess;
 
 /* ---- the fake firmware's recovery handshake (25G83: FirmwareData phase +0x4fb0, generation +0x4fa0) ----
  * It halts the next job when asked (phase 1, the fault banks and the snapshot filled), waits for the
- * host's 2, then aborts the work (its queue entries consumed, no stamp written) and writes 3, and goes on
- * at the host's 0 (halting again `further` times). It steps whenever the host waits. */
+ * host's 2, then aborts the work (its queue entries consumed, no stamp written) and writes 3 (ack_us
+ * after the 2; 0: 2 ms), and goes on at the host's 0, halting again `further` times: at its next step,
+ * as the host writes the 0 (rehalt_now: before the host can poll), or rehalt_after us later. It steps
+ * whenever the host waits. When the host writes its 2, the first tpc_check TPC bytes are looked at
+ * (tpc_at_2: 1 zero, 0 not, -1 no 2 seen). */
 static struct {
-    int halt, idle_halt, state, never3, gen_change, no_consume, further;
-    uint64_t ack_at, generation;
+    int halt, idle_halt, state, never3, gen_change, no_consume, further, rehalt_now, tpc_at_2;
+    uint64_t ack_at, generation, ack_us, rehalt_after, resumed_at, tpc_check;
     uint32_t dead_kind, dead_n;
     uint32_t host_wrote[16];
     unsigned n_host;
 } fwr;
-static void fwr_reset(void) { memset(&fwr, 0, sizeof fwr); fwr.generation = 0x2a; bank_sel = 5; memset(bank_status, 0, sizeof bank_status); memset(bank_addr, 0, sizeof bank_addr); bank_sel_writes = 0; }
+static void fwr_reset(void) { memset(&fwr, 0, sizeof fwr); fwr.generation = 0x2a; fwr.tpc_at_2 = -1; bank_sel = 5; memset(bank_status, 0, sizeof bank_status); memset(bank_addr, 0, sizeof bank_addr); bank_sel_writes = 0; bank_clear_on_read = 0; }
 static uint32_t fd_phase(void) { uint32_t v = 0; if (sess.obj[AGX16_FIRMWARE_DATA].cpu) memcpy(&v, sess.obj[AGX16_FIRMWARE_DATA].cpu + AGX16_FD_PHASE, 4); return v; }
 static void fd_put_phase(uint32_t v) { memcpy(sess.obj[AGX16_FIRMWARE_DATA].cpu + AGX16_FD_PHASE, &v, 4); }
 static void fwr_halt(void)
@@ -152,13 +166,16 @@ static void fwr_step(void)
         if ((fwr.halt && sess.job.kind && !(sess.job.kind == fwr.dead_kind && sess.job.n == fwr.dead_n)) || fwr.idle_halt) {
             fwr.halt = fwr.idle_halt = 0;
             fwr_halt();
+        } else if (fwr.further > 0 && fwr.rehalt_after != 0u && now_us_v - fwr.resumed_at >= fwr.rehalt_after) {
+            fwr.further--;
+            fwr_halt();
         }
         break;
     case 1:
         if (ph == 2) { fwr.state = 2; fwr.ack_at = now_us_v; }
         break;
     case 2:
-        if (now_us_v - fwr.ack_at >= 2000u) {
+        if (now_us_v - fwr.ack_at >= (fwr.ack_us != 0u ? fwr.ack_us : 2000u)) {
             fwr.dead_kind = sess.job.kind;
             fwr.dead_n = sess.job.n;
             if (!fwr.no_consume) fwr_consume();
@@ -169,7 +186,8 @@ static void fwr_step(void)
     case 3:
         if (ph == 0) {
             fwr.state = 0;
-            if (fwr.further > 0) { fwr.further--; fwr_halt(); }
+            fwr.resumed_at = now_us_v;
+            if (fwr.further > 0 && fwr.rehalt_after == 0u) { fwr.further--; fwr_halt(); }
         }
         break;
     }
@@ -179,10 +197,21 @@ static void p_clean(void *c, void *p, uint64_t n)
 {
     (void)c;
     const uint8_t *w = sess.obj[AGX16_FIRMWARE_DATA].cpu ? sess.obj[AGX16_FIRMWARE_DATA].cpu + AGX16_FD_PHASE : NULL;
-    if (w && w >= (const uint8_t *)p && w + 4 <= (const uint8_t *)p + n && fwr.n_host < 16u) {
-        const uint32_t v = fd_phase();
-        if (fwr.n_host == 0u || fwr.host_wrote[fwr.n_host - 1u] != v)
-            fwr.host_wrote[fwr.n_host++] = v;
+    if (!w || w < (const uint8_t *)p || w + 4 > (const uint8_t *)p + n)
+        return;
+    const uint32_t v = fd_phase();
+    if (fwr.n_host < 16u && (fwr.n_host == 0u || fwr.host_wrote[fwr.n_host - 1u] != v))
+        fwr.host_wrote[fwr.n_host++] = v;
+    if (v == 2u && fwr.tpc_check != 0u) {
+        int zero = 1;
+        for (uint64_t i = 0; i < fwr.tpc_check; i++)
+            zero &= sess.g[G_PS_TPC].cpu[i] == 0u;
+        fwr.tpc_at_2 = zero;
+    }
+    if (v == 0u && fwr.rehalt_now && fwr.state == 3 && fwr.further > 0) {
+        fwr.state = 0;
+        fwr.further--;
+        fwr_halt();
     }
 }
 static void p_udelay(void *c, uint32_t us) { (void)c; now_us_v += us; fwr_step(); }
@@ -541,6 +570,37 @@ static void recovery_tests(struct agxw_g17_job *job, const uint8_t *pay, size_t 
     rc = kmd_spin(job, &tag, &polls);
     CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x8001, "recovery: the next compute retires in the same boot (%d)", rc);
 
+    /* ---- the faulting bank selected already, its status cleared by a read: the record keeps the read
+     * agx16 took before its scan ---- */
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0x8010);
+    CHECK(rc == 0, "recovery (clear on read): a compute posted (%d)", rc);
+    fwr.halt = 1;
+    fw_run(500);
+    bank_sel = 3;
+    bank_clear_on_read = 1;
+    rc = agxw_g17_job_service(job, &tag);
+    CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && !job->faulted, "recovery (clear on read): halted (%d)", rc);
+    rc = agxw_g17_job_recover(job);
+    {
+        const struct agxw_g17_recovery_event *e = agxw_g17_boot_recovery_event(&boot);
+        CHECK(rc == 0 && e != NULL && e->fault_info == UINT64_C(0x81690a2311) &&
+                  (e->fault_address << 6) == UINT64_C(0x10000000480) && e->halt.slot_word == 3u &&
+                  (e->halt.slot_mask & 0x8u) != 0u && sess.rec.fault_status[3] == 0u &&
+                  agxw_g16_boot_fault_va(&boot) == UINT64_C(0x10000000480) && bank_sel == 3u,
+              "recovery (clear on read): bank 3's status and address from the read before the scan, whose own read "
+              "found it cleared (%d)", rc);
+    }
+    bank_clear_on_read = 0;
+    bank_sel = 5;
+    {
+        const uint32_t n2 = sess.c_jobs + 1u;
+        rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0x8011);
+        fw_retire(n2);
+        (void)agxw_g17_job_service(job, &tag);
+        rc = kmd_spin(job, &tag, &polls);
+        CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x8011, "recovery (clear on read): the next compute retires (%d)", rc);
+    }
+
     /* ---- a render halts before its TA stage ends ---- */
     rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x8100, NULL);
     CHECK(rc == 0 && sess.job.kind == AGX16_JOB_RENDER, "recovery: a render posted (%d)", rc);
@@ -550,15 +610,18 @@ static void recovery_tests(struct agxw_g17_job *job, const uint8_t *pay, size_t 
     fw_run(500);
     rc = agxw_g17_job_service(job, &tag);
     CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && !job->faulted, "recovery: the render's halt (%d)", rc);
+    fwr.tpc_check = tpc;
     rc = agxw_g17_job_recover(job);
+    fwr.tpc_check = 0u;
     {
         int zero = 1;
         for (uint64_t i = 0; i < tpc; i++)
             zero &= sess.g[G_PS_TPC].cpu[i] == 0u;
         CHECK(rc == 0 && tpc != 0u && zero && sess.rec.tpc_cleared == tpc && sess.rec.ta_unfinished == 1u &&
                   diag.entry_render_inflight == 1u,
-              "recovery: the render recovered, its %llu TPC bytes cleared before the answer (%d)",
-              (unsigned long long)tpc, rc);
+              "recovery: the render recovered, its %llu TPC bytes cleared (%d)", (unsigned long long)tpc, rc);
+        /* the resync scrubs the TPC too: only the bytes at the answer itself show the clear before it */
+        CHECK(fwr.tpc_at_2 == 1, "recovery: the TPC bytes read zero when the host wrote its 2 (%d)", fwr.tpc_at_2);
     }
     {
         const uint32_t ta_w = agx16_get32(sess.g[G_TA_QSTATE].cpu, AGX16_QSTATE_WRITE);
@@ -649,12 +712,14 @@ static void recovery_loss_tests(const struct agxw_g17_boot_ops *bops, const stru
                                 const struct agxw_g17_job_ops *jops, const struct agxw_g17_job_vm *jvm,
                                 const uint8_t *pay, size_t pay_bytes)
 {
-    static struct agxw_g17_boot rb[4];
-    static struct agxw_g17_job rj[4];
-    static const char *const what[4] = {"no phase 1 within 1 s", "the generation changed", "queues that never drain",
-                                        "recovery off: a halt"};
+    static struct agxw_g17_boot rb[6];
+    static struct agxw_g17_job rj[6];
+    static const char *const what[6] = {"no phase 1 within 1 s", "the generation changed", "queues that never drain",
+                                        "recovery off: a halt",
+                                        "further halts without end, each answered in 120 ms, the next at once",
+                                        "a further halt every 300 ms with queues that never drain"};
     uint64_t tag = 0;
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 6; k++) {
         session_idle();
         int rc = agxw_g17_boot_run(&rb[k], bops, cfg);
         rc |= agxw_g17_boot_replace_context(&rb[k], jvm->context, jvm->ttb0, jvm->ttb1);
@@ -671,25 +736,53 @@ static void recovery_loss_tests(const struct agxw_g17_boot_ops *bops, const stru
             CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && diag.fail_step == AGXW_G15_RECOVER_HANDSHAKE &&
                       diag.fail_status == AGXW_G17_BOOT_ERR_TIMEOUT && !sess.ready && selectors_are(100),
                   "recovery loss: %s: recover fails (TIMEOUT at the handshake), agx16 published S1 (%d)", what[k], rc);
-        } else if (k < 3) {
+        } else if (k != 3) {
             fwr.halt = 1;
-            if (k == 1)
+            if (k == 1) {
                 fwr.gen_change = 1;
-            else
+            } else if (k == 2) {
                 fwr.no_consume = 1;
+            } else if (k == 4) {
+                fwr.further = 40;
+                fwr.rehalt_now = 1;
+                fwr.ack_us = 120000u;
+            } else {
+                fwr.further = 40;
+                fwr.rehalt_after = 300000u;
+                fwr.no_consume = 1;
+            }
             fw_run(500);
             rc = agxw_g17_job_service(&rj[k], &tag);
             CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && !rj[k].faulted, "recovery loss %d: halted (%d)", k, rc);
             events_reset();
+            const uint64_t t0 = now_us_v;
             rc = agxw_g17_job_recover(&rj[k]);
+            const unsigned long long took = (unsigned long long)(now_us_v - t0);
             if (k == 1)
                 CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && diag.fail_step == AGXW_G15_RECOVER_HANDSHAKE &&
                           diag.fail_status == AGXW_G17_BOOT_ERR_PROTOCOL && !sess.ready && selectors_are(100) &&
                           rb[k].recovery.failed == 1u,
                       "recovery loss: %s: recover fails (PROTOCOL at the handshake), S1 (%d)", what[k], rc);
+            else if (k == 2)
+                CHECK(rc == AGXW_G17_JOB_ERR_TIMEOUT && diag.fail_step == AGXW_G15_RECOVER_DRAIN_WINDOW &&
+                          took >= AGXW_G16_JOB_RECOVER_WINDOW_US && took < AGXW_G16_JOB_RECOVER_WINDOW_US + 10000u,
+                      "recovery loss: %s: recover fails at the 500 ms drain window after the handshake (%d, %llu us)",
+                      what[k], rc, took);
+            else if (k == 4)
+                /* the budget ran out in agx16's answer to the last halt (cut to what was left): agx16's loss */
+                CHECK(rc == AGXW_G17_JOB_ERR_TIMEOUT && diag.fail_step == AGXW_G15_RECOVER_TOTAL_BUDGET &&
+                          took <= AGXW_G16_JOB_RECOVER_TOTAL_US + 1000u && diag.further_halts >= 2u &&
+                          diag.further_halts < AGXW_G16_JOB_RECOVER_MAX_HALTS && rb[k].recovery.last_error == -104 &&
+                          !sess.ready && selectors_are(100),
+                      "recovery loss: %s: recover fails at the 1.5 s total, within 1.5 s (%d, %llu us, %u further halts)",
+                      what[k], rc, took, diag.further_halts);
             else
-                CHECK(rc == AGXW_G17_JOB_ERR_TIMEOUT && diag.fail_step == AGXW_G15_RECOVER_DRAIN_WINDOW,
-                      "recovery loss: %s: recover fails (the 500 ms drain window) (%d)", what[k], rc);
+                /* no window runs out (each halt opens a new one): the job layer's total check ends it */
+                CHECK(rc == AGXW_G17_JOB_ERR_TIMEOUT && diag.fail_step == AGXW_G15_RECOVER_TOTAL_BUDGET &&
+                          took >= AGXW_G16_JOB_RECOVER_TOTAL_US && took <= AGXW_G16_JOB_RECOVER_TOTAL_US + 1000u &&
+                          diag.further_halts >= 3u,
+                      "recovery loss: %s: recover fails at the 1.5 s total (%d, %llu us, %u further halts)",
+                      what[k], rc, took, diag.further_halts);
         } else {
             sess.recover = false; /* the session never allowed a recovery: as before G4 */
             fwr.halt = 1;

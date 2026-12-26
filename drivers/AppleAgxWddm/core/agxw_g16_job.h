@@ -112,14 +112,18 @@ void agxw_g16_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
  * here agxw_g16_job_recover) or fails stop (agxw_g16_job_fail_stop). A timeout without a phase 1
  * stays a loss. Modelled on agxw_g15_job_recover: (1) the handshake (agxw_g16_boot_recover; agx16
  * clears an unfinished TA stage's TPC storage at phase 1, before its answer), (2) the drain, answering
- * at most AGXW_G16_JOB_RECOVER_MAX_HALTS further halts within AGXW_G16_JOB_RECOVER_TOTAL_US (500 ms per
- * window; consumed and idle for 20 ms is drained: aborted work writes no stamps), (3) agx16's resync
- * (the job in flight ends with its ordinal, every completion sign gets the value a finished job
- * leaves, the compute unit and pass slot are scrubbed, the next compute and render install their
- * units again, a new binding generation), then the job layer: the aborted generation counts as done,
- * nothing armed, the next submit needs its own command. Returns 0, STATE (nothing to recover on),
- * FIRMWARE (a handshake or the rings failed) or TIMEOUT (the drain did not end); the step that ended
- * it is in AgxwG15RecoverDiag. Built and host-tested; untested on the Air (session 189). */
+ * at most AGXW_G16_JOB_RECOVER_MAX_HALTS further halts; the attempt ends within
+ * AGXW_G16_JOB_RECOVER_TOTAL_US and each drain within AGXW_G16_JOB_RECOVER_WINDOW_US of its handshake,
+ * both checked before every further answer too (G15C skips them there), and a further answer waits at
+ * most what is left of the total, so DeviceLock is held that long at most (consumed and idle for 20 ms
+ * is drained: aborted work writes no stamps), (3) agx16's resync (the job in flight ends with its
+ * ordinal, every completion sign gets the value a finished job leaves, the compute unit and pass slot
+ * are scrubbed, the next compute and render install their units again, a new binding generation),
+ * then the job layer: the aborted generation counts as done, nothing armed, the next submit needs its
+ * own command. Returns 0, STATE (nothing to recover on), FIRMWARE (a handshake or the rings failed) or
+ * TIMEOUT (the drain did not end in its window or the total, a further answer that ran out of the
+ * total included); the step that ended it is in AgxwG15RecoverDiag. Built and host-tested; untested
+ * on the Air (session 189). */
 #define AGXW_G16_JOB_RECOVER_MAX_HALTS 32u
 #define AGXW_G16_JOB_RECOVER_TOTAL_US 1500000u
 #define AGXW_G16_JOB_RECOVER_WINDOW_US 500000u
@@ -132,7 +136,7 @@ void agxw_g16_job_fail_stop(struct agxw_g17_job *job, int status, uint64_t detai
  * session hook names; the KMD's J715 backend wires them. */
 struct agxw_g16_halt;
 int agxw_g16_job_backend_handshake(struct agxw_g17_boot *b, int has_inflight,
-                                   void (*on_phase1)(void *ctx), void *ctx,
+                                   void (*on_phase1)(void *ctx), void *ctx, uint32_t limit_us,
                                    struct agxw_g16_halt *out);
 uint32_t agxw_g16_job_backend_phase(struct agxw_g17_boot *b);
 

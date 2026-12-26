@@ -1189,9 +1189,10 @@ _Static_assert(AGXW_G16_JOB_RECOVER_MAX_HALTS == AGX16_RECOVER_MAX_HALTS &&
                    AGXW_G16_JOB_RECOVER_IDLE_US == AGX16_RECOVER_IDLE_US,
                "the job layer's recovery budgets are agx16's");
 
-/* The backend's handshake hook: one answer on the session, agx16's record in the boot's terms. */
+/* The backend's handshake hook: one answer on the session (waiting at most limit_us, 0: 1 s),
+ * agx16's record in the boot's terms. */
 int agxw_g16_job_backend_handshake(struct agxw_g17_boot *b, int has_inflight,
-                                   void (*on_phase1)(void *ctx), void *ctx,
+                                   void (*on_phase1)(void *ctx), void *ctx, uint32_t limit_us,
                                    struct agxw_g16_halt *out)
 {
     struct agx16_session *s = g16_session(b);
@@ -1204,8 +1205,8 @@ int agxw_g16_job_backend_handshake(struct agxw_g17_boot *b, int has_inflight,
         return out->status = -90;
     const uint32_t next = s->rec_next;
     /* a job of agx16's in flight counts as the caller's too: the idle path never ends a real one */
-    const int rc = agx16_session_recover_handshake(s, has_inflight != 0 || agx16_session_busy(s) != 0,
-                                                   on_phase1, ctx);
+    const int rc = agx16_session_recover_handshake_within(
+        s, has_inflight != 0 || agx16_session_busy(s) != 0, on_phase1, ctx, limit_us);
     const struct agx16_recovery *r = &s->rec;
     out->status = rc;
     out->answered = s->rec_next != next ? 1u : 0u; /* agx16 notes each answer 2 it writes */
@@ -1227,10 +1228,18 @@ int agxw_g16_job_backend_handshake(struct agxw_g17_boot *b, int has_inflight,
     for (uint32_t k = 0; k < r->banks_read && k < AGX16_FAULT_BANKS; k++)
         if ((r->fault_status[k] & 1u) != 0u)
             out->bank_mask |= 1u << k;
+    /* the first fault as agx16 kept it: for the bank selected already, the read before its scan (a
+     * status that clears on read leaves the scan's own read of that bank empty); bank 0's without one */
+    if (r->fault_bank < AGX16_FAULT_BANKS)
     {
-        const uint32_t k = r->fault_bank < AGX16_FAULT_BANKS ? r->fault_bank : 0u;
-        out->fault_status = r->fault_status[k];
-        out->fault_address = r->fault_addr[k] >> 6;
+        out->bank_mask |= 1u << r->fault_bank;
+        out->fault_status = r->first_fault_status;
+        out->fault_address = r->first_fault_addr >> 6;
+    }
+    else
+    {
+        out->fault_status = r->fault_status[0];
+        out->fault_address = r->fault_addr[0] >> 6;
     }
     out->snapshot_count = r->snapshot_count;
     out->snapshot_match = r->snapshot_match;
@@ -1312,12 +1321,18 @@ static int g16_recover_end(struct agxw_g17_job *job, struct agxw_g16_job_state *
     return result;
 }
 
-/* `ticks` since `since` on the boot counter reached `us` (a counter that reads behind never wraps). */
-static int g16_expired(const struct agxw_g17_boot *b, uint64_t since, uint64_t us)
+/* Microseconds since `since` on the boot counter (a counter that reads behind gives 0, never wraps). */
+static uint64_t g16_elapsed_us(const struct agxw_g17_boot *b, uint64_t since)
 {
     const uint64_t now = g16_counter(b);
     const uint64_t tpu = b->ticks_per_us != 0u ? b->ticks_per_us : 1u;
-    return now > since && (now - since) / tpu >= us;
+    return now > since ? (now - since) / tpu : 0u;
+}
+
+/* `ticks` since `since` on the boot counter reached `us`. */
+static int g16_expired(const struct agxw_g17_boot *b, uint64_t since, uint64_t us)
+{
+    return g16_elapsed_us(b, since) >= us;
 }
 
 int agxw_g16_job_recover(struct agxw_g17_job *job)
@@ -1371,7 +1386,43 @@ int agxw_g16_job_recover(struct agxw_g17_job *job)
             return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_RINGS, -30,
                                    AGXW_G17_JOB_ERR_FIRMWARE);
         /* a halt first: drained queues with the firmware halted again are not drained */
-        if (agx16_session_phase(s) == AGX16_PHASE_HALTED)
+        const int halted = agx16_session_phase(s) == AGX16_PHASE_HALTED;
+        if (!halted)
+        {
+            const int q = agx16_session_recover_quiet(s);
+            if (q == 2)
+                break;
+            if (q == 1)
+            {
+                if (idle == 0u)
+                    idle_since = g16_counter(job->boot);
+                idle++;
+                if (g16_expired(job->boot, idle_since, AGXW_G16_JOB_RECOVER_IDLE_US))
+                {
+                    if (d != NULL)
+                        d->abandoned_stamp_drains++;
+                    break;
+                }
+            }
+            else
+            {
+                idle = 0u;
+            }
+            polls++;
+            if (d != NULL)
+                d->drain_polls = polls;
+        }
+        /* The budgets, before a further answer too (G15C checks them between polls only, so its
+         * halts could stretch an attempt to 32 answers of up to 1 s each under DeviceLock): the
+         * attempt ends within its total, each drain within its window of the last handshake. */
+        const uint64_t spent = g16_elapsed_us(job->boot, attempt_start);
+        if (spent >= AGXW_G16_JOB_RECOVER_TOTAL_US)
+            return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_TOTAL_BUDGET,
+                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
+        if (g16_expired(job->boot, window, AGXW_G16_JOB_RECOVER_WINDOW_US))
+            return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_DRAIN_WINDOW,
+                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
+        if (halted)
         {
             if (further >= AGXW_G16_JOB_RECOVER_MAX_HALTS)
                 return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_HALT_BUDGET,
@@ -1379,42 +1430,22 @@ int agxw_g16_job_recover(struct agxw_g17_job *job)
             further++;
             if (d != NULL)
                 d->further_halts = further;
-            st = agxw_g16_boot_recover(job->boot, 1, g16_job_on_phase1, job);
+            /* its answer waits at most what is left of the total */
+            st = agxw_g16_boot_recover_within(job->boot, 1, g16_job_on_phase1, job,
+                                              (uint32_t)(AGXW_G16_JOB_RECOVER_TOTAL_US - spent));
             if (st != 0)
+            {
+                /* agx16's -104: the answer ran out of the total, which ends the attempt as above */
+                if (job->boot->recovery.last_error == -104)
+                    return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_TOTAL_BUDGET,
+                                           AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
                 return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_REHANDSHAKE, st,
                                        AGXW_G17_JOB_ERR_FIRMWARE);
+            }
             window = g16_counter(job->boot);
             idle = 0u;
             continue;
         }
-        const int q = agx16_session_recover_quiet(s);
-        if (q == 2)
-            break;
-        if (q == 1)
-        {
-            if (idle == 0u)
-                idle_since = g16_counter(job->boot);
-            idle++;
-            if (g16_expired(job->boot, idle_since, AGXW_G16_JOB_RECOVER_IDLE_US))
-            {
-                if (d != NULL)
-                    d->abandoned_stamp_drains++;
-                break;
-            }
-        }
-        else
-        {
-            idle = 0u;
-        }
-        polls++;
-        if (d != NULL)
-            d->drain_polls = polls;
-        if (g16_expired(job->boot, attempt_start, AGXW_G16_JOB_RECOVER_TOTAL_US))
-            return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_TOTAL_BUDGET,
-                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
-        if (g16_expired(job->boot, window, AGXW_G16_JOB_RECOVER_WINDOW_US))
-            return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_DRAIN_WINDOW,
-                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
         agxw_g17_boot_sleep(job->boot, 100u);
     }
     (void)g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_OK, 0, 0);
