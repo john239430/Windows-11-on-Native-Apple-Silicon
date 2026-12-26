@@ -561,6 +561,71 @@ static uint32_t census_snapshot(struct agxw_g17_job *job, uint64_t *va, uint64_t
     return n;
 }
 
+/* G6 part 3 (session 191's evidence): the AgxwJ715Room record after g6_tests' renders, against the record taken
+ * before them (r0): agx16's room as the session holds it (caps, chunks per span, bytes, refusals, the last
+ * render's PB shortfall), the room preparations that succeeded (5: the cube map, 64 layers, 64x64, 16384x16384,
+ * 96 layers; the refused, busy and failed ones not counted), 3 of them layered, the most layers 96, the largest
+ * size 16384x16384, one left short of PB; then scripted event records (a stage event, a kind agx16 does not
+ * answer, a stage event) counted by type in it, the unknown one kept whole; no job, no record. */
+static void room_record_tests(struct agxw_g17_job *job, const struct agxw_g16_room_record *r0)
+{
+    struct agxw_g16_room_record r;
+    int rc = agxw_g16_job_room_record(job, &r);
+    CHECK(rc == 0 && r.magic == AGXW_G16_ROOM_MAGIC && r.version == 1u && r.size == 256u && sizeof r == 256u,
+          "G6 room record: G6RM, version 1, 256 bytes (%d)", rc);
+    int same = r.max_layers == sess.room.max_layers && r.chunks == sess.room.chunks && r.calls == sess.room.calls &&
+               r.refused == sess.room.refused && r.alloc_failed == sess.room.alloc_failed &&
+               r.pb_short == sess.room.pb_short && r.broken == (sess.room.broken ? 1u : 0u);
+    for (unsigned sp = 0; sp < AGX16_SPANS; sp++)
+        same = same && r.cap[sp] == sess.room.cap[sp] && r.grown[sp] == sess.room.grown[sp] &&
+               r.span_bytes[sp] == agx16_span_bytes(&sess, sp);
+    CHECK(same && r.max_layers == 2048u && r.cap[AGX16_SPAN_TPC] == 3u && r.cap[AGX16_SPAN_TILEMAP] == 3u &&
+              r.cap[AGX16_SPAN_PB] == 14u && r.grown[AGX16_SPAN_PB] == 14u &&
+              r.span_bytes[AGX16_SPAN_PB] == (uint64_t)512u * AGX16_PB_BLOCK_BYTES &&
+              r.refused == r0->refused + 1u && r.alloc_failed == r0->alloc_failed + 1u,
+          "G6 room record: agx16's room as the session holds it (TPC %u, tilemap %u, PB %u chunks; PB %llu blocks; "
+          "1 refusal, 1 failed chunk)", r.grown[0], r.grown[1], r.grown[2],
+          (unsigned long long)(r.span_bytes[AGX16_SPAN_PB] / AGX16_PB_BLOCK_BYTES));
+    CHECK(r.renders == r0->renders + 5u && r.layered_renders == r0->layered_renders + 3u &&
+              r.max_render_layers == 96u && r.max_render_width == 16384u && r.max_render_height == 16384u &&
+              r.pb_short_renders == r0->pb_short_renders + 1u,
+          "G6 room record: 5 renders prepared, 3 layered, at most 96 layers and 16384x16384, 1 short of PB "
+          "(%u, %u, %u, %ux%u, %u)", r.renders - r0->renders, r.layered_renders - r0->layered_renders,
+          r.max_render_layers, r.max_render_width, r.max_render_height, r.pb_short_renders - r0->pb_short_renders);
+    /* the firmware's event ring: a stage event, a kind agx16 does not answer, a stage event */
+    {
+        uint8_t *st = sess.obj[AGX16_EVENT_STATE].cpu, *ring = sess.obj[AGX16_EVENT_DATA].cpu;
+        uint32_t w;
+        memcpy(&w, st + AGX16_STATE_WRITE, 4);
+        static const uint32_t kinds[3] = {1u, 6u, 1u};
+        for (unsigned k = 0; k < 3; k++) {
+            for (unsigned i = 0; i < 18; i++)
+                wr32(ring, (size_t)((w + k) % AGX16_RING_SLOTS) * AGX16_EVENT_RECORD + 4u * i,
+                     i == 0 ? kinds[k] : 0x6000u + 16u * k + i);
+        }
+        wr32(st, AGX16_STATE_WRITE, (w + 3u) % AGX16_RING_SLOTS);
+    }
+    const uint32_t ev0 = sess.events, t1 = sess.event_types[1], t6 = sess.event_types[6];
+    rc = agx16_session_service(&sess);
+    struct agxw_g16_room_record e;
+    rc |= agxw_g16_job_room_record(job, &e);
+    int types = 1;
+    for (unsigned t = 0; t < 16; t++)
+        types = types && e.event_types[t] == sess.event_types[t];
+    CHECK(rc == 0 && e.events == ev0 + 3u && e.events == sess.events && types && e.event_types[1] == t1 + 2u &&
+              e.event_types[6] == t6 + 1u && e.last_other_event[0] == 6u && e.last_other_event[1] == 0x6011u &&
+              e.last_other_event[17] == 0x6021u && e.fault_events == sess.rec.fault_events,
+          "G6 room record: the event records by type (two stage events, one of kind 6 kept whole) (%d)", rc);
+    struct agxw_g16_room_record z;
+    memset(&z, 0x5a, sizeof z);
+    rc = agxw_g16_job_room_record(NULL, &z);
+    int zeroed = 1;
+    for (size_t i = 0; i < sizeof z; i++)
+        zeroed = zeroed && ((const uint8_t *)&z)[i] == 0u;
+    CHECK(rc == AGXW_G17_JOB_ERR_STATE && zeroed && agxw_g16_job_room_record(job, NULL) == AGXW_G17_JOB_ERR_ARGUMENT,
+          "G6 room record: no job: STATE and a zeroed record; no record to fill: ARGUMENT (%d)", rc);
+}
+
 /*
  * G6, render coverage (the session set up as J715Run sets it: 2048 layers, growth, the partial store):
  *   - layers: a 6-layer cube map checked, prepared, posted as one layered pass and retired; 2049 layers
@@ -589,6 +654,8 @@ static void g6_tests(struct agxw_g17_job *job, struct vmx *A, struct vmx *B, con
     const int stops0 = stops;
     int rc;
 #define G6CMD(stmt) do { render_command(rp, vdm); memcpy(&c, rp, sizeof c); stmt; memcpy(rp, &c, sizeof c); } while (0)
+    struct agxw_g16_room_record room0;
+    CHECK(agxw_g16_job_room_record(job, &room0) == 0, "G6 room record: taken before the G6 renders");
 
     /* ---- layers ---- */
     G6CMD(c.width_px = 1024u; c.height_px = 1024u; c.layers = 6u);
@@ -747,6 +814,7 @@ static void g6_tests(struct agxw_g17_job *job, struct vmx *A, struct vmx *B, con
     rc |= kmd_spin(job, &tag, &polls) == AGXW_G17_JOB_SERVICE_RETIRED ? 0 : 1;
     CHECK(rc == 0 && tag == 0x9400 && !job->faulted && !boot.faulted && stops == stops0,
           "G6: 96 layers of 2048x2048 retired; nothing faulted in any G6 step (%d)", rc);
+    room_record_tests(job, &room0);
 #undef G6CMD
 }
 

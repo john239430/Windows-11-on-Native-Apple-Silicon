@@ -163,6 +163,31 @@ int agxw_g16_job_timestamp_calibration(const struct agxw_g17_job *job, struct ag
  * UINT64_MAX when the latest post is not after the first retirement; UINT64_MAX for a quotient past 64 bits. */
 void agxw_g16_ts_calib_bounds(struct agxw_g16_ts_calib *c);
 
+/* ---- Session 191's evidence (G6, part 3): what the render room did and which events came ------------------------
+ * One record of agx16's pass slot 0 growth (its caps, the chunks each span gained, refusals, allocation failures, the
+ * PB blocks the last render wanted past the heap, the bytes each span holds), the renders that reached the room since
+ * the job opened (layered ones, the most layers and the largest size, renders that wanted more PB than the heap had)
+ * and agx16's event records by type (agx16_session.event_types, last_other_event). The J715 start persists it at
+ * every journal flush as AgxwJ715Room (always: diagnostics only; a start deletes an earlier boot's). The flush reads
+ * without DeviceLock: every field is an aligned 32- or 64-bit read, so a copy taken while a render grows the room
+ * may mix two moments, never a torn word. */
+#define AGXW_G16_ROOM_MAGIC UINT32_C(0x4d523647) /* "G6RM" */
+#define AGXW_G16_ROOM_VERSION 1u
+struct agxw_g16_room_record {
+    uint32_t magic, version, size;
+    uint32_t max_layers;                         /* the session's layer limit (agx16 room.max_layers) */
+    uint32_t cap[3], grown[3];                   /* TPC, tilemap, PB: chunks allowed, chunks added */
+    uint32_t chunks, broken;                     /* chunks in all; 1 when a chunk could not be mapped */
+    uint32_t calls, refused, alloc_failed, pb_short; /* agx16's room diagnostics (pb_short: the last render's) */
+    uint64_t span_bytes[3];                      /* TPC, tilemap, PB heap bytes now (agx16_span_bytes) */
+    uint32_t renders, layered_renders, max_render_layers, max_render_width, max_render_height, pb_short_renders;
+    uint32_t events, fault_events;               /* agx16's event records drained; the fault, timeout, error ones */
+    uint32_t event_types[16];                    /* by type word, 15 and up at [15] */
+    uint32_t last_other_event[18];               /* the newest record whose type is not 1 (a stage event) */
+};
+/* Fills out: 0; STATE (no job or no agx16 session: out zeroed). */
+int agxw_g16_job_room_record(const struct agxw_g17_job *job, struct agxw_g16_room_record *out);
+
 int agxw_g16_job_handoff_ready(struct agxw_g17_job *job);
 uint32_t agxw_g16_job_collect_objects(struct agxw_g17_job *job,
                                       const struct agxw_g17_job_object **out, uint32_t capacity);

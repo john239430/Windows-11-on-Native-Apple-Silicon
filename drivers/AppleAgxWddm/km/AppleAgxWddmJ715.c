@@ -149,6 +149,9 @@ NTSTATUS AgxwJ715StartDevice(PAGXW_ADAPTER Adapter)
  *   AgxwJ715TsCalib (REG_BINARY)          struct agxw_g16_ts_calib, at every journal flush with timestamps on, and
  *   AgxwJ715TsSamples, ...TsMissing, ...TsBackwards, ...TsOutside, ...TsHzLow, ...TsHzHigh (DWORD) from it
  *   AgxwJ715FaultEvents (DWORD), AgxwJ715FaultEvent (REG_BINARY, 4 words)  with SOFT_FAULTS advertised
+ * and, gate or not (part 3, session 191's evidence; diagnostics only), at every journal flush:
+ *   AgxwJ715Room (REG_BINARY)             struct agxw_g16_room_record: pass slot 0's growth, the renders that
+ *                                         reached it (layers, size), agx16's event records by type
  * Untested on the Air: session 191 sets the gates for its test boot only. */
 #define AGXW_J715_GATE_TIMESTAMPS_ON 0x47365453u  /* 'G6TS' */
 #define AGXW_J715_GATE_SOFT_FAULTS_ON 0x47365346u /* 'G6SF' */
@@ -157,7 +160,7 @@ static const PCWSTR AgxwJ715GateResults[] = {
     L"AgxwJ715GatesApplied", L"AgxwJ715TsCalib",     L"AgxwJ715TsSamples",
     L"AgxwJ715TsMissing",    L"AgxwJ715TsBackwards", L"AgxwJ715TsOutside",
     L"AgxwJ715TsHzLow",      L"AgxwJ715TsHzHigh",    L"AgxwJ715FaultEvents",
-    L"AgxwJ715FaultEvent"};
+    L"AgxwJ715FaultEvent",   L"AgxwJ715Room"};
 
 static VOID AgxwJ715SetValue(HANDLE Key, PCWSTR Name, ULONG Type, PVOID Data, ULONG Bytes)
 {
@@ -241,5 +244,11 @@ VOID AgxwJ715PersistGated(PAGXW_ADAPTER Adapter, HANDLE Key, struct agxw_g17_boo
         ULONG events = agxw_g16_job_fault_events(Boot, last);
         AgxwJ715SetValue(Key, L"AgxwJ715FaultEvents", REG_DWORD, &events, (ULONG)sizeof(events));
         AgxwJ715SetValue(Key, L"AgxwJ715FaultEvent", REG_BINARY, last, (ULONG)sizeof(last));
+    }
+    /* part 3: the render room and the event kinds, whatever the gates say (diagnostics only) */
+    {
+        struct agxw_g16_room_record room;
+        if (Job != NULL && agxw_g16_job_room_record(Job, &room) == 0)
+            AgxwJ715SetValue(Key, L"AgxwJ715Room", REG_BINARY, &room, (ULONG)sizeof(room));
     }
 }

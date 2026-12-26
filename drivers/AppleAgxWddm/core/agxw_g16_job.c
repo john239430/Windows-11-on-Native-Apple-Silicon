@@ -35,6 +35,9 @@ struct agxw_g16_job_state
     uint32_t object_count;
     struct agxw_g17_job_object objects[G16_MAX_OBJECTS];
     uint32_t census_chunks; /* G6: agx16's render chunks in the census (it appends them in agx16's order) */
+    /* G6 part 3 (session 191's evidence, agxw_g16_job_room_record): the room preparations that succeeded since
+     * the open, the layered ones, the most layers and the largest size among them, those left short of PB */
+    uint32_t room_renders, room_layered, room_max_layers, room_max_width, room_max_height, room_pb_short;
     uint32_t compute_ordinal; /* computes published, the last one's generation */
     /* the job in flight (agx16 runs one at a time) */
     uint32_t inflight_kind; /* AGX16_JOB_COMPUTE, or 0 */
@@ -881,6 +884,18 @@ static int make_room(struct agxw_g17_job *job, struct agxw_g16_job_state *gs,
     {
     case 0:
         job->retired_target_count = gs->census_chunks;
+        /* G6 part 3: what reached the firmware's pass slot (agxw_g16_job_room_record) */
+        gs->room_renders++;
+        if (cmd->layers > 1u)
+            gs->room_layered++;
+        if (cmd->layers > gs->room_max_layers)
+            gs->room_max_layers = cmd->layers;
+        if (cmd->width_px > gs->room_max_width)
+            gs->room_max_width = cmd->width_px;
+        if (cmd->height_px > gs->room_max_height)
+            gs->room_max_height = cmd->height_px;
+        if (gs->s->room.pb_short != 0u)
+            gs->room_pb_short++;
         return 0;
     case -88:
         return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
@@ -1921,4 +1936,56 @@ void agxw_g16_ts_calib_bounds(struct agxw_g16_ts_calib *c)
     c->hz_low = mul_div(ticks, c->counter_hz, z->cpu_retire - a->cpu_post);
     c->hz_high = z->cpu_post > a->cpu_retire ? mul_div(ticks, c->counter_hz, z->cpu_post - a->cpu_retire)
                                              : UINT64_MAX;
+}
+
+/* ---- Session 191's evidence: the render room and the event kinds (G6, part 3) ----------------------------------- */
+
+/* the record's layout, which s191.ps1 decodes (AgxwJ715Room) */
+_Static_assert(sizeof(struct agxw_g16_room_record) == 256u &&
+                   offsetof(struct agxw_g16_room_record, span_bytes) == 64u &&
+                   offsetof(struct agxw_g16_room_record, renders) == 88u &&
+                   offsetof(struct agxw_g16_room_record, events) == 112u &&
+                   offsetof(struct agxw_g16_room_record, event_types) == 120u &&
+                   offsetof(struct agxw_g16_room_record, last_other_event) == 184u,
+               "agxw_g16_room_record is 256 bytes as s191.ps1 reads AgxwJ715Room");
+_Static_assert(AGX16_SPANS == 3, "agxw_g16_room_record keeps the TPC, the tilemap and the PB in that order");
+
+int agxw_g16_job_room_record(const struct agxw_g17_job *job, struct agxw_g16_room_record *out)
+{
+    if (out == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+    const struct agxw_g16_job_state *gs = g16_state(job);
+    const struct agx16_session *s = gs != NULL ? gs->s : NULL;
+    if (s == NULL)
+        return AGXW_G17_JOB_ERR_STATE;
+    out->magic = AGXW_G16_ROOM_MAGIC;
+    out->version = AGXW_G16_ROOM_VERSION;
+    out->size = (uint32_t)sizeof(*out);
+    out->max_layers = s->room.max_layers;
+    for (uint32_t sp = 0; sp < AGX16_SPANS; sp++)
+    {
+        out->cap[sp] = s->room.cap[sp];
+        out->grown[sp] = s->room.grown[sp];
+        out->span_bytes[sp] = agx16_span_bytes(s, sp);
+    }
+    out->chunks = s->room.chunks;
+    out->broken = s->room.broken ? 1u : 0u;
+    out->calls = s->room.calls;
+    out->refused = s->room.refused;
+    out->alloc_failed = s->room.alloc_failed;
+    out->pb_short = s->room.pb_short;
+    out->renders = gs->room_renders;
+    out->layered_renders = gs->room_layered;
+    out->max_render_layers = gs->room_max_layers;
+    out->max_render_width = gs->room_max_width;
+    out->max_render_height = gs->room_max_height;
+    out->pb_short_renders = gs->room_pb_short;
+    out->events = s->events;
+    out->fault_events = s->rec.fault_events;
+    for (uint32_t t = 0; t < 16u; t++)
+        out->event_types[t] = s->event_types[t];
+    for (uint32_t i = 0; i < 18u; i++)
+        out->last_other_event[i] = s->last_other_event[i];
+    return 0;
 }

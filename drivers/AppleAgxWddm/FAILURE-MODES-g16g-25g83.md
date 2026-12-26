@@ -279,3 +279,21 @@ any other value: the rows' pre-G6 behaviour, byte for byte. Session 191 sets the
   suite (which now links `core/agxw_clock.c` for the KMD's conversion), plain and ASan/UBSan ("G6 timestamps ...",
   "G6 gates ..."). Mutation-checked (the list is in the commit messages). Untested on the Air: session 191 (timestamp
   sanity against CPU spans, the out-of-bounds read test).
+
+## What G6 part 3 (session 191's evidence) changes, and what proves it
+
+Session 191 has to tell a render that grew pass slot 0 from one that did not need to, and a firmware that asks for
+something during a scene that outgrows the PB heap from one that does partial renders on its own (aurora's M4 driver
+publishes its whole 512-block heap up front and treats any event but stage and recovery ones as unexpected). Neither is
+visible from user mode, so part 3 records both. Diagnostics only: no row above changes its containment.
+
+| # | Failure | Detection | Containment | Test |
+|---|---|---|---|---|
+| E1 | A test passes without the path it is meant to prove: Mesa splits a layered pass, or a render never needed growth. | (G6 part 3) `AgxwJ715Room` (`struct agxw_g16_room_record`, 256 bytes, at every journal flush, gate or not): agx16's caps, the chunks each span gained, the bytes it holds, refusals, failed chunks, the last render's PB shortfall; the room preparations that succeeded, the layered ones, the most layers and the largest size, those left short of PB. | Recorded only. s191 reads it after every test and judges growth and layering by it. | agxw-g16-job "G6 room record: ...". |
+| E2 | The firmware sends a record agx16 does not answer (on 26B123, G16X answers a type-6 TVB-growth request; G15C sees 6/7 and ignores them) and waits, or ignores the PB shortfall. | (G6 part 3) agx16 counts every event record it drains by its type word (`event_types[16]`) and keeps the newest that is not a type-1 stage event whole (`last_other_event`); both in `AgxwJ715Room`. | Recorded only: agx16 answers none. A firmware that waits ends in its watchdog or in dxgkrnl's TDR (the G4b rows). | agx16_its_check "events: ..."; agxw-g16-job "G6 room record: the event records by type ...". |
+
+- agx16 (`g16/` byte for byte): `event_types[16]` and `last_other_event[18]` in the session, filled by the event ring's
+  drain. `core/agxw_g16_job.c`: `agxw_g16_job_room_record` and the room counters in `make_room`.
+  `km/AppleAgxWddmJ715.c`: `AgxwJ715PersistGated` writes `AgxwJ715Room` at every flush; `AgxwJ715ApplyGates` deletes an
+  earlier boot's.
+- Proof: host-tested (agx16 `make test`; `run-host-tests.sh` plain and ASan/UBSan). Untested on the Air: session 191.
