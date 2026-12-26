@@ -63,8 +63,8 @@ Glass.
 On the MacBook Air 15″ (M4), Windows draws its desktop on the M4 GPU with this fork's driver. Vulkan and
 OpenGL run on it, and DirectX 11 apps at feature level 10_1; DirectX 12 doesn't run yet. Windows lists the GPU
 twice, as "Apple M4 Metal Graphics": the second entry is a leftover copy of the same driver, and the fix is
-queued. Glass's own GPU driver has started the M4's GPU (December 11, 2026); compute and graphics through it
-are being tested.
+queued. Glass's own GPU driver now runs compute and draws on the M4 GPU from Windows (December 25, 2026):
+every result exact. Vulkan, Direct3D and the desktop on it come next.
 
 Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac mini are ready to test:
 [help test](targets/m4/README.md).
