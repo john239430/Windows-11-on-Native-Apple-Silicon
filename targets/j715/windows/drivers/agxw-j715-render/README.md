@@ -81,4 +81,6 @@ Status:
   never-ending kernel failed (TDR at 2,078 ms, the recovery in the reset path failed at step 18, then CreateDevice
   returned 0xC0000017).
 - Package 0.2.715.7 (0.2.715.6 plus Direct3D, step G5: submit private v6 for offscreen work, the D3D11 and D3D12
-  drivers registered): built and host-tested; its first hardware run is session 190.
+  drivers registered), session 190 (2026-12-26): the D3D runtime loads AuroraD3D11Triton.dll and AuroraD3D12.dll
+  for this adapter and DXGI lists it; journal clean, adapter up, GPU-side results exact; but with v6 the CPU sees
+  zeros where the GPU wrote and fence waits end as device lost (16 of 30 checks passed). Fix: step G5b.
