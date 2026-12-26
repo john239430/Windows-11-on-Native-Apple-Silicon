@@ -74,11 +74,36 @@ extern const char *const agx16_object_name[AGX16_OBJECT_COUNT];
 
 /* Words the host reads and writes after publication. */
 #define AGX16_FD_FWCTL       0x4f88
-#define AGX16_FD_GENERATION  0x4fa0
+#define AGX16_FD_GENERATION  0x4fa0 /* u64: unchanged from phase 1 through phase 3 of one recovery */
 #define AGX16_FD_PHASE       0x4fb0 /* 1 or 3: halted for recovery */
 #define AGX16_FD_SCHEDULER   0x4fd4
 #define AGX16_CONTROL_READY  0x14
 #define AGX16_GLOBALS_IDLE_POWER_OFF 0x30
+
+/* Same-boot recovery (agx16_session_recover). The phase word's handshake, as G15C's 26B123 firmware has it at
+ * FirmwareData +0x5190/+0x5180 (Glass core/agxw_g15_boot.c, MIT) and 25G83 at +0x4fb0/+0x4fa0: the firmware
+ * halts and writes 1, the host answers 2, the firmware aborts the work and writes 3 with the generation unchanged,
+ * the host writes 0 and the firmware goes on. Phase 1 at +0x4fb0 and generation 1 at +0x4fa0 were read on the Air
+ * at the 2026-12-03 GMMU fault (runs/gpu-initdata/20261203-211707); 2 and 3 have not run there. */
+#define AGX16_PHASE_HALTED   1u
+#define AGX16_PHASE_GO       2u
+#define AGX16_PHASE_ABORTED  3u
+/* The firmware's snapshot of the work in flight at a halt: 448 eight-byte entries at FirmwareData +0x40b8 (aurora
+ * fw/initdata.rs, V25G83, a fact only). Unverified layout: our one dump at a halt (2026-12-03, one compute job of
+ * target stamp 0x100) holds a single entry, low word 0xf7 and high word 0x100, and the 448 entries end at +0x4eb8,
+ * before the next nonzero words at +0x4ec0; dumps after retired jobs hold none. agx16 records it and decides
+ * nothing by it unless agx16_session.recover_snapshot asks (off by default). */
+#define AGX16_FD_SNAPSHOT         0x40b8u
+#define AGX16_FD_SNAPSHOT_ENTRIES 448u
+/* The GPU MMU's fault banks (SGX registers, 64-bit): the selector, then the selected bank's status (bit 0: a fault
+ * is recorded) and address (in units of 64 bytes). T8132 has 8 banks. Offsets and bank count as Glass's G15C code
+ * reads them (core/agxw_g15_boot.c SGX_FAULT_*, g15_spec_t8132.fault_banks); status +0xd8c0 and address +0xd8c8
+ * were read on the Air (2026-12-03: status 0x81690a2311, address << 6 = 0x10000000480, the unmapped USC window). */
+#define AGX16_SGX_FAULT_BANK   0xd800u
+#define AGX16_SGX_FAULT_STATUS 0xd8c0u
+#define AGX16_SGX_FAULT_ADDR   0xd8c8u
+#define AGX16_FAULT_BANKS      8u
+#define AGX16_FAULT_NONE       0xffffffffu
 
 /* Performance states (aurora-silicon/linux g16/power.rs, 25G83 offsets). The firmware runs at the state the host
  * publishes in three GLOBALS words, in hundredths of a state, busy or not. A state is a row of the perf table,

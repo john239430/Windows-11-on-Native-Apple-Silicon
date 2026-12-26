@@ -33,7 +33,32 @@ buffer becomes an allocation mapped at its captured GPU VA, and one ADM1 packet 
 32 x 32 triangle. It runs as its own process: the package maps the USC window's first page, which
 the compute run maps too, and a process has one GPU VA space.
 
-The kernel binary in the `.job` file and the render package are not part of this repository.
+## Recovery modes (session 189)
+
+AppleAgxWddm answers the M4 GPU firmware's halt in place since step G4 and reports a context fault, so only
+the faulting process should lose its device while the adapter keeps serving (built and host-tested;
+untested on the Air until session 189). These modes drive that. Each logs to its own file next to the
+program, so two can run at once.
+
+    g16cc.exe --quick [job]                tiers 1 and 2 only: the job after a trigger      g16cc-quick.log
+    g16cc.exe --fault-usc [job]            a GMMU fault                                     g16cc-fault.log
+    g16cc.exe --spin spin.job              a kernel that never ends                         g16cc-spin.log
+    g16cc.exe --keepalive SECONDS [job]    the second process                               g16cc-keepalive.log
+
+- `--fault-usc`: one carrier (the device works), then the shader job with its USC window mapped as plain data
+  at `0x42_0000_0000` (no bit 40) and nothing at 2^40, the queue's USC base: the GPU reads an unmapped window,
+  as in the 2026-12-03 fault that halted the firmware (FirmwareData phase 1).
+- `--spin`: one carrier, then a kernel whose threads wait for a word nothing writes; the firmware kills a pass
+  that makes no progress after two 1500 ms checks (about 3 s), unless dxgkrnl's TDR comes first (TdrDelay).
+- Both triggers exit 0 when their device was lost, as it should be: the fence reads all ones, the wait is
+  refused, or the device refuses the next submit within 30 s. The log gives the milliseconds from the
+  submit to that. Exit 5: the job completed; 6: the device still takes work.
+- `--keepalive`: one shader job after another for SECONDS (20 ms apart), each checked; exit 0 when every
+  result was exact, so a trigger in another process did not cost this one its device.
+
+The kernel binary in the `.job` file and the render package are not part of this repository. A kernel that
+never ends: a Metal compute kernel `K` whose threads loop on a volatile load of a word they never see change,
+compiled and packed like the others (windows-boot-air `tools/g16_compile_kernel.sh`, `tools/agx16_make_job.py`).
 
 ## Build (macOS host)
 

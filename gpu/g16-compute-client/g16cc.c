@@ -22,6 +22,19 @@
  * CRT-free: kernel32 only; gdi32's D3DKMT thunks are loaded at run time.
  *
  *   g16cc.exe [job-file]     exit 0 = every generation exact
+ *
+ * Same-boot recovery (session 189; the driver answers the firmware's halt in place and reports a
+ * context fault, so only the faulting process loses its device). Each mode logs to its own file:
+ *   g16cc.exe --quick [job]          tiers 1 and 2 only (the job after a trigger)     g16cc-quick.log
+ *   g16cc.exe --fault-usc [job]      one carrier, then the shader job with its USC window mapped at
+ *                                    0x42_0000_0000 (no bit 40) and nothing at 2^40, the 2026-12-03
+ *                                    GMMU fault (the GPU reads the unmapped window)  g16cc-fault.log
+ *   g16cc.exe --spin spin.job        one carrier, then a kernel that never ends (the firmware kills
+ *                                    a pass that makes no progress, about 3 s)       g16cc-spin.log
+ *   g16cc.exe --keepalive SECONDS [job]  shader jobs one after another for SECONDS, each checked: the
+ *                                    second process that must keep running           g16cc-keepalive.log
+ * A trigger's exit 0 means its device was lost, as it should be (the fence read all ones, or the
+ * device refuses further work); its log gives the milliseconds from the submit to that.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -46,6 +59,8 @@
 #define SINGLES 10u
 #define BURST 8u
 #define WAIT_MS 10000u
+#define USC_FAULT_VA UINT64_C(0x4200000000) /* the trigger's USC window: no bit 40 */
+#define FAULT_WAIT_MS 30000u                /* past any TDR (TdrDelay 2 s + TdrDdiDelay 5 s) */
 #define JOB_MAGIC 0x3631584Au
 #define JOB_VERSION 1u
 #define BLOB_MAX 0x4000u
@@ -134,6 +149,7 @@ static struct {
 } G;
 
 static uint8_t g_job[JOB_MAX];
+static int g_quiet; /* keepalive: no line per good generation */
 /* room for the render mode's ranges: up to 65 read and 65 clean */
 static uint64_t g_private[(sizeof(struct agxw_submit_private_v5) + 2u * 80u * sizeof(struct agxw_submit_read_range)) / 8u + 1u];
 static uint32_t g_private_bytes;
@@ -383,7 +399,7 @@ static int setup(void)
         return -1;
 
     /* reservations at exact bases: the USC window, OUT+CDM, the DMA buffer */
-    static const uint64_t res[3][2] = {{USC_VA, USC_BYTES}, {OUT_VA, DATA_RES_BYTES}, {DMA_VA, GRANULE}};
+    const uint64_t res[3][2] = {{g_mem[M_USC].va, USC_BYTES}, {OUT_VA, DATA_RES_BYTES}, {DMA_VA, GRANULE}};
     for (int i = 0; i < 3; i++) {
         struct kmt_reservegpuva r;
         memset(&r, 0, sizeof(r));
@@ -594,7 +610,7 @@ static int make_context(void)
     /* v5: every mapping is read (and cleaned) whole; nothing else */
     struct agxw_submit_private_v5 v5;
     struct agxw_submit_read_range r[3] = {
-        {DMA_VA, GRANULE}, {OUT_VA, DATA_RES_BYTES}, {USC_VA, USC_BYTES}};
+        {DMA_VA, GRANULE}, {OUT_VA, DATA_RES_BYTES}, {g_mem[M_USC].va, USC_BYTES}};
     memset(&v5, 0, sizeof(v5));
     v5.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
     v5.base.struct_size = (uint32_t)sizeof(v5);
@@ -710,7 +726,7 @@ static void teardown(void)
             K.Unlock2(&u);
         }
     }
-    static const uint64_t res[3][2] = {{USC_VA, USC_BYTES}, {OUT_VA, DATA_RES_BYTES}, {DMA_VA, GRANULE}};
+    const uint64_t res[3][2] = {{g_mem[M_USC].va, USC_BYTES}, {OUT_VA, DATA_RES_BYTES}, {DMA_VA, GRANULE}};
     for (uint32_t i = 0; i < G.reservations && K.FreeGpuVirtualAddress != NULL; i++) {
         struct kmt_freegpuva f = {G.adapter, res[i][0], res[i][1]};
         K.FreeGpuVirtualAddress(&f);
@@ -751,7 +767,8 @@ static int shader_gen(uint64_t g, uint64_t *total)
         return 3;
     good = check(&bad);
     *total += took;
-    say("shader generation %u: %u/64 exact, first bad %x, %u ms", g, good, bad, took, NULL);
+    if (!g_quiet || good != THREADS || bad != 0xffffffffu)
+        say("shader generation %u: %u/64 exact, first bad %x, %u ms", g, good, bad, took, NULL);
     if (good != THREADS || bad != 0xffffffffu) {
         const volatile uint32_t *o = (const volatile uint32_t *)g_mem[M_OUT].cpu;
         say("  out[0..3] = %x %x %x %x", o[0], o[1], o[2], o[3], NULL);
@@ -1239,7 +1256,7 @@ static void render_teardown(void)
     }
 }
 
-static int run(const WCHAR *job)
+static int run(const WCHAR *job, int quick)
 {
     uint64_t took, total = 0, g = 0;
     uint32_t bad, good;
@@ -1278,6 +1295,11 @@ static int run(const WCHAR *job)
         G.fence_cpu ? *G.fence_cpu : g, took, good, NULL);
     if (good != THREADS || bad != 0xffffffffu)
         return 4;
+    if (quick) {
+        say("RESULT: PASS: %u fences, every shader result exact (quick: tiers 1 and 2, %u ms in single waits)",
+            g, total, 0, 0, NULL);
+        return 0;
+    }
 
     SAY1("tier 3: %u ms idle, then more shader jobs", IDLE_MS);
     ResetEvent(G.event); /* the last fence wait left it set; nothing signals it now */
@@ -1290,9 +1312,148 @@ static int run(const WCHAR *job)
     return 0;
 }
 
+/* ---- same-boot recovery triggers (session 189) -------------------------------------------- */
+
+/* What became of a job the GPU must not finish (its fence `value`): 0 its device was lost (the fence
+ * reads all ones, the wait is refused, or the device refuses the next submit), 5 it completed, 6 the
+ * device still takes work FAULT_WAIT_MS later. *took: ms from the call. */
+static int lost_device(uint64_t value, uint64_t *took)
+{
+    const uint64_t t0 = ms();
+    uint64_t seen = 0;
+    for (;;) {
+        struct kmt_waitsyncfromcpu w;
+        memset(&w, 0, sizeof(w));
+        w.hDevice = G.device;
+        w.ObjectCount = 1;
+        w.ObjectHandleArray = &G.fence;
+        w.FenceValueArray = &value;
+        w.hAsyncEvent = G.event;
+        ResetEvent(G.event);
+        const kmt_status st = K.WaitForSynchronizationObjectFromCpu(&w);
+        const DWORD r = KMT_SUCCESS(st) ? WaitForSingleObject(G.event, 500) : WAIT_FAILED;
+        seen = G.fence_cpu != NULL ? *G.fence_cpu : 0;
+        *took = ms() - t0;
+        if (seen == UINT64_MAX) {
+            SAY1("the fence reads all ones after %u ms: the device was lost (DEVICE REMOVED/RESET)", *took);
+            return 0;
+        }
+        if (!KMT_SUCCESS(st)) {
+            SAY2("the wait was refused (%x) after %u ms: the device was lost", (uint32_t)st, *took);
+            return 0;
+        }
+        if (r == WAIT_OBJECT_0 && seen == value) {
+            SAY1("UNEXPECTED: the job completed after %u ms", *took);
+            return 5;
+        }
+        if (*took >= FAULT_WAIT_MS)
+            break;
+    }
+    /* no fence signal: does the device still take work? (the carrier, one more fence) */
+    struct kmt_submitcommand sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.Commands = DMA_VA + CARRIER_OFF;
+    sc.CommandLength = G.dma_bytes;
+    sc.BroadcastContextCount = 1;
+    sc.BroadcastContext[0] = G.context;
+    sc.pPrivateDriverData = g_private;
+    sc.PrivateDriverDataSize = g_private_bytes;
+    const kmt_status st = K.SubmitCommand(&sc);
+    if (!KMT_SUCCESS(st)) {
+        say("no fence signal in %u ms (fence %x), and the device refuses work (%x): lost", *took, seen,
+            (uint32_t)st, 0, NULL);
+        return 0;
+    }
+    say("FAIL nothing in %u ms: the fence stays at %x and the device still takes work", *took, seen, 0, 0, NULL);
+    return 6;
+}
+
+/* One carrier (the device works), then the trigger job, whose device must be lost: the USC window
+ * mapped where it lacks bit 40 (fault_usc), or a kernel that never ends (spin.job). */
+static int run_trigger(const WCHAR *job, int fault_usc)
+{
+    uint64_t took;
+    if (fault_usc) {
+        /* plain data where it lies: no USC range (the KMD's USC shadows stay out of it), not executable */
+        g_mem[M_USC].va = USC_FAULT_VA;
+        g_mem[M_USC].protection = KMT_GPUVA_PROT_WRITE;
+        g_mem[M_USC].driver_protection = 0;
+    }
+    if (load_d3dkmt() || find_adapter() || setup() || load_job(job) || map_all() || make_context())
+        return 2;
+    if (fault_usc)
+        SAY1("trigger: the USC window mapped at %x (no bit 40), nothing at 2^40 (the queue's USC base): "
+             "the GPU reads an unmapped window", USC_FAULT_VA);
+    else
+        SAY0("trigger: a kernel that never ends (the firmware kills a pass without progress at about 3 s)");
+    if (submit(1, 1) || wait_fence(1, &took))
+        return 3;
+    SAY1("carrier generation 1: fence in %u ms (the device works)", took);
+    refill();
+    if (submit(2, 0))
+        return 3;
+    SAY0("trigger submitted (generation 2)");
+    const int rc = lost_device(2, &took);
+    G.timed_out = 1; /* teardown: leave the memory to dxgkrnl, whatever the GPU did */
+    if (rc == 0)
+        SAY1("RESULT: PASS: the faulting job's device was lost after %u ms (this process only, if the others run on)",
+             took);
+    else
+        SAY1("RESULT: FAIL: the faulting job's device was not lost (%u)", (uint64_t)rc);
+    return rc;
+}
+
+/* The second process: shader jobs one after another for `seconds`, each checked, 20 ms apart. */
+static int run_keepalive(const WCHAR *job, uint32_t seconds)
+{
+    uint64_t took, total = 0, g = 1;
+    uint32_t n = 0;
+    int rc;
+    if (load_d3dkmt() || find_adapter() || setup() || load_job(job) || map_all() || make_context())
+        return 2;
+    if (submit(1, 1) || wait_fence(1, &took))
+        return 3;
+    SAY1("keepalive: %u s of shader jobs, each checked", seconds);
+    g_quiet = 1;
+    const uint64_t t0 = ms(), end = t0 + (uint64_t)seconds * 1000u;
+    while (ms() < end) {
+        if ((rc = shader_gen(++g, &total)) != 0) {
+            SAY2("keepalive: job %u failed %u ms after the start", n + 1u, ms() - t0);
+            say("RESULT: FAIL: keepalive lost its device or a result after %u good jobs", n, 0, 0, 0, NULL);
+            return rc;
+        }
+        n++;
+        if (n % 100u == 0u)
+            SAY2("keepalive: %u jobs exact at %u ms", n, ms() - t0);
+        Sleep(20);
+    }
+    say("RESULT: PASS: keepalive: %u shader jobs in %u s, every result exact (%u ms in waits)", n, seconds, total, 0,
+        NULL);
+    return 0;
+}
+
+/* `*p` starts with the option `name` (then a space or the end): consumed with the spaces after it. */
+static int option(const WCHAR **p, const WCHAR *name)
+{
+    size_t i = 0;
+    while (name[i] && (*p)[i] == name[i])
+        i++;
+    if (name[i] || ((*p)[i] != L' ' && (*p)[i] != 0))
+        return 0;
+    *p += i;
+    while (**p == L' ')
+        (*p)++;
+    return 1;
+}
+
 void g16cc_entry(void)
 {
-    int argc = 0;
+    enum { M_RUN, M_RENDER, M_QUICK, M_FAULT, M_SPIN, M_KEEPALIVE } mode = M_RUN;
+    static const WCHAR *const logs[6] = {L"g16cc.log", L"g16cc.log", L"g16cc-quick.log", L"g16cc-fault.log",
+                                         L"g16cc-spin.log", L"g16cc-keepalive.log"};
+    static const WCHAR *const jobs[6] = {L"tid3p7u.job", L"triangle.rpkg", L"tid3p7u.job", L"tid3p7u.job",
+                                         L"spin.job", L"tid3p7u.job"};
+    uint32_t seconds = 60;
     WCHAR *cmd = GetCommandLineW();
     G.out = GetStdHandle(STD_OUTPUT_HANDLE);
     G.log = INVALID_HANDLE_VALUE;
@@ -1303,11 +1464,7 @@ void g16cc_entry(void)
     while (n > 0 && g_dir[n - 1] != L'\\')
         n--;
     g_dir[n] = 0;
-    wcopy(g_path, g_dir, 600);
-    wcat(g_path, L"g16cc.log", 600);
-    G.log = CreateFileW(g_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
-    SAY0("g16cc: G16G compute through AppleAgxWddm (WDDM 2, D3DKMT)");
-    /* argument: an optional job path (the first token after the program name) */
+    /* arguments: an optional mode, then an optional job path (the rest of the line) */
     const WCHAR *p = cmd;
     if (*p == L'"') {
         p++;
@@ -1321,27 +1478,50 @@ void g16cc_entry(void)
     }
     while (*p == L' ')
         p++;
-    int render = p[0] == L'-' && p[1] == L'-' && p[2] == L'r' && p[3] == L'e' && p[4] == L'n' &&
-                 p[5] == L'd' && p[6] == L'e' && p[7] == L'r' && (p[8] == L' ' || p[8] == 0);
-    if (render) {
-        p += 8;
+    if (option(&p, L"--render"))
+        mode = M_RENDER;
+    else if (option(&p, L"--quick"))
+        mode = M_QUICK;
+    else if (option(&p, L"--fault-usc"))
+        mode = M_FAULT;
+    else if (option(&p, L"--spin"))
+        mode = M_SPIN;
+    else if (option(&p, L"--keepalive")) {
+        mode = M_KEEPALIVE;
+        seconds = 0;
+        while (*p >= L'0' && *p <= L'9' && seconds < 100000u)
+            seconds = seconds * 10u + (uint32_t)(*p++ - L'0');
         while (*p == L' ')
             p++;
+        if (seconds == 0u)
+            seconds = 60u;
     }
+    wcopy(g_path, g_dir, 600);
+    wcat(g_path, logs[mode], 600);
+    G.log = CreateFileW(g_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    SAY0("g16cc: G16G compute through AppleAgxWddm (WDDM 2, D3DKMT)");
     if (*p) {
         wcopy(g_path, p, 600);
-        argc = 1;
     } else {
         wcopy(g_path, g_dir, 600);
-        wcat(g_path, render ? L"triangle.rpkg" : L"tid3p7u.job", 600);
+        wcat(g_path, jobs[mode], 600);
     }
-    (void)argc;
-    if (render)
-        SAY0("mode: one captured render, 10 times");
-    int code = render ? run_render(g_path) : run(g_path);
-    if (code != 0)
+    static const char *const names[6] = {"three tiers", "one captured render, 10 times", "quick: tiers 1 and 2",
+                                         "trigger: the USC window without bit 40",
+                                         "trigger: a kernel that never ends", "keepalive"};
+    SAYS("mode: %s", 0, names[mode]);
+    int code;
+    switch (mode) {
+    case M_RENDER: code = run_render(g_path); break;
+    case M_QUICK: code = run(g_path, 1); break;
+    case M_FAULT: code = run_trigger(g_path, 1); break;
+    case M_SPIN: code = run_trigger(g_path, 0); break;
+    case M_KEEPALIVE: code = run_keepalive(g_path, seconds); break;
+    default: code = run(g_path, 0); break;
+    }
+    if (code != 0 && mode != M_FAULT && mode != M_SPIN && mode != M_KEEPALIVE)
         SAY1("RESULT: FAIL (exit %u)", code);
-    if (render)
+    if (mode == M_RENDER)
         render_teardown();
     else
         teardown();

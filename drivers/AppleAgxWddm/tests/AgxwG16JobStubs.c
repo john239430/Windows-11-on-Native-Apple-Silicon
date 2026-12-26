@@ -181,3 +181,14 @@ void agxw_g16_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
 {
     (void)job, (void)snapshot_trace, (void)out;
 }
+
+int agxw_g16_job_recover(struct agxw_g17_job *job)
+{
+    (void)job;
+    return AGXW_G17_JOB_ERR_STATE;
+}
+
+void agxw_g16_job_fail_stop(struct agxw_g17_job *job, int status, uint64_t detail)
+{
+    (void)job, (void)status, (void)detail;
+}
