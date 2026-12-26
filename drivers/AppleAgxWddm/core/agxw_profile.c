@@ -442,6 +442,14 @@ int agxw_profile_skip_direct_flush(const struct agxw_hardware_profile *profile,
     return policy != 0;
 }
 
+int agxw_profile_offscreen_v6(const struct agxw_hardware_profile *profile, int unified_start)
+{
+    /* Only J715's render-only start (G17R, ROOT\AGXWJ715R): no display there, so nothing on the
+     * adapter is a primary. Its unified start would own a display (and the primary-write
+     * contract), so it does not take this; no other profile changes. */
+    return agxw_profile_valid(profile) && profile->id == AGXW_PROFILE_J715 && !unified_start;
+}
+
 uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile)
 {
     if (!agxw_profile_valid(profile))
@@ -695,7 +703,14 @@ int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *pro
             profile->private_start, profile->private_end,
             profile->private2_start, profile->private2_end
         };
-        return agxw_submit_private_validate_layout(submit, blob_size, &layout);
+        const int result = agxw_submit_private_validate_layout(submit, blob_size, &layout);
+        /* J715 takes v6 for offscreen work only (agxw_profile_offscreen_v6): it has no primary,
+         * so a submit that declares a primary write is refused. Read only after the layout
+         * check, which proved the blob is a whole v6 record. */
+        if (result == 0 && profile->id == AGXW_PROFILE_J715 &&
+            ((const struct agxw_submit_private_v6 *)submit)->primary_write_range_count != 0u)
+            return -1;
+        return result;
     }
 
     if (!agxw_profile_valid(profile) || submit == NULL ||

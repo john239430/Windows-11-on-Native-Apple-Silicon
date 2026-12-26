@@ -94,6 +94,13 @@ int agxw_profile_needs_uat_clean(const struct agxw_hardware_profile *profile);
  * `profile` may be NULL (no profile selected yet). */
 int agxw_profile_skip_direct_flush(const struct agxw_hardware_profile *profile,
                                    uint32_t gpu_generation, int32_t policy);
+/* Submit private v6 for offscreen work on an adapter without the primary-write contract: nonzero
+ * only for J715 on its render-only start (G17R, unified_start 0). That adapter (ROOT\AGXWJ715R)
+ * owns no display, so nothing on it is a primary: it reports submit_private_max_version 6, which
+ * Mesa's runtime-device bridge needs for D3D11, keeps taking v1, v3 and v5, and refuses every v6
+ * submit that declares a primary write (agxw_profile_submit_private_validate). Every other
+ * profile and start: 0, as before. */
+int agxw_profile_offscreen_v6(const struct agxw_hardware_profile *profile, int unified_start);
 uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_gpu_generation(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_chip_variant(const struct agxw_hardware_profile *profile);
@@ -117,7 +124,9 @@ int agxw_profile_context_private_validate(const struct agxw_hardware_profile *pr
                                           uint32_t blob_size);
 /* G17 render path: submit private data v1 (flags 0) or v5 (read/clean ranges
  * sorted, non-overlapping, clean within read, inside the profile's user VA),
- * no syncs, no result allocation. Returns 0 or -1. */
+ * no syncs, no result allocation. v6 on the unified profiles and T6000_G13:
+ * agxw_submit_private_validate_layout in this profile's VA; on J715 also no
+ * primary-write range (agxw_profile_offscreen_v6). Returns 0 or -1. */
 int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *profile,
                                          const struct agxw_submit_private *submit,
                                          uint32_t blob_size);

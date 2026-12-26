@@ -3928,8 +3928,12 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                                  STATUS_INVALID_PARAMETER, (1u << 24) | (VmId & 0xffu), Bytes);
         return STATUS_INVALID_PARAMETER;
     }
+    /* No contract, no primary to own. G17OffscreenV6 (J715's render-only
+     * start): a v6 submit got here only with an empty primary-write vector
+     * (the profile check above), so there is nothing to acquire. */
     if (!Adapter->G17PrimaryWriteContract)
-        return Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6
+        return (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+                !Adapter->G17OffscreenV6)
             ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
     if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V6)
         return STATUS_REVISION_MISMATCH;
