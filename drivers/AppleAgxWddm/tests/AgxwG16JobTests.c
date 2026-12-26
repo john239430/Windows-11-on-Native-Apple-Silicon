@@ -41,6 +41,20 @@
  *     last answer cut to what was left), a halt every 300 ms with queues that never drain (at the
  *     1.5 s total, no window running out): recover fails, the KMD's fail-stop publishes S1 before the
  *     ASC stop; with the session's recovery off a halt is the loss it always was.
+ *
+ * G6, render coverage (the session set up as J715Run sets it: 2048 layers, growth, the partial store):
+ *   - layers: a 6-layer cube map checked, prepared, posted as one layered pass and retired; 2049 layers
+ *     refused (LAYERS); J715's bounds: 16385 pixels (DIMENSIONS), a 64 KiB tile buffer
+ *     (TILEBUFFER_SIZE); a layered depth buffer whose last layer is not mapped (ADDRESS_RANGE);
+ *   - growth through the KMD's prepare: the census grows at its end (its prefix unchanged), the new
+ *     records mapped in the VM and accepted by the KMD's verifier, retired_target_count moves; a
+ *     hand-off maps them into another VM; a job opened later has them; no prepare while a job is in
+ *     flight; a submit without the prepare is refused as before;
+ *   - refusal past the bound (UNSUPPORTED with agx16's -83, nothing grown), a chunk without RAM
+ *     (ALLOCATION with -120, nothing faulted, the next prepare goes on);
+ *   - partial render: the PB grows to its cap and is installed with the render (an InitBM), the render
+ *     is admitted, its partial pass stores the bound depth;
+ *   - recovery: a 64-layer render's TPC is cleared into its chunks before the answer.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,10 +84,15 @@ static uint64_t now_us_v = 1000;
 
 static uint8_t *pa_cpu(uint64_t pa) { return (pa >= RAM_PA && pa < RAM_PA + RAM_BYTES) ? ram + (pa - RAM_PA) : NULL; }
 
+static int fail_chunk; /* G6: the next 4 MiB request (agx16's render chunk) finds no RAM */
 static int p_alloc(void *c, uint64_t bytes, uint64_t *pa, uint8_t **cpu)
 {
     (void)c;
     uint64_t b = (bytes + 0x3fff) & ~UINT64_C(0x3fff);
+    if (b == AGX16_GROW_CHUNK && fail_chunk) {
+        fail_chunk = 0;
+        return -1;
+    }
     if (ram_used + b > RAM_BYTES)
         return -1;
     *pa = RAM_PA + ram_used;
@@ -192,6 +211,41 @@ static void fwr_step(void)
         break;
     }
 }
+/* the first n bytes of the TPC read zero: pass slot 0's object, then its chunks (G6) */
+static int tpc_zero(uint64_t n)
+{
+    const struct agx16_obj *t = &sess.g[G_PS_TPC];
+    for (uint64_t i = 0; i < n && i < t->bytes; i++)
+        if (t->cpu[i] != 0u)
+            return 0;
+    n = n > t->bytes ? n - t->bytes : 0u;
+    for (uint32_t k = 0; k < sess.room.chunks && n != 0u; k++) {
+        const struct agx16_obj *ch = &sess.room.chunk[k];
+        if (sess.room.span[k] != AGX16_SPAN_TPC)
+            continue;
+        for (uint64_t i = 0; i < n && i < ch->bytes; i++)
+            if (ch->cpu[i] != 0u)
+                return 0;
+        n = n > ch->bytes ? n - ch->bytes : 0u;
+    }
+    return 1;
+}
+
+/* the first n bytes of the TPC, its chunks included, set to v (G6) */
+static void tpc_fill(uint64_t n, uint8_t v)
+{
+    const struct agx16_obj *t = &sess.g[G_PS_TPC];
+    memset(t->cpu, v, (size_t)(n < t->bytes ? n : t->bytes));
+    n = n > t->bytes ? n - t->bytes : 0u;
+    for (uint32_t k = 0; k < sess.room.chunks && n != 0u; k++) {
+        const struct agx16_obj *ch = &sess.room.chunk[k];
+        if (sess.room.span[k] != AGX16_SPAN_TPC)
+            continue;
+        memset(ch->cpu, v, (size_t)(n < ch->bytes ? n : ch->bytes));
+        n = n > ch->bytes ? n - ch->bytes : 0u;
+    }
+}
+
 /* the host's writes of the phase word, seen as it writes them back */
 static void p_clean(void *c, void *p, uint64_t n)
 {
@@ -202,12 +256,8 @@ static void p_clean(void *c, void *p, uint64_t n)
     const uint32_t v = fd_phase();
     if (fwr.n_host < 16u && (fwr.n_host == 0u || fwr.host_wrote[fwr.n_host - 1u] != v))
         fwr.host_wrote[fwr.n_host++] = v;
-    if (v == 2u && fwr.tpc_check != 0u) {
-        int zero = 1;
-        for (uint64_t i = 0; i < fwr.tpc_check; i++)
-            zero &= sess.g[G_PS_TPC].cpu[i] == 0u;
-        fwr.tpc_at_2 = zero;
-    }
+    if (v == 2u && fwr.tpc_check != 0u)
+        fwr.tpc_at_2 = tpc_zero(fwr.tpc_check);
     if (v == 0u && fwr.rehalt_now && fwr.state == 3 && fwr.further > 0) {
         fwr.state = 0;
         fwr.further--;
@@ -497,6 +547,204 @@ static int host_wrote_is(const uint32_t *want, unsigned n)
 
 /* On the live boot and job: a compute halt and a render halt recovered in place, further halts, an
  * idle halt and a phantom; the next jobs run in the same boot. */
+/* ======== G6: render coverage (FAILURE-MODES-g16g-25g83.md G1, G4-G6, G12-G17) ========
+ * On the live job, through the real agx3 dispatcher and the KMD's census checks:
+ *   - layers: a 6-layer cube map checked, prepared (no growth), posted as one layered TA/FS pass and retired;
+ *     J715's bounds: 16385 pixels (DIMENSIONS), a 64 KiB tile buffer (TILEBUFFER_SIZE), a layered depth buffer
+ *     whose last layer is not mapped (ADDRESS_RANGE, that layer's address);
+ *   - growth: the prepare makes room for 64 layers of 2048x2048 (TPC 2 chunks, tilemap 1): the census grows by
+ *     those 3 records at its end (its prefix unchanged), the KMD's verifier accepts it in VM A,
+ *     retired_target_count moves (the KMD's signal), the post takes it; a hand-off to VM B maps the chunks there;
+ *   - refusal past the bound: 128 layers of 2048x2048 (TPC 16 MiB, past 13): UNSUPPORTED with agx16's -83, no
+ *     chunk, no census change, nothing faulted, a valid render after it;
+ *   - partial render: 16384x16384 wants 2048 PB blocks: the PB grows to its cap (512) with the TPC and tilemap,
+ *     the render posts (not refused), its partial pass stores the bound depth;
+ *   - a chunk without RAM: ALLOCATION with agx16's -120, nothing faulted, the next prepare grows. */
+static uint32_t census_snapshot(struct agxw_g17_job *job, uint64_t *va, uint64_t *pa, uint32_t cap)
+{
+    const struct agxw_g17_job_object *list[AGXW_G17_JOB_MAX_USER_OBJECTS];
+    const uint32_t n = agxw_g17_job_collect_objects(job, list, AGXW_G17_JOB_MAX_USER_OBJECTS);
+    for (uint32_t i = 0; i < n && i < cap; i++) {
+        va[i] = list[i]->va;
+        pa[i] = list[i]->memory.physical;
+    }
+    return n;
+}
+
+static void g6_tests(struct agxw_g17_job *job, struct vmx *A, struct vmx *B, const struct agxw_g17_job_vm *jvmA,
+                     const struct agxw_g17_job_vm *jvmB, uint64_t ttbA, uint64_t ttbB)
+{
+    static uint8_t rp[528];
+    static uint64_t va0[AGXW_G17_JOB_MAX_USER_OBJECTS], pa0[AGXW_G17_JOB_MAX_USER_OBJECTS];
+    static uint64_t va1[AGXW_G17_JOB_MAX_USER_OBJECTS], pa1[AGXW_G17_JOB_MAX_USER_OBJECTS];
+    struct agx16_cmd_render c;
+    uint64_t tag = 0;
+    uint32_t polls = 0, cnt = 0;
+    const uint64_t vdm = UINT64_C(0x200000000) + 0x100u;
+    const int stops0 = stops;
+    int rc;
+#define G6CMD(stmt) do { render_command(rp, vdm); memcpy(&c, rp, sizeof c); stmt; memcpy(rp, &c, sizeof c); } while (0)
+
+    /* ---- layers ---- */
+    G6CMD(c.width_px = 1024u; c.height_px = 1024u; c.layers = 6u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == 0 && job->refusal.status == 0, "G6 layers: a 6-layer cube map passes the check (%d)", rc);
+    const uint32_t census0 = census_snapshot(job, va0, pa0, AGXW_G17_JOB_MAX_USER_OBJECTS);
+    const uint32_t retired0 = job->retired_target_count;
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == 0 && job->retired_target_count == retired0 && census_snapshot(job, va1, pa1, 0) == census0,
+          "G6 layers: the prepare has room without growth (%d)", rc);
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9000, NULL);
+    CHECK(rc == 0 && sess.job.kind == AGX16_JOB_RENDER &&
+              agx16_get32(sess.g[G_PS_TA_WORK].cpu, AGX16_TA_REGS + 12u * 39u + 4u) == 0xd005u &&
+              agx16_get32(sess.g[G_PS_FS_WORK].cpu, AGX16_FS_REGS + 12u * 55u + 4u) == 0x281u,
+          "G6 layers: posted as one layered pass (layer mode 0xd005, tile mode 0x281) (%d)", rc);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9000, "G6 layers: the cube map retired (%d)", rc);
+    G6CMD(c.width_px = 16385u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_DIMENSIONS) &&
+              refusal_field(job, rp, 320) == 0x94u,
+          "G6 bounds: 16385 pixels wide: DIMENSIONS, the line names 0x94 (%d)", rc);
+    G6CMD(c.sample_size_B = 64u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_TILEBUFFER_SIZE) &&
+              refusal_field(job, rp, 320) == 0x9fu,
+          "G6 bounds: a 64 KiB tile buffer (64 B x 32 x 32): TILEBUFFER_SIZE, the line names 0x9f (%d)", rc);
+    G6CMD(c.sample_size_B = 32u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == 0, "G6 bounds: 32 KiB, J715's tile buffer, passes (%d)", rc);
+    {
+        uint8_t *zcpu;
+        client_page(A, UINT64_C(0x200008000), &zcpu);
+        (void)zcpu;
+    }
+    /* 4 pages a layer: ((4 - 1) << 14) | 1; layer 5 at +0x50000, not mapped */
+    G6CMD(c.layers = 6u; c.depth.base = UINT64_C(0x200008000); c.depth.stride = (3u << 14) | 1u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == AGXW_G17_JOB_ERR_TRANSLATE &&
+              refusal_is(job, AGXW_G17_JOB_ERR_TRANSLATE, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_RANGE) &&
+              job->refusal.detail.range_address == UINT64_C(0x200058000) &&
+              job->refusal.detail.range_access == (uint32_t)AGXW_G17_GPU_WRITE,
+          "G6 layers: a layered depth buffer whose last layer is not mapped: ADDRESS_RANGE at layer 5 (0x%llx) (%d)",
+          (unsigned long long)job->refusal.detail.range_address, rc);
+    client_page(A, UINT64_C(0x200058000), NULL);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    CHECK(rc == 0, "G6 layers: with layer 5's page mapped it passes (%d)", rc);
+
+    /* ---- growth: 64 layers of 2048x2048 with 16 px utiles (TPC 8 MiB, tilemap 5 MiB) ---- */
+    G6CMD(c.width_px = 2048u; c.height_px = 2048u; c.layers = 64u; c.utile_width_px = 16u; c.utile_height_px = 16u);
+    rc = agxw_g17_job_check_render_vm(job, &A->m, rp, 320);
+    const int big_submit = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9100, NULL);
+    CHECK(rc == 0 && big_submit == AGXW_G17_JOB_ERR_UNSUPPORTED && job->refusal.translate_status == -83 &&
+              sess.job.kind == 0u,
+          "G6 growth: without the prepare the submit still refuses it (-83) (%d, %d)", rc, big_submit);
+    const uint32_t before = census_snapshot(job, va0, pa0, AGXW_G17_JOB_MAX_USER_OBJECTS);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    const uint32_t after = census_snapshot(job, va1, pa1, AGXW_G17_JOB_MAX_USER_OBJECTS);
+    int prefix = after == before + 3u;
+    for (uint32_t i = 0; prefix && i < before; i++)
+        prefix = va0[i] == va1[i] && pa0[i] == pa1[i];
+    CHECK(rc == 0 && job->refusal.status == 0 && prefix && job->retired_target_count == retired0 + 3u &&
+              sess.room.chunks == retired0 + 3u,
+          "G6 growth: the prepare grows TPC 2 and tilemap 1: 3 records at the census's end, its prefix unchanged, "
+          "retired_target_count %u -> %u (%d)", retired0, job->retired_target_count, rc);
+    CHECK(va1[before] == sess.g[G_PS_TPC].client + sess.g[G_PS_TPC].bytes &&
+              va1[before + 1u] == va1[before] + AGX16_GROW_CHUNK &&
+              va1[before + 2u] == sess.g[G_PS_TILEMAP].client + sess.g[G_PS_TILEMAP].bytes,
+          "G6 growth: the records sit right after the TPC and the tilemap, in agx16's order");
+    CHECK(kmd_census_ok(job, A, &cnt) && cnt == after,
+          "G6 growth: the KMD's verifier accepts the grown census in A (%u records)", cnt);
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9101, NULL);
+    CHECK(rc == 0 && sess.job.kind == AGX16_JOB_RENDER && sess.job.tpc_dirty == UINT64_C(8) << 20,
+          "G6 growth: the post takes it (TPC 8 MiB) (%d)", rc);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == AGXW_G17_JOB_ERR_BUSY && sess.room.chunks == retired0 + 3u,
+          "G6 growth: no prepare while it is in flight (BUSY) (%d)", rc);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9101, "G6 growth: it retired (%d)", rc);
+    /* the grown census in another VM: hand-off to B and back */
+    rc = agxw_g17_boot_redirect_context(&boot, 5, A->empty | 1 | (UINT64_C(5) << 48), 0);
+    rc |= agxw_g17_job_handoff(job, jvmB);
+    rc |= agxw_g17_boot_replace_context(&boot, 5, ttbB, 0);
+    CHECK(rc == 0 && kmd_census_ok(job, B, &cnt) && cnt == after,
+          "G6 growth: after a hand-off to B the chunks are mapped there too (%u) (%d)", cnt, rc);
+    rc = agxw_g17_boot_redirect_context(&boot, 5, B->empty | 1 | (UINT64_C(5) << 48), 0);
+    rc |= agxw_g17_job_handoff(job, jvmA);
+    rc |= agxw_g17_boot_replace_context(&boot, 5, ttbA, 0);
+    CHECK(rc == 0 && kmd_census_ok(job, A, &cnt), "G6 growth: and back in A (%d)", rc);
+
+    /* ---- refusal past the bound: 128 layers (TPC 16 MiB) ---- */
+    G6CMD(c.width_px = 2048u; c.height_px = 2048u; c.layers = 128u; c.utile_width_px = 16u; c.utile_height_px = 16u);
+    const uint32_t chunks1 = sess.room.chunks, rt1 = job->retired_target_count;
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
+              refusal_is(job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, -83) &&
+              job->refusal.command[2] == 128u && sess.room.chunks == chunks1 && job->retired_target_count == rt1 &&
+              census_snapshot(job, va1, pa1, 0) == after && !job->faulted && !boot.faulted && stops == stops0,
+          "G6 bound: a TPC past its cap: UNSUPPORTED with -83, no chunk, the census as it was, nothing faulted (%d)", rc);
+    G6CMD(c.width_px = 64u; c.height_px = 64u);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    rc |= agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9200, NULL);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    const int ok_after = kmd_spin(job, &tag, &polls);
+    CHECK(rc == 0 && job->refusal.status == 0 && ok_after == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9200,
+          "G6 bound: a valid render after it runs, the record cleared (%d, %d)", rc, ok_after);
+
+    /* ---- partial render: 16384x16384 wants 2048 PB blocks; depth bound, its ZLS without a store ---- */
+    G6CMD(c.width_px = 16384u; c.height_px = 16384u; c.depth.base = UINT64_C(0x200008000));
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == 0 && sess.room.grown[AGX16_SPAN_PB] == AGX16_GROW_PB_MAX &&
+              agx16_span_bytes(&sess, AGX16_SPAN_PB) / AGX16_PB_BLOCK_BYTES == 512u && sess.room.pb_short == 1536u &&
+              job->retired_target_count == sess.room.chunks && kmd_census_ok(job, A, &cnt),
+          "G6 partial: the PB grows to its cap (512 blocks, 1536 short: the firmware's partial renders), the census "
+          "verified (%u records) (%d)", cnt, rc);
+    const uint32_t ta_w = agx16_get32(sess.g[G_TA_QSTATE].cpu, AGX16_QSTATE_WRITE);
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9300, NULL);
+    {
+        uint64_t zls;
+        memcpy(&zls, sess.g[G_PS_FS_WORK].cpu + AGX16_FS_PARTIAL_ZLS, 8);
+        CHECK(rc == 0 && zls == AGX16_ZLS_Z_STORE,
+              "G6 partial: the render posts, its partial pass stores the bound depth (0x%llx) (%d)",
+              (unsigned long long)zls, rc);
+        CHECK(agx16_get32(sess.g[G_TA_RING].cpu, 8u * ta_w) == (uint32_t)(sess.g[G_PB_CACHED].va + AGX16_PB_INITBM_OFF) &&
+                  agx16_get32(sess.g[G_PB_CACHED].cpu, 0x3cu) == 512u && agx16_get32(sess.g[G_PB_NC].cpu, 0u) == 512u,
+              "G6 partial: the grown PB installed with it: an InitBM first, the manager and the posted blocks 512");
+    }
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9300, "G6 partial: it retired (%d)", rc);
+
+    /* ---- a chunk without RAM: 96 layers of 2048x2048 want a third TPC chunk and a second tilemap one ---- */
+    G6CMD(c.width_px = 2048u; c.height_px = 2048u; c.layers = 96u; c.utile_width_px = 16u; c.utile_height_px = 16u);
+    const uint32_t chunks2 = sess.room.chunks, rt2 = job->retired_target_count;
+    fail_chunk = 1;
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == AGXW_G17_JOB_ERR_ALLOCATION &&
+              refusal_is(job, AGXW_G17_JOB_ERR_ALLOCATION, AGXW_G17_TRANSLATE_STEP_COMMAND, -120) &&
+              sess.room.chunks == chunks2 && job->retired_target_count == rt2 && !job->faulted && !boot.faulted,
+          "G6 growth: a chunk without RAM: ALLOCATION with agx16's -120, nothing added, nothing faulted (%d)", rc);
+    rc = agxw_g17_job_prepare_graphics_ex(job, rp, 320, NULL);
+    CHECK(rc == 0 && sess.room.chunks == chunks2 + 2u && job->retired_target_count == chunks2 + 2u &&
+              kmd_census_ok(job, A, &cnt),
+          "G6 growth: the next prepare grows (TPC at its cap, tilemap 2) and the census verifies (%u) (%d)", cnt, rc);
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x9400, NULL);
+    fw_retire_render();
+    (void)agxw_g17_job_service(job, &tag);
+    rc |= kmd_spin(job, &tag, &polls) == AGXW_G17_JOB_SERVICE_RETIRED ? 0 : 1;
+    CHECK(rc == 0 && tag == 0x9400 && !job->faulted && !boot.faulted && stops == stops0,
+          "G6: 96 layers of 2048x2048 retired; nothing faulted in any G6 step (%d)", rc);
+#undef G6CMD
+}
+
 static void recovery_tests(struct agxw_g17_job *job, const uint8_t *pay, size_t pay_bytes,
                            const uint8_t *rp)
 {
@@ -636,6 +884,40 @@ static void recovery_tests(struct agxw_g17_job *job, const uint8_t *pay, size_t 
         (void)agxw_g17_job_service(job, &tag);
         rc = kmd_spin(job, &tag, &polls);
         CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x8101, "recovery: the next render retires (%d)", rc);
+    }
+
+    /* ---- G6: a layered render whose TPC runs into its chunks halts before its TA stage ends ---- */
+    {
+        static uint8_t lp[528];
+        struct agx16_cmd_render lc;
+        render_command(lp, UINT64_C(0x200000000) + 0x100u);
+        memcpy(&lc, lp, sizeof lc);
+        lc.width_px = 2048u;
+        lc.height_px = 2048u;
+        lc.layers = 64u;
+        lc.utile_width_px = 16u;
+        lc.utile_height_px = 16u;
+        memcpy(lp, &lc, sizeof lc);
+        rc = agxw_g17_job_prepare_graphics_ex(job, lp, 320, NULL);
+        rc |= agxw_g17_job_submit_ex(job, lp, 320, NULL, 0x8150, NULL);
+        const uint64_t ltpc = sess.job.tpc_dirty;
+        tpc_fill(ltpc, 0xcc);
+        fwr.halt = 1;
+        fw_run(500);
+        const int halted = agxw_g17_job_service(job, &tag);
+        fwr.tpc_check = ltpc;
+        const int rr = agxw_g17_job_recover(job);
+        fwr.tpc_check = 0u;
+        CHECK(rc == 0 && halted == AGXW_G17_JOB_ERR_FIRMWARE && rr == 0 && ltpc == UINT64_C(8) << 20 &&
+                  fwr.tpc_at_2 == 1 && sess.rec.tpc_cleared == ltpc && tpc_zero(ltpc),
+              "recovery (G6): a 64-layer render's 8 MiB of TPC, its two chunks included, cleared before the answer "
+              "(%d, %d, %d)", rc, halted, rr);
+        rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x8151, NULL);
+        fw_retire_render();
+        (void)agxw_g17_job_service(job, &tag);
+        const int next = kmd_spin(job, &tag, &polls);
+        CHECK(rc == 0 && next == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x8151,
+              "recovery (G6): the next render retires (%d, %d)", rc, next);
     }
 
     /* ---- further halts while the job layer drains ---- */
@@ -824,6 +1106,12 @@ int main(void)
     sess.ops = &pops;
     sess.r.asc = 0x302600000ull; sess.r.sgx = 0x300000000ull;
     sess.render = true; sess.pb_heap_blocks = 64;
+    /* G6: as J715Run sets it */
+    sess.room.max_layers = AGX16_MAX_LAYERS;
+    sess.room.grow[AGX16_SPAN_TPC] = AGX16_GROW_TPC_MAX;
+    sess.room.grow[AGX16_SPAN_TILEMAP] = AGX16_GROW_TILEMAP_MAX;
+    sess.room.grow[AGX16_SPAN_PB] = AGX16_GROW_PB_MAX;
+    sess.room.partial_zs_store = true;
     {
         static const uint32_t core_mhz[16] = {0, 338, 618, 796, 836, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338, 1326, 1470};
         static const uint32_t core_mv[16] = {125, 635, 645, 680, 725, 725, 785, 785, 845, 845, 885, 885, 930, 930, 1005, 1005};
@@ -1100,12 +1388,12 @@ int main(void)
               refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_PARSE, AGXW_G17_TRANSLATE_PAYLOAD_TAIL) &&
               refusal_field(&job, rbad, 320) == AGXW_G17_UAPI_RENDER_TIMESTAMP_COPIES,
           "refusal: render with a timestamp copy: PAYLOAD_TAIL, the line names 0x100 (%d)", rc);
-    MUTATE(c.layers = 2u);
+    MUTATE(c.layers = 2049u); /* G6: layered targets up to 2048 layers; one more is refused */
     rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
     CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
               refusal_is(&job, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_LAYERS) &&
-              job.refusal.command[2] == 2u && refusal_field(&job, rbad, 320) == 0x98u,
-          "refusal: render layers 2: LAYERS, the line names 0x98 (%d)", rc);
+              job.refusal.command[2] == 2049u && refusal_field(&job, rbad, 320) == 0x98u,
+          "refusal: render layers 2049: LAYERS, the line names 0x98 (%d)", rc);
     MUTATE(c.samples = 3u);
     rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
     CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED &&
@@ -1155,7 +1443,8 @@ int main(void)
               job.refusal.detail.range_access == (uint32_t)AGXW_G17_GPU_WRITE && job.refusal.detail.covers_calls == 2u &&
               refusal_field(&job, rbad, 320) == 0x48u,
           "refusal: render depth buffer read-only: ADDRESS_RANGE, write, the line names 0x48 (%d)", rc);
-    /* agx16's own post refuses a target beyond pass slot 0's TPC: evidence, no fault, nothing posted */
+    /* agx16's own post refuses a target beyond pass slot 0's TPC: evidence, no fault, nothing posted (a submit
+     * without the prepare that would make room for it: G6 below) */
     MUTATE(c.width_px = 16384u; c.height_px = 16384u);
     rc = agxw_g17_job_check_render_vm(&job, &A.m, rbad, 320);
     const int big = agxw_g17_job_submit_ex(&job, rbad, 320, NULL, 0x6005, NULL);
@@ -1225,6 +1514,9 @@ int main(void)
               "refusal: attachment and compute refusals leave the job and boot unfaulted, no ASC stop");
     }
 
+    /* ======== G6: render coverage on the live job ======== */
+    g6_tests(&job, &A, &B, &jvm, &jvmB, ttbA, ttbB);
+
     /* ======== G4: same-boot recovery on the live job ======== */
     recovery_tests(&job, pay, sizeof pay, rp);
     sess.recover = false; /* the timeout below is the pre-G4 path */
@@ -1250,7 +1542,7 @@ int main(void)
     rc = agxw_g17_boot_run(&boot2, &bops, &cfg);
     rc |= agxw_g17_boot_replace_context(&boot2, 5, ttbA, 0);
     CHECK(rc == 0 && boot2.running, "boot 2 running, TTBAT[5] = A (%d)", rc);
-    MUTATE(c.layers = 2u);
+    MUTATE(c.layers = 2049u);
     rc = agxw_g17_job_open(&job2, &boot2, &jops, NULL, &jvm, rbad, 320);
     CHECK(rc == AGXW_G17_JOB_ERR_UNSUPPORTED && !job2.published && boot2.job_contexts == 0u &&
               refusal_is(&job2, AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_LAYERS),
@@ -1269,6 +1561,19 @@ int main(void)
     rc |= agxw_g17_boot_replace_context(&boot3, 5, ttbA, 0);
     rc |= agxw_g17_job_open_compute(&job3, &boot3, &jops, NULL, &jvm, pay, sizeof pay);
     CHECK(rc == 0 && job3.published, "boot 3: a compute job opened (%d)", rc);
+    {
+        /* G6: a job opened after the spans grew has their chunks in its census, mapped */
+        const struct agxw_g17_job_object *l3[AGXW_G17_JOB_MAX_USER_OBJECTS];
+        const uint32_t n3 = agxw_g17_job_collect_objects(&job3, l3, AGXW_G17_JOB_MAX_USER_OBJECTS);
+        uint32_t c3 = 0;
+        int has = 0;
+        for (uint32_t i = 0; i < n3; i++)
+            has |= l3[i]->va == sess.room.chunk[sess.room.chunks - 1u].client;
+        CHECK(sess.room.chunks != 0u && has && job3.retired_target_count == sess.room.chunks &&
+                  kmd_census_ok(&job3, &A, &c3) && c3 == n3,
+              "G6: a job opened after growth has the %u chunks in its census, mapped (%u records)",
+              sess.room.chunks, c3);
+    }
     {
         /* the firmware's TA queue is no longer where agx16 left it */
         const uint32_t w = agx16_get32(sess.g[G_TA_QSTATE].cpu, AGX16_QSTATE_WRITE);

@@ -33,6 +33,7 @@ struct agxw_g16_job_state
     struct agx16_session *s;
     uint32_t object_count;
     struct agxw_g17_job_object objects[G16_MAX_OBJECTS];
+    uint32_t census_chunks; /* G6: agx16's render chunks in the census (it appends them in agx16's order) */
     uint32_t compute_ordinal; /* computes published, the last one's generation */
     /* the job in flight (agx16 runs one at a time) */
     uint32_t inflight_kind; /* AGX16_JOB_COMPUTE, or 0 */
@@ -249,13 +250,23 @@ static int render_refused(const struct agxw_g17_job *j, struct agxw_g17_job_refu
     return result;
 }
 
-/* The field agx16_render_check refused, in its order (the decision stays agx16's). */
+/* The layers a render may have on this session (G6: agx16's room.max_layers, which the J715 start
+ * sets; 1 without it). */
+static uint32_t g16_max_layers(const struct agxw_g17_job *j)
+{
+    const struct agx16_session *s = g16_session(j != NULL ? j->boot : NULL);
+    if (s == NULL || s->room.max_layers <= 1u)
+        return 1u;
+    return s->room.max_layers < AGX16_MAX_LAYERS ? s->room.max_layers : AGX16_MAX_LAYERS;
+}
+
+/* The field agx16_render_check_layers refused, in its order (the decision stays agx16's). */
 static int32_t render_geometry_status(const struct agx16_cmd_render *c, uint32_t n_vertex,
-                                      uint32_t n_fragment)
+                                      uint32_t n_fragment, uint32_t max_layers)
 {
     if (c->width_px == 0u || c->height_px == 0u)
         return AGXW_G17_TRANSLATE_DIMENSIONS;
-    if (c->layers != 1u)
+    if (c->layers == 0u || c->layers > max_layers)
         return AGXW_G17_TRANSLATE_LAYERS;
     if (c->samples != 1u && c->samples != 2u && c->samples != 4u)
         return AGXW_G17_TRANSLATE_SAMPLES;
@@ -292,11 +303,28 @@ static int render_covers(struct render_space *sp, uint64_t va, uint64_t size, in
     return 0;
 }
 
+/* G6: a layered depth or stencil buffer's last layer starts (layers - 1) layer strides after its base. The
+ * stride in Mesa's page form, ((pages - 1) << 14) | 1 (hk_cmd_draw.c), names 16 KiB pages; another form
+ * (0: one layer) has no second layer to check. */
+static uint64_t last_layer(uint64_t base, uint32_t stride, uint16_t layers)
+{
+    if (base == 0u || layers <= 1u || (stride & 0x3fffu) != 1u)
+        return 0u;
+    return base + (uint64_t)(layers - 1u) * ((uint64_t)(stride >> 14) + 1u) * G16_PAGE;
+}
+
+/* G6: J715's own bounds (FAILURE-MODES-g16g-25g83.md G5, G13): 16384 pixels a side, as G15C's
+ * translator and Mesa; a tile buffer of at most 32 KiB per utile (sample size x utile area x samples),
+ * what J715 advertises (no TILE_BUFFER_48K, so Mesa's MAX_BYTES_PER_TILE). */
+#define G16_MAX_SIDE 16384u
+#define G16_MAX_TILE_BUFFER 32768u
+
 /* One drm_asahi_cmd_render: Mesa's 320-byte prefix (agx16_cmd_render), and nothing set after it
  * (prior_vdm/prior_cdm, ray query, the G18 suffix: agx16 runs none of them, up to 528 bytes);
- * geometry agx16 handles (one layer, 1/2/4 samples, 16/32 utiles); the VDM stream, the
- * background/end-of-tile programs and the ISP arrays mapped. A refusal clears and fills
- * `refusal` (NULL: none kept). */
+ * geometry agx16 handles (up to the session's layers (G6), 1/2/4 samples, 16/32 utiles) within
+ * J715's bounds; the VDM stream, the background/end-of-tile programs and the ISP arrays mapped, a
+ * layered depth or stencil buffer at its last layer too. A refusal clears and fills `refusal`
+ * (NULL: none kept). */
 static int validate_render(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
                            const void *payload, size_t bytes, uint32_t n_vertex,
                            uint32_t n_fragment, struct agx16_cmd_render *out,
@@ -328,10 +356,19 @@ static int validate_render(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper
             return render_refused(j, refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
                                   AGXW_G17_TRANSLATE_STEP_PARSE, AGXW_G17_TRANSLATE_PAYLOAD_TAIL,
                                   &cmd);
-    if (agx16_render_check(&cmd, n_vertex, n_fragment) != 0)
+    const uint32_t max_layers = g16_max_layers(j);
+    if (agx16_render_check_layers(&cmd, n_vertex, n_fragment, max_layers) != 0)
         return render_refused(j, refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
                               AGXW_G17_TRANSLATE_STEP_COMMAND,
-                              render_geometry_status(&cmd, n_vertex, n_fragment), &cmd);
+                              render_geometry_status(&cmd, n_vertex, n_fragment, max_layers), &cmd);
+    if (cmd.width_px > G16_MAX_SIDE || cmd.height_px > G16_MAX_SIDE)
+        return render_refused(j, refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
+                              AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_DIMENSIONS, &cmd);
+    if ((uint64_t)cmd.sample_size_B * cmd.utile_width_px * cmd.utile_height_px * cmd.samples >
+        G16_MAX_TILE_BUFFER)
+        return render_refused(j, refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
+                              AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_TILEBUFFER_SIZE,
+                              &cmd);
     if ((cmd.vdm_ctrl_stream_base & 3u) != 0u)
         return render_refused(j, refusal, AGXW_G17_JOB_ERR_TRANSLATE,
                               AGXW_G17_TRANSLATE_STEP_COMMAND,
@@ -355,6 +392,14 @@ static int validate_render(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper
         return render_refused(j, refusal, AGXW_G17_JOB_ERR_TRANSLATE,
                               AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_RANGE,
                               &cmd);
+    {
+        const uint64_t zl = last_layer(cmd.depth.base, cmd.depth.stride, cmd.layers);
+        const uint64_t sl = last_layer(cmd.stencil.base, cmd.stencil.stride, cmd.layers);
+        if ((zl != 0u && !render_covers(&sp, zl, 4u, 1)) || (sl != 0u && !render_covers(&sp, sl, 4u, 1)))
+            return render_refused(j, refusal, AGXW_G17_JOB_ERR_TRANSLATE,
+                                  AGXW_G17_TRANSLATE_STEP_COMMAND, AGXW_G17_TRANSLATE_ADDRESS_RANGE,
+                                  &cmd);
+    }
     if (out != NULL)
         *out = cmd;
     return 0;
@@ -362,39 +407,68 @@ static int validate_render(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper
 
 /* ---- The census: agx16's client-aperture objects ------------------------------------------ */
 
-/* Every session object with a client GVA in agx16's client aperture, cut into records of at
- * most 4 MiB at the same VA, physical address and CPU view. The work images, queues, rings,
- * stamps and notifiers have no client GVA: the firmware reaches them through context 0. */
+/* One session object with a client GVA in agx16's client aperture, cut into records of at most
+ * 4 MiB at the same VA, physical address and CPU view, at the census's end. */
+static int census_add(struct agxw_g16_job_state *gs, const struct agx16_obj *o)
+{
+    if (o->bytes == 0u || o->client < G16_DRIVER_LO || o->client >= G16_DRIVER_HI)
+        return 0;
+    if ((o->client & (G16_PAGE - 1u)) != 0u || (o->pa & (G16_PAGE - 1u)) != 0u ||
+        o->cpu == NULL || o->client + o->bytes > G16_DRIVER_HI)
+        return AGXW_G17_JOB_ERR_MAPPING;
+    const uint64_t total = (o->bytes + G16_PAGE - 1u) & ~(G16_PAGE - 1u);
+    for (uint64_t off = 0u; off < total; off += (uint64_t)G16_RECORD_PAGES * G16_PAGE)
+    {
+        uint64_t chunk = total - off;
+        if (chunk > (uint64_t)G16_RECORD_PAGES * G16_PAGE)
+            chunk = (uint64_t)G16_RECORD_PAGES * G16_PAGE;
+        if (gs->object_count >= G16_MAX_OBJECTS)
+            return AGXW_G17_JOB_ERR_MAPPING;
+        struct agxw_g17_job_object *r = &gs->objects[gs->object_count++];
+        memset(r, 0, sizeof(*r));
+        r->va = o->client + off;
+        r->bytes = chunk;
+        r->flags = AGXW_G17_BUNDLE_RW;
+        r->memory.cpu = o->cpu + off;
+        r->memory.physical = o->pa + off;
+        r->memory.bytes = chunk;
+    }
+    return 0;
+}
+
+/* G6: the render chunks agx16 added since the census last looked (agx16_session_render_room), at its
+ * end in agx16's order, so every record before them keeps its place (the KMD's prefix check). The
+ * records they get stay unmapped (mapped 0) until map_census_new maps them. */
+static int census_grow(struct agxw_g16_job_state *gs)
+{
+    const struct agx16_session *s = gs->s;
+    while (gs->census_chunks < s->room.chunks)
+    {
+        const int st = census_add(gs, &s->room.chunk[gs->census_chunks]);
+        if (st != 0)
+            return st;
+        gs->census_chunks++;
+    }
+    return 0;
+}
+
+/* Every session object with a client GVA in agx16's client aperture, then agx16's render chunks
+ * (G6). The work images, queues, rings, stamps and notifiers have no client GVA: the firmware
+ * reaches them through context 0. */
 static int build_census(struct agxw_g16_job_state *gs)
 {
     const struct agx16_session *s = gs->s;
     gs->object_count = 0u;
+    gs->census_chunks = 0u;
     for (int i = 0; i < G_COUNT; i++)
     {
-        const struct agx16_obj *o = &s->g[i];
-        if (o->bytes == 0u || o->client < G16_DRIVER_LO || o->client >= G16_DRIVER_HI)
-            continue;
-        if ((o->client & (G16_PAGE - 1u)) != 0u || (o->pa & (G16_PAGE - 1u)) != 0u ||
-            o->cpu == NULL || o->client + o->bytes > G16_DRIVER_HI)
-            return AGXW_G17_JOB_ERR_MAPPING;
-        const uint64_t total = (o->bytes + G16_PAGE - 1u) & ~(G16_PAGE - 1u);
-        for (uint64_t off = 0u; off < total; off += (uint64_t)G16_RECORD_PAGES * G16_PAGE)
-        {
-            uint64_t chunk = total - off;
-            if (chunk > (uint64_t)G16_RECORD_PAGES * G16_PAGE)
-                chunk = (uint64_t)G16_RECORD_PAGES * G16_PAGE;
-            if (gs->object_count >= G16_MAX_OBJECTS)
-                return AGXW_G17_JOB_ERR_MAPPING;
-            struct agxw_g17_job_object *r = &gs->objects[gs->object_count++];
-            memset(r, 0, sizeof(*r));
-            r->va = o->client + off;
-            r->bytes = chunk;
-            r->flags = AGXW_G17_BUNDLE_RW;
-            r->memory.cpu = o->cpu + off;
-            r->memory.physical = o->pa + off;
-            r->memory.bytes = chunk;
-        }
+        const int st = census_add(gs, &s->g[i]);
+        if (st != 0)
+            return st;
     }
+    const int st = census_grow(gs);
+    if (st != 0)
+        return st;
     return gs->object_count != 0u ? 0 : AGXW_G17_JOB_ERR_MAPPING;
 }
 
@@ -454,6 +528,35 @@ static int map_census(struct agxw_g17_job *j, struct agxw_g16_job_state *gs,
         j->trace.user_mappings++;
     }
     return 0;
+}
+
+/* G6: the records census_grow added (mapped 0) into the job's VM, then that ASID's TLB, as the open
+ * does for the whole census (identical leaves already there are adopted). Returns the number mapped, or
+ * a MAPPING code with the record's VA in handoff_detail (the records after it stay unmapped, for the
+ * next call). */
+static int map_census_new(struct agxw_g17_job *j, struct agxw_g16_job_state *gs)
+{
+    int n = 0;
+    for (uint32_t i = 0; i < gs->object_count; i++)
+    {
+        if (gs->objects[i].mapped)
+            continue;
+        const int st = map_record(j, j->vm, &gs->objects[i], 1);
+        if (st != 0)
+        {
+            j->handoff_detail = gs->objects[i].va;
+            return st;
+        }
+        gs->objects[i].mapped = 1u;
+        j->trace.user_mappings++;
+        n++;
+    }
+    if (n != 0)
+    {
+        g16_barrier(j->boot);
+        agxw_g17_boot_invalidate_asid(j->boot, j->context);
+    }
+    return n;
 }
 
 /* ---- Open ------------------------------------------------------------------------------- */
@@ -570,6 +673,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
     st = build_census(gs);
     if (st == 0)
         st = map_census(j, gs, j->vm, 1);
+    j->retired_target_count = gs->census_chunks; /* G6: the render chunks an earlier job grew */
     if (st != 0)
     {
         j->trace.failed_stage = (uint32_t)AGXW_G17_JOB_STAGE_JOB_GRAPH;
@@ -598,9 +702,56 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
 
 /* ---- Render (phase C) ------------------------------------------------------------------- */
 
+/* G6: room in pass slot 0 for the render before its post, with nothing in flight (the KMD publishes
+ * one job at a time on J715): agx16_session_render_room grows the TPC and tilemap in 4 MiB chunks to
+ * what the geometry uses and the PB towards Asahi's minimum, within the caps the J715 start sets. The
+ * chunks join the census at its end and are mapped in this VM before this returns, also the ones a
+ * failed attempt left; on success retired_target_count says how many there are, the KMD's signal to
+ * collect the census again and verify the new records (agxw_agx3_job.h, the prepare contract) before
+ * the submit, and to map them into every other VM at its next hand-off. Refusals fill the record:
+ * agx16's -83 (past a cap) as the post's own; -120/-121 (no RAM, a chunk unmapped) as ALLOCATION or
+ * MAPPING with agx16's code; nothing reaches the firmware here (FAILURE-MODES-g16g-25g83.md G4, G6,
+ * G12, G14, G15, G17). */
+static int make_room(struct agxw_g17_job *job, struct agxw_g16_job_state *gs,
+                     const struct agx16_cmd_render *cmd)
+{
+    unsigned added = 0u;
+    const int rc = agx16_session_render_room(gs->s, cmd, &added);
+    int st = census_grow(gs);
+    if (st == 0)
+        st = map_census_new(job, gs);
+    if (st < 0)
+        return refuse(gs, st);
+    switch (rc)
+    {
+    case 0:
+        job->retired_target_count = gs->census_chunks;
+        return 0;
+    case -88:
+        return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
+    case -82:
+    case -83:
+        return refuse(gs, render_refused(job, &job->refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
+                                         AGXW_G17_TRANSLATE_STEP_COMMAND,
+                                         rc == -83 ? -83
+                                                   : render_geometry_status(cmd, 0u, 0u,
+                                                                            g16_max_layers(job)),
+                                         cmd));
+    case -120:
+    case -121:
+        return refuse(gs, render_refused(job, &job->refusal,
+                                         rc == -120 ? AGXW_G17_JOB_ERR_ALLOCATION
+                                                    : AGXW_G17_JOB_ERR_MAPPING,
+                                         AGXW_G17_TRANSLATE_STEP_COMMAND, rc, cmd));
+    default:
+        return refuse(gs, AGXW_G17_JOB_ERR_STATE); /* -80: no render objects */
+    }
+}
+
 int agxw_g16_job_prepare_graphics(struct agxw_g17_job *job, const void *command, size_t bytes)
 {
     struct agxw_g16_job_state *gs = g16_state(job);
+    struct agx16_cmd_render cmd;
     if (job != NULL)
         memset(&job->refusal, 0, sizeof(job->refusal));
     if (!g16_live(job) || !gs->s->render)
@@ -608,9 +759,20 @@ int agxw_g16_job_prepare_graphics(struct agxw_g17_job *job, const void *command,
     if (gs->inflight_kind != 0u || job->inflight_generation != 0u)
         return refuse(gs, AGXW_G17_JOB_ERR_BUSY);
     if (command == NULL)
-        return gs->have_render && !job->needs_command ? 0 : refuse(gs, AGXW_G17_JOB_ERR_STATE);
-    return refuse(gs, validate_render(job, job->vm, command, bytes, gs->att_count[0],
-                                      gs->att_count[1], NULL, &job->refusal));
+    {
+        /* the open's command, which the KMD replays */
+        if (!gs->have_render || job->needs_command)
+            return refuse(gs, AGXW_G17_JOB_ERR_STATE);
+        cmd = gs->last_render;
+    }
+    else
+    {
+        const int st = validate_render(job, job->vm, command, bytes, gs->att_count[0],
+                                       gs->att_count[1], &cmd, &job->refusal);
+        if (st != 0)
+            return refuse(gs, st);
+    }
+    return make_room(job, gs, &cmd);
 }
 
 int agxw_g16_job_check_command(struct agxw_g17_job *job, const void *command, size_t command_bytes,
@@ -663,10 +825,12 @@ int agxw_g16_job_submit(struct agxw_g17_job *job, const void *command, size_t co
         if (!gs->have_render || job->needs_command)
             return refuse(gs, AGXW_G17_JOB_ERR_STATE);
         cmd = gs->last_render;
-        if (agx16_render_check(&cmd, nv, nf) != 0)
+        const uint32_t max_layers = g16_max_layers(job);
+        if (agx16_render_check_layers(&cmd, nv, nf, max_layers) != 0)
             return refuse(gs, render_refused(job, &job->refusal, AGXW_G17_JOB_ERR_UNSUPPORTED,
                                              AGXW_G17_TRANSLATE_STEP_COMMAND,
-                                             render_geometry_status(&cmd, nv, nf), &cmd));
+                                             render_geometry_status(&cmd, nv, nf, max_layers),
+                                             &cmd));
     }
     else
     {

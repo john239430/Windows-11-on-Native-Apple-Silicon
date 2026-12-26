@@ -7823,8 +7823,10 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
         NTSTATUS status = AgxwPrimaryWritesValidateLocked(St->Adapter, PrimaryWrites, TRUE);
         if (!NT_SUCCESS(status)) return status;
     }
-    /* J715 keeps the prepare it ran before G4 (session 184's render path): its submit checks again,
-     * and the census never grows. */
+    /* J715 keeps the prepare it ran before G4 (session 184's render path) before every render: its
+     * submit checks again. Since G6 that prepare may grow agx16's render spans: the new census
+     * records come at the end, already mapped in this VM, and retired_target_count moves, so the
+     * refresh below verifies them and every other VM maps them at its next hand-off. */
     if (!compute && !(AgxwG17rIsV27Recoverable(St->Boot) && St->Boot->config.g16 == NULL &&
                       Vm->Job->graphics_ready))
     {
