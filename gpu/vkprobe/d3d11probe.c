@@ -48,6 +48,17 @@
  * `--system-hardware` or `--control-warp`; omitting both runs compute followed
  * by graphics, preserving the original cross-pipe stress case.
  *
+ * `--adapter NAME` (description contains NAME, ASCII case-insensitive) and
+ * `--luid HIGH:LOW` (hex, as vkprobe prints it) choose the DXGI adapter
+ * instead of the mode's own rule (first adapter; with --system-hardware an
+ * Apple adapter by vendor 0x10005 or an "Apple M2" description). On the
+ * MacBook Air M4 `--system-hardware --adapter AppleAgxWddm` picks Glass's
+ * render-only adapter, not agx16kmd's ("Apple M4 Metal Graphics"). Exit 6
+ * when nothing matches. Outside --control-warp, after device creation (or its
+ * failure) one "identity:" line (d3dident.h) names the adapter's LUID,
+ * description, kernel driver and the DX11 user-mode driver the runtime
+ * loaded, then a "modules:" line.
+ *
  * SPDX-License-Identifier: MIT
  */
 #define WIN32_LEAN_AND_MEAN
@@ -61,6 +72,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "d3dident.h"
 
 #define NUM_ELEMS 64
 #define RT_DIM    64
@@ -206,6 +219,7 @@ static int g_run_graphics;
 static int g_create_only;
 static int g_setup_only;
 static DWORD g_inter_rung_delay_ms;
+static struct d3dident_pick g_pick;
 
 static int parse_delay_ms(const char *text, DWORD *out)
 {
@@ -228,6 +242,12 @@ static int parse_mode(int argc, char **argv)
     int arg;
 
     for (arg = 1; arg < argc; arg++) {
+        int took = d3dident_take_arg(argc, argv, &arg, &g_pick);
+
+        if (took < 0)
+            return 0;
+        if (took)
+            continue;
         if (!strcmp(argv[arg], "--control-warp")) {
             g_control = 1;
         } else if (!strcmp(argv[arg], "--system-hardware")) {
@@ -290,6 +310,11 @@ static int parse_mode(int argc, char **argv)
         return 0;
     }
 
+    if (g_control && d3dident_any(&g_pick)) {
+        printf("FAIL --adapter/--luid choose a hardware adapter; --control-warp uses WARP\n");
+        return 0;
+    }
+
     g_run_compute = !graphics_only;
     g_run_graphics = !compute_only;
     if (g_create_only) {
@@ -306,7 +331,7 @@ int main(int argc, char **argv)
     PFN_D3D11_CREATE_DEVICE pD3D11CreateDevice;
     IDXGIFactory1 *factory = NULL;
     IDXGIAdapter1 *adapter = NULL;
-    DXGI_ADAPTER_DESC1 ad;
+    DXGI_ADAPTER_DESC1 ad, chosen;
     ID3D11Device *dev = NULL;
     ID3D11DeviceContext *ctx = NULL;
     IUnknown *interop = NULL;
@@ -382,6 +407,9 @@ int main(int argc, char **argv)
     report_module("d3dcompiler_47.dll");
 
     /* ---- rung 2: enumerate adapters through DXVK's DXGI ---- */
+    memset(&chosen, 0, sizeof chosen);
+    if (!g_control)
+        d3dident_print_pick(&g_pick);
     hr = pCreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
     if (FAILED(hr)) return fail_hr("CreateDXGIFactory1", hr);
 
@@ -397,20 +425,27 @@ int main(int argc, char **argv)
                i, ad.Description, (unsigned)ad.VendorId, (unsigned)ad.DeviceId,
                (unsigned long long)(ad.DedicatedVideoMemory >> 20),
                (unsigned)ad.Flags);
-        select = g_system_hardware
+        select = d3dident_any(&g_pick)
+            ? d3dident_matches(&g_pick, &ad)
+            : (g_system_hardware
             ? ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
                (ad.VendorId == 0x10005 ||
                 wcsstr(ad.Description, L"Apple M2") != NULL))
-            : (i == 0);
+            : (i == 0));
         if (select && adapter == NULL) {
             adapter = candidate;
-            if (!g_system_hardware)
+            chosen = ad;
+            if (!g_system_hardware && !d3dident_any(&g_pick))
                 break;
         } else {
             IDXGIAdapter1_Release(candidate);
         }
     }
     if (!adapter) {
+        if (d3dident_any(&g_pick)) {
+            printf("FAIL no DXGI adapter matches the choice\n");
+            return 6;
+        }
         printf(g_system_hardware
                ? "FAIL no Apple AGX WDDM DXGI adapter\n"
                : "FAIL no DXGI adapter\n");
@@ -440,6 +475,10 @@ int main(int argc, char **argv)
             hr = pD3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN,
                                     NULL, 0, want, 4, D3D11_SDK_VERSION,
                                     &dev, &got, &ctx);
+    }
+    if (!g_control) {
+        d3dident_print(&chosen, D3DIDENT_UMD_DX11);
+        d3dident_print_modules();
     }
     if (FAILED(hr)) {
         report_module("AuroraD3D11Triton.dll");
