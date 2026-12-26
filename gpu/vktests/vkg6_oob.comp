@@ -1,0 +1,25 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// vkg6 --test oob: reads past what is mapped. o[0..16): a mapped buffer through its address (control);
+// o[16..32): four unmapped addresses (4 x uvec4 each) through buffer_reference, no robustness applies;
+// o[32..48): the small descriptor buffer in bounds (control); o[48..64): the same buffer past its range
+// (robustBufferAccess2: zeros).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 16) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Words { uvec4 v[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Small { uvec4 s[]; } small;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uvec4 o[]; } outb;
+layout(push_constant) uniform PC {
+    uint64_t in_addr;
+    uint64_t oob_addr[4];
+    uint robust_index[4];
+} pc;
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    outb.o[t] = Words(pc.in_addr).v[t];
+    outb.o[16u + t] = Words(pc.oob_addr[t & 3u]).v[t >> 2u];
+    outb.o[32u + t] = small.s[t];
+    outb.o[48u + t] = small.s[pc.robust_index[t & 3u] + (t >> 2u)];
+}

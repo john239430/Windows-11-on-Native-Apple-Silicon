@@ -9,6 +9,7 @@ answer *"does it compute, and does it rasterise?"*
 | `vkcube-{arm64,x64}.exe` | Windowed Win32 surface + swapchain + spinning cube. `--offscreen` renders without a swapchain and prints an ASCII picture of the cube; `--probe-surface` reports what WSI advertises. |
 | `vkladder-{arm64,x64}.exe` | Compute readback ladder, one rung per run (`--step const|copybuf|copyimg|img2buf`), one dispatch per submit; PASS / WRONG / REFUSED / TIMEOUT per rung. |
 | `wtrun-{arm64,x64}.exe` | Runs one program with its stdout/stderr on write-through files and reports its exit code as one JSON line; `--kill-after-ms` for the hard-kill test. |
+| `vkg6-{arm64,x64}.exe` | Headless, step G6 of the M4 plan (session 191): a 6-layer cube map and a 2048-layer array in one layered pass, scenes that grow the parameter buffer, firmware timestamps against the CPU's span of each submit, out-of-bounds reads. Every picture is checked against an exact CPU reference; see below. |
 
 `--offscreen` is the one to reach for first after compute: it answers "does the
 Apple GPU rasterise correctly?" over SSH, which the windowed path cannot,
@@ -151,3 +152,33 @@ with `FAIL:` in either redirected stream also fails that case even if a stale
 probe returns zero or faults later during cleanup. The offscreen batch repeats
 the draw with culling disabled, so a clear-only image can be separated from a
 front-face/cull convention error without weakening the primary oracle.
+
+## `vkg6`: render coverage, timestamps and out-of-bounds reads (step G6)
+
+`vkg6 --test cube|array|pb|ts|oob` (all options are in the comment at the top of `vkg6.c`). The render tests draw
+axis-aligned rectangles with integer pixel edges, flat RGBA8 colours and distinct constant depths (LESS against
+1.0) at power-of-two sizes: every vertex is exact after the viewport transform and no pixel centre lies on an
+edge, so the expected picture is exact on any conformant rasteriser. vkg6 computes it on the CPU
+(`vkg6_scene.h`), compares colour and depth word for word (`EXPECT ... wrong=N`) and prints both pictures'
+SHA-256 (`IMAGE ...`, `EXPECTED ...`), so a run on another driver can be compared byte for byte.
+
+- `cube`: a CUBE_COMPATIBLE 6-layer image with a depth buffer, one layered pass (gl_Layer from the vertex shader,
+  `shaderOutputLayer`), or with `--per-layer N` one one-layer pass per face, N passes per submit (no layered
+  rendering needed: the form another driver can draw).
+- `array`: `--layers` (2048) layers of `--size` (32) pixels, colour only, layered or `--per-layer N`.
+- `pb`: one `--size` (4096) target of `--rects` rectangles with depth, in one pass, or with `--split T` in T x T
+  passes of size/T whose viewports are offset (each pass stays small) and stitched; `--heavy` makes every
+  rectangle cover at least 3/4 of the target, so the tiler's lists outgrow the parameter buffer.
+- `ts`: a compute kernel calibrated to about 150 ms per submit and a small render, timestamps around both, for
+  `--seconds`; the queries must be present, in order, monotonic across submits, every GPU span within its CPU span
+  and the median GPU/CPU ratio in 0.95..1.002. With `VK_KHR_calibrated_timestamps` the queries are also placed
+  against the device time (information).
+- `oob`: `buffer_reference` reads of four unmapped addresses in the low 2^36 Mesa keeps for robustness, and
+  `robustBufferAccess2` reads past a 256-byte buffer: all zeros; then the same dispatch with every address mapped
+  (the device still works).
+
+`--icd PATH --icd-sha256 HEX` pins the Vulkan driver as `vkcube` does; the `identity` line is `vkprobe`'s, for the
+device used. `make g6-check VULKAN_INCLUDE=...` checks `vkmini_g6.h` (the extra ABI vkg6 needs, kept out of
+`vkmini.h`) against a real `vulkan_core.h` member by member, and runs `vkg6_scene_check`: every scene session 191
+draws, the expected picture against the painter's algorithm and against a rasteriser that draws what the vertex
+shader emits (top-left rule, fp32 viewport transform, whole and split).
