@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "agxw_agx3_boot.h"
+#include "agxw_g15_boot.h"
 #include "agxw_g16_boot.h"
 
 #define HANDOFF_LOCK_AP 0x10u
@@ -116,9 +117,19 @@ int agxw_g16_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
 
 int agxw_g16_boot_poll(struct agxw_g17_boot *b)
 {
+    int status;
+
     if (b == NULL || !b->running || b->faulted)
         return AGXW_G17_BOOT_ERR_STATE;
-    return b->config.g16->poll(b);
+    if ((status = b->config.g16->poll(b)) != 0)
+        return status;
+    /* A halt the firmware waits on is reported until agxw_g16_boot_recover answers it (G15C's
+     * poll): with nothing in flight the KMD's idle poll recovers it before the next command. */
+    if (agxw_g16_boot_halted(b)) {
+        b->recovery.pending = 1u;
+        return AGXW_G17_BOOT_ERR_REPORT;
+    }
+    return 0;
 }
 
 /* ---- TTBAT under the PPL handoff lock ------------------------------------------------- */
@@ -348,4 +359,151 @@ void agxw_g16_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
     /* The G17 slot/queue register list is not established for G16G: only the
      * ASC and power words are read. */
     out->flags = AGXW_G17_STOPPED_QUEUE_SKIPPED;
+}
+
+/* ---- same-boot recovery (G4) ------------------------------------------------------------------
+ *
+ * The firmware's handshake as agxw_g15_boot_recover answers it on G15C (26B123), at the 25G83
+ * offsets the agx16 session reads (FirmwareData +0x4fb0, generation +0x4fa0): phase 1 the firmware
+ * halted; the host captures and answers 2; the firmware aborts the work and writes 3, the generation
+ * unchanged; the host writes 0. The agx16 calls go through the backend's hooks (this file stays
+ * agx16-free); the records are the boot's: b->recovery (AgxwG17Recovery), one AgxwG17RecoveryLog
+ * event per halt, and AgxwG15RecoverDiag's boot counters. Built and host-tested; untested on the Air
+ * (session 189). */
+
+uint32_t agxw_g16_boot_phase(struct agxw_g17_boot *b)
+{
+    if (b == NULL || b->config.g16 == NULL || b->config.g16->phase == NULL)
+        return 0u;
+    return b->config.g16->phase(b);
+}
+
+int agxw_g16_boot_halted(struct agxw_g17_boot *b)
+{
+    const uint32_t phase = agxw_g16_boot_phase(b);
+    return phase == 1u || phase == 3u;
+}
+
+struct agxw_g15_recover_diag *agxw_g16_boot_recover_diag(struct agxw_g17_boot *b)
+{
+    struct agxw_g15_recover_diag *d;
+    if (b == NULL || b->config.g16 == NULL || b->config.g16->recover_diag == NULL)
+        return NULL;
+    if ((d = b->config.g16->recover_diag(b)) == NULL)
+        return NULL;
+    if (d->magic != AGXW_G15_RECOVER_DIAG_MAGIC) {
+        memset(d, 0, sizeof(*d));
+        d->magic = AGXW_G15_RECOVER_DIAG_MAGIC;
+        d->version = AGXW_G15_RECOVER_DIAG_VERSION;
+        d->size = (uint32_t)sizeof(*d);
+    }
+    return d;
+}
+
+uint64_t agxw_g16_boot_fault_va(const struct agxw_g17_boot *b)
+{
+    const struct agxw_g17_recovery_event *e;
+    if (b == NULL || b->config.g16 == NULL)
+        return 0u;
+    e = agxw_g17_boot_recovery_event((struct agxw_g17_boot *)b);
+    if (e == NULL || e->kind != AGXW_G17_RECOVERY_EVENT_HALT || (e->fault_info & 1u) == 0u)
+        return 0u;
+    return e->fault_address << 6;
+}
+
+/* One AgxwG17RecoveryLog event for a halt the host saw (answered, or given up on). The fault banks
+ * are agx16's capture at phase 1 (no register is read here); halt.reason names the agx16 job kind,
+ * slots_walked the banks read, slot_word the first faulting bank, slot_mask the faulting banks,
+ * detail the snapshot's first entry; blamed is the snapshot entry naming the job, if any. */
+static void log_halt(struct agxw_g17_boot *b, const struct agxw_g16_halt *h, int status)
+{
+    struct agxw_g17_recovery_log *log = &b->recovery_log;
+    struct agxw_g17_recovery_event *e;
+
+    log->magic = AGXW_G17_RECOVERY_LOG_MAGIC;
+    log->version = AGXW_G17_RECOVERY_LOG_VERSION;
+    log->size = (uint32_t)sizeof(*log);
+    log->count++;
+    e = agxw_g17_boot_recovery_event(b);
+    if (e == NULL)
+        return;
+    memset(e, 0, sizeof(*e));
+    e->ordinal = log->count;
+    e->kind = AGXW_G17_RECOVERY_EVENT_HALT;
+    e->blamed = h->snapshot_match >= 0 ? (uint32_t)h->snapshot_match : AGXW_G17_RECOVERY_UNKNOWN;
+    e->counter = ticks(b);
+    e->generation = h->generation;
+    e->fault_info = h->fault_status;
+    e->fault_address = h->fault_address;
+    e->halt.reason = h->job_kind;
+    e->halt.slots_walked = h->banks_read;
+    e->halt.slot_word = h->fault_bank;
+    e->halt.detail = h->snapshot0;
+    e->halt.slot_mask = h->bank_mask;
+    e->status = status;
+    e->halt_us = h->halt_us;
+    e->reset_us = h->ack_us;
+    e->draws = h->job_kind == 2u ? 1u : 0u;
+    e->computes = h->job_kind == 1u ? 1u : 0u;
+    e->newest[0] = h->job_kind == 2u ? h->job_n : 0u;
+    e->newest[1] = h->job_kind == 1u ? h->job_n : 0u;
+}
+
+int agxw_g16_boot_recover(struct agxw_g17_boot *b, int has_inflight, void (*on_phase1)(void *ctx),
+                          void *ctx)
+{
+    struct agxw_g15_recover_diag *d;
+    struct agxw_g17_recovery *r;
+    struct agxw_g16_halt h;
+    int status;
+
+    if (b == NULL || b->config.g16 == NULL || b->config.g16->handshake == NULL || !b->running ||
+        b->faulted || b->powered_off)
+        return AGXW_G17_BOOT_ERR_STATE;
+    r = &b->recovery;
+    d = agxw_g16_boot_recover_diag(b);
+    memset(&h, 0, sizeof(h));
+    h.fault_bank = 0xffffffffu;
+    h.snapshot_match = -1;
+    r->answering = 1u;
+    (void)b->config.g16->handshake(b, has_inflight, on_phase1, ctx, &h);
+    r->answering = 0u;
+    r->phase_first = h.phase_first;
+    r->phase_last = h.phase_last;
+    if (d != NULL) {
+        d->error_events = h.fault_events;
+        d->last_error_word0 = h.last_fault_event0;
+    }
+    if (h.status == 1) {
+        /* nothing in flight and phase 0 for 50 ms: a trailing report on an idle GPU, no halt */
+        r->pending = 0u;
+        if (d != NULL)
+            d->boot_recoveries_ok++;
+        return AGXW_G17_BOOT_OK;
+    }
+    if (h.status == 0) {
+        r->pending = 0u;
+        r->halts++;
+        r->completed++;
+        r->last_error = 0;
+        r->generation = h.generation;
+        r->halt_us = h.halt_us;
+        r->reset_us = h.ack_us;
+        log_halt(b, &h, 0);
+        if (d != NULL)
+            d->boot_recoveries_ok++;
+        return AGXW_G17_BOOT_OK;
+    }
+    /* A loss: agx16 published S1 and no longer drives the session; the caller fails stop. */
+    status = h.status == -93 ? AGXW_G17_BOOT_ERR_TIMEOUT
+             : h.status == -30 ? AGXW_G17_BOOT_ERR_CRASHED
+                               : AGXW_G17_BOOT_ERR_PROTOCOL;
+    r->pending = 1u; /* still halted, as far as the host knows */
+    r->failed++;
+    r->last_error = h.status;
+    if (h.answered)
+        log_halt(b, &h, h.status);
+    if (d != NULL)
+        d->boot_recoveries_failed++;
+    return status;
 }

@@ -4,6 +4,7 @@
  * core's asynchronous job calls. See agxw_g16_job.h.
  */
 #include "agxw_g16_job.h"
+#include "agxw_g15_boot.h"
 #include "agxw_g16_boot.h"
 #include "agxw_kernel_uat.h"
 #include "agx16_session.h"
@@ -52,6 +53,11 @@ struct agxw_g16_job_state
     /* the next submit's attachment lists (agxw_g16_job_set_attachments), used once */
     struct agx16_attachment att[3][16]; /* vertex, fragment, compute */
     uint32_t att_count[3];
+    /* same-boot recovery (G4): the job in flight halted for recovery (agx16 said AGX16_HALTED) and
+     * waits for agxw_g16_job_recover or agxw_g16_job_fail_stop; phase-1 answers this job saw */
+    uint32_t halted;
+    uint32_t phase1_answers;
+    uint32_t recoveries;
 };
 
 static struct agxw_g16_job_state *g16_state(const struct agxw_g17_job *j)
@@ -857,7 +863,7 @@ int agxw_g16_job_needs_settle(const struct agxw_g17_job *job)
     const struct agxw_g16_job_state *gs = g16_state(job);
     const struct agx16_obj *fw, *user;
 
-    if (!g16_live(job) || gs->inflight_kind == 0u || job->inflight_generation == 0u)
+    if (!g16_live(job) || gs->inflight_kind == 0u || job->inflight_generation == 0u || gs->halted)
         return 0;
     const struct agx16_session *s = gs->s;
     if (s->job.kind != gs->inflight_kind || s->job.first)
@@ -992,10 +998,32 @@ int agxw_g16_job_service(struct agxw_g17_job *job, uint64_t *tag)
     job->inflight_polls++;
     if (kind == AGX16_JOB_COMPUTE)
         job->compute_polls++;
+    if (agx16_session_busy(gs->s) == 0u)
+    {
+        /* agx16 dropped the job without a retirement: a recovery that failed (agx16 published S1
+         * and is no longer ready). A loss, whether or not the KMD fails stop itself. */
+        gs->inflight_kind = 0u;
+        gs->halted = 0u;
+        job_fault(job, kind == AGX16_JOB_COMPUTE ? AGXW_G17_JOB_STAGE_COMPUTE_POLL
+                                                 : AGXW_G17_JOB_STAGE_DRAW_POLL,
+                  AGXW_G17_JOB_ERR_FIRMWARE, ((uint64_t)gs->inflight_generation << 32) | 0x5eu);
+        return AGXW_G17_JOB_ERR_FIRMWARE;
+    }
     memset(&res, 0, sizeof(res));
     const int rc = agx16_session_poll(gs->s, &res);
     if (rc == 0)
         return AGXW_G17_JOB_SERVICE_PENDING;
+    if (rc == AGX16_HALTED)
+    {
+        /* R1 with recovery (G4): the firmware halted for recovery (FirmwareData phase 1) and waits
+         * for the host. No loss yet: the job stays in flight and the boot unfaulted, so the KMD
+         * recovers in place (agxw_g17_job_recover -> agxw_g16_job_recover) or fails stop
+         * (agxw_g16_job_fail_stop), as G15C's service leaves it for AgxwG17rRecoverG15FaultLocked. */
+        gs->halted = 1u;
+        job->trace.stage = (uint32_t)(kind == AGX16_JOB_COMPUTE ? AGXW_G17_JOB_STAGE_COMPUTE_POLL
+                                                                : AGXW_G17_JOB_STAGE_DRAW_POLL);
+        return AGXW_G17_JOB_ERR_FIRMWARE;
+    }
     if (rc < 0)
     {
         const int status = (rc == -64 || rc == -86) ? AGXW_G17_JOB_ERR_TIMEOUT
@@ -1148,4 +1176,296 @@ void agxw_g16_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
     if (s != NULL)
         out->expected_stamp = s->job.target;
     out->signalled = job->boot != NULL ? job->boot->signalled[0] : 0u;
+}
+
+/* ---- Same-boot recovery (G4) -------------------------------------------------------------------
+ *
+ * Modelled on agxw_g15_job_recover (agxw_g15_job.c) with agx16's 25G83 steps
+ * (agx16_session_recover_handshake / _quiet / _resync). FAILURE-MODES-g16g-25g83.md R1. */
+
+_Static_assert(AGXW_G16_JOB_RECOVER_MAX_HALTS == AGX16_RECOVER_MAX_HALTS &&
+                   AGXW_G16_JOB_RECOVER_TOTAL_US == AGX16_RECOVER_TOTAL_US &&
+                   AGXW_G16_JOB_RECOVER_WINDOW_US == AGX16_RECOVER_WINDOW_US &&
+                   AGXW_G16_JOB_RECOVER_IDLE_US == AGX16_RECOVER_IDLE_US,
+               "the job layer's recovery budgets are agx16's");
+
+/* The backend's handshake hook: one answer on the session, agx16's record in the boot's terms. */
+int agxw_g16_job_backend_handshake(struct agxw_g17_boot *b, int has_inflight,
+                                   void (*on_phase1)(void *ctx), void *ctx,
+                                   struct agxw_g16_halt *out)
+{
+    struct agx16_session *s = g16_session(b);
+    if (out == NULL)
+        return -90;
+    memset(out, 0, sizeof(*out));
+    out->fault_bank = 0xffffffffu;
+    out->snapshot_match = -1;
+    if (s == NULL)
+        return out->status = -90;
+    const uint32_t next = s->rec_next;
+    /* a job of agx16's in flight counts as the caller's too: the idle path never ends a real one */
+    const int rc = agx16_session_recover_handshake(s, has_inflight != 0 || agx16_session_busy(s) != 0,
+                                                   on_phase1, ctx);
+    const struct agx16_recovery *r = &s->rec;
+    out->status = rc;
+    out->answered = s->rec_next != next ? 1u : 0u; /* agx16 notes each answer 2 it writes */
+    out->phase_first = r->phase_first;
+    out->phase_last = r->phase_last;
+    out->fault_events = r->fault_events;
+    out->last_fault_event0 = r->last_fault_event[0];
+    if (!out->answered)
+        return rc;
+    out->generation = r->generation;
+    out->generation_end = r->generation_end;
+    out->halt_us = r->halt_us;
+    out->ack_us = r->ack_us;
+    out->job_kind = r->job_kind;
+    out->job_n = r->job_n;
+    out->banks_read = r->banks_read;
+    out->fault_bank = r->fault_bank;
+    out->tpc_cleared = r->tpc_cleared;
+    for (uint32_t k = 0; k < r->banks_read && k < AGX16_FAULT_BANKS; k++)
+        if ((r->fault_status[k] & 1u) != 0u)
+            out->bank_mask |= 1u << k;
+    {
+        const uint32_t k = r->fault_bank < AGX16_FAULT_BANKS ? r->fault_bank : 0u;
+        out->fault_status = r->fault_status[k];
+        out->fault_address = r->fault_addr[k] >> 6;
+    }
+    out->snapshot_count = r->snapshot_count;
+    out->snapshot_match = r->snapshot_match;
+    out->snapshot0 = r->snapshot_count != 0u ? r->snapshot[0] : 0u;
+    return rc;
+}
+
+uint32_t agxw_g16_job_backend_phase(struct agxw_g17_boot *b)
+{
+    struct agx16_session *s = g16_session(b);
+    return s != NULL ? agx16_session_phase(s) : 0u;
+}
+
+/* At phase 1, before the answer: agx16 has already cleared an unfinished TA stage's TPC storage
+ * (it owns pass slot 0, G15C's on_phase1 rule); the job counts the halts it saw. */
+static void g16_job_on_phase1(void *ctx)
+{
+    struct agxw_g17_job *job = (struct agxw_g17_job *)ctx;
+    struct agxw_g16_job_state *gs = g16_state(job);
+    if (gs != NULL)
+        gs->phase1_answers++;
+}
+
+/* The drain's inputs, for AgxwG15RecoverDiag (diagnosis only): TA, FS and compute queue READ and the
+ * host's WRITE, firmware and service stamps and their targets; drained bits as G15C's (0..2 channel
+ * caught up, 3..5 queue consumed, 6..8 a stamp at its target, 9 phase not 0). */
+static void g16_recover_sample(struct agxw_g16_job_state *gs, struct agxw_g15_recover_diag *d)
+{
+    static const int qs[3] = {G_TA_QSTATE, G_FS_QSTATE, G_C_QSTATE};
+    static const int fw[3] = {G_TA_FW_STAMP, G_FS_FW_STAMP, G_C_FW_STAMP};
+    static const int us[3] = {G_TA_USER_STAMP, G_FS_USER_STAMP, G_C_USER_STAMP};
+    static const int ch[3] = {AGX16_CH_TA, AGX16_CH_FS, AGX16_CH_COMPUTE};
+    struct agx16_session *s = gs->s;
+    uint32_t bits = 0u;
+    const uint32_t rn = s->job.kind == AGX16_JOB_RENDER ? s->job.n : s->r_draws;
+    const uint32_t cn = s->job.kind == AGX16_JOB_COMPUTE ? s->job.n : s->c_jobs;
+    for (uint32_t i = 0; i < 3u; i++)
+    {
+        const struct agx16_obj *st = &s->chan_state[ch[i]];
+        d->qread[i] = s->g[qs[i]].cpu != NULL ? agx16_get32(s->g[qs[i]].cpu, AGX16_QSTATE_READ) : 0u;
+        d->qhead[i] = s->g[qs[i]].cpu != NULL ? agx16_get32(s->g[qs[i]].cpu, AGX16_QSTATE_WRITE) : 0u;
+        d->fw_stamp[i] = s->g[fw[i]].cpu != NULL ? agx16_get32(s->g[fw[i]].cpu, 0u) : 0u;
+        d->user_stamp[i] = s->g[us[i]].cpu != NULL ? agx16_get32(s->g[us[i]].cpu, 0u) : 0u;
+        d->target_stamp[i] = agx16_stamp(i < 2u ? rn : cn);
+        if (st->cpu != NULL && agx16_get32(st->cpu, AGX16_STATE_READ) == s->producer[ch[i]] &&
+            agx16_get32(st->cpu, AGX16_STATE_COMPLETION) == s->producer[ch[i]])
+            bits |= 1u << i;
+        if (d->qread[i] == d->qhead[i])
+            bits |= 1u << (3u + i);
+        if (d->fw_stamp[i] == d->target_stamp[i] || d->user_stamp[i] == d->target_stamp[i])
+            bits |= 1u << (6u + i);
+    }
+    d->phase_at_end = agx16_session_phase(s);
+    if (d->phase_at_end != 0u)
+        bits |= 1u << 9;
+    d->drained_bits = bits;
+}
+
+static int g16_recover_end(struct agxw_g17_job *job, struct agxw_g16_job_state *gs,
+                           struct agxw_g15_recover_diag *d, uint64_t start, uint32_t step,
+                           int status, int result)
+{
+    if (d == NULL)
+        return result;
+    d->fail_step = step;
+    d->fail_status = status;
+    if (step == AGXW_G15_RECOVER_OK)
+        d->succeeded++;
+    else
+        d->failed++;
+    if (gs != NULL && gs->s != NULL)
+        g16_recover_sample(gs, d);
+    {
+        const uint64_t now = g16_counter(job->boot);
+        const uint64_t tpu = job->boot->ticks_per_us != 0u ? job->boot->ticks_per_us : 1u;
+        const uint64_t us = now > start ? (now - start) / tpu : 0u;
+        d->elapsed_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+    }
+    return result;
+}
+
+/* `ticks` since `since` on the boot counter reached `us` (a counter that reads behind never wraps). */
+static int g16_expired(const struct agxw_g17_boot *b, uint64_t since, uint64_t us)
+{
+    const uint64_t now = g16_counter(b);
+    const uint64_t tpu = b->ticks_per_us != 0u ? b->ticks_per_us : 1u;
+    return now > since && (now - since) / tpu >= us;
+}
+
+int agxw_g16_job_recover(struct agxw_g17_job *job)
+{
+    struct agxw_g16_job_state *gs = g16_state(job);
+    struct agxw_g15_recover_diag *d =
+        (job != NULL && job->boot != NULL) ? agxw_g16_boot_recover_diag(job->boot) : NULL;
+    uint64_t attempt_start, window, idle_since = 0u;
+    uint32_t further = 0u, polls = 0u, idle = 0u;
+    int st;
+
+    if (job == NULL || gs == NULL || gs->s == NULL || !job->published || job->faulted ||
+        job->boot == NULL || !job->boot->running || job->boot->faulted || job->boot->powered_off ||
+        !gs->s->ready || !gs->s->recover)
+    {
+        if (d != NULL)
+        {
+            d->attempts++;
+            d->fail_step = AGXW_G15_RECOVER_PRECHECK;
+            d->fail_status = AGXW_G17_JOB_ERR_STATE;
+            d->failed++;
+        }
+        return AGXW_G17_JOB_ERR_STATE;
+    }
+    struct agx16_session *s = gs->s;
+    attempt_start = g16_counter(job->boot);
+    if (d != NULL)
+    {
+        d->attempts++;
+        d->further_halts = 0u;
+        d->halt_budget = AGXW_G16_JOB_RECOVER_MAX_HALTS;
+        d->drain_polls = 0u;
+        d->entry_order_count = gs->inflight_kind != 0u ? 1u : 0u;
+        d->entry_render_inflight = gs->inflight_kind == AGX16_JOB_RENDER ? 1u : 0u;
+        d->entry_compute_inflight = gs->inflight_kind == AGX16_JOB_COMPUTE ? 1u : 0u;
+    }
+
+    /* 1. The handshake: phase 1 -> 2 -> 3 -> 0, the generation unchanged (agx16 captures the fault
+     * banks and the snapshot and clears an unfinished TA stage's TPC storage at phase 1). */
+    st = agxw_g16_boot_recover(job->boot, gs->inflight_kind != 0u ? 1 : 0, g16_job_on_phase1, job);
+    if (st != 0)
+        return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_HANDSHAKE, st,
+                               AGXW_G17_JOB_ERR_FIRMWARE);
+
+    /* 2. The drain: the firmware aborts one piece of work per halt and what is left may halt again;
+     * aborted work never writes its stamps, so consumed and idle for 20 ms is drained. */
+    window = g16_counter(job->boot);
+    for (;;)
+    {
+        if (agx16_session_service(s) < 0)
+            return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_RINGS, -30,
+                                   AGXW_G17_JOB_ERR_FIRMWARE);
+        /* a halt first: drained queues with the firmware halted again are not drained */
+        if (agx16_session_phase(s) == AGX16_PHASE_HALTED)
+        {
+            if (further >= AGXW_G16_JOB_RECOVER_MAX_HALTS)
+                return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_HALT_BUDGET,
+                                       (int)further, AGXW_G17_JOB_ERR_FIRMWARE);
+            further++;
+            if (d != NULL)
+                d->further_halts = further;
+            st = agxw_g16_boot_recover(job->boot, 1, g16_job_on_phase1, job);
+            if (st != 0)
+                return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_REHANDSHAKE, st,
+                                       AGXW_G17_JOB_ERR_FIRMWARE);
+            window = g16_counter(job->boot);
+            idle = 0u;
+            continue;
+        }
+        const int q = agx16_session_recover_quiet(s);
+        if (q == 2)
+            break;
+        if (q == 1)
+        {
+            if (idle == 0u)
+                idle_since = g16_counter(job->boot);
+            idle++;
+            if (g16_expired(job->boot, idle_since, AGXW_G16_JOB_RECOVER_IDLE_US))
+            {
+                if (d != NULL)
+                    d->abandoned_stamp_drains++;
+                break;
+            }
+        }
+        else
+        {
+            idle = 0u;
+        }
+        polls++;
+        if (d != NULL)
+            d->drain_polls = polls;
+        if (g16_expired(job->boot, attempt_start, AGXW_G16_JOB_RECOVER_TOTAL_US))
+            return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_TOTAL_BUDGET,
+                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
+        if (g16_expired(job->boot, window, AGXW_G16_JOB_RECOVER_WINDOW_US))
+            return g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_DRAIN_WINDOW,
+                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
+        agxw_g17_boot_sleep(job->boot, 100u);
+    }
+    (void)g16_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_OK, 0, 0);
+
+    /* 3. Drained and idle. agx16: the job in flight ends with its ordinal, every completion sign it
+     * never wrote gets the value a finished job leaves, the compute unit and pass slot 0 are scrubbed,
+     * the next compute and render install their units again (UMA with the completed count, a fresh PB
+     * epoch behind an InitBM), and a new binding generation (G15C's bump). */
+    const uint32_t kind = gs->inflight_kind, generation = gs->inflight_generation;
+    agx16_session_recover_resync(s);
+    /* The job layer: the aborted generation counts as done (its fence is the KMD's to report as
+     * faulted), nothing stays armed, and the next submit must carry its own command. */
+    if (kind == AGX16_JOB_COMPUTE && generation != 0u)
+        job->compute_generation = generation;
+    else if (kind == AGX16_JOB_RENDER && generation != 0u)
+        job->generation = generation;
+    gs->inflight_kind = 0u;
+    gs->inflight_generation = 0u;
+    gs->halted = 0u;
+    gs->recoveries++;
+    memset(gs->att_count, 0, sizeof(gs->att_count));
+    job->inflight_generation = 0u;
+    job->inflight_count = 0u;
+    job->inflight_polls = 0u;
+    job->inflight_phase = (uint32_t)AGXW_G17_JOB_PHASE_NONE;
+    job->faulted = 0u;
+    job->trace.faulted = 0u;
+    job->needs_command = 1u;
+    job->scrubbed = 1u;
+    job->trace.stage = (uint32_t)(kind == AGX16_JOB_RENDER ? AGXW_G17_JOB_STAGE_DONE
+                                                           : AGXW_G17_JOB_STAGE_COMPUTE_DONE);
+    g16_barrier(job->boot);
+    agxw_g17_boot_invalidate_asid(job->boot, job->context);
+    return 0;
+}
+
+void agxw_g16_job_fail_stop(struct agxw_g17_job *job, int status, uint64_t detail)
+{
+    struct agxw_g16_job_state *gs = g16_state(job);
+    if (job == NULL)
+        return;
+    const uint32_t kind = gs != NULL ? gs->inflight_kind : 0u;
+    if (gs != NULL)
+    {
+        gs->inflight_kind = 0u;
+        gs->halted = 0u;
+    }
+    job_fault(job, kind == AGX16_JOB_RENDER ? AGXW_G17_JOB_STAGE_DRAW_POLL
+                                            : AGXW_G17_JOB_STAGE_COMPUTE_POLL,
+              status != 0 ? status : AGXW_G17_JOB_ERR_FIRMWARE, detail);
+    /* job_fault faults the boot only for a published job */
+    if (job->boot != NULL && !job->boot->faulted)
+        agxw_g17_boot_fault(job->boot, AGXW_G17_BOOT_ERR_REPORT, detail);
 }

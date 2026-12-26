@@ -44,6 +44,8 @@
 #include "agxw_agx3_translate.h"
 #include "agxw_g15_boot.h"
 #include "agxw_g15_job.h"
+#include "agxw_g16_boot.h"
+#include "agxw_g16_job.h"
 #include "agxw_g14_v27_2_boot.h"
 #include "agxw_g14_v27_2_job.h"
 #include "agxw_g16x_boot.h"
@@ -832,10 +834,13 @@ static BOOLEAN AgxwG17rComputeTouchesQueries(const uint8_t *Payload, size_t Byte
     return (flags & (1u << 17)) == 0u; /* !DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS */
 }
 
+/* J715 (G16G, 25G83) since G4: the agx16 session answers the firmware's halt in place, as G15C's
+ * does (agxw_g16_job_recover); a timeout without a halt stays a loss. */
 static BOOLEAN AgxwG17rIsV27Recoverable(const struct agxw_g17_boot *Boot)
 {
     return Boot != NULL && (Boot->config.is_g15c != 0u || Boot->config.is_g14_v27_2 != 0u ||
-                            Boot->config.is_g16x != 0u || Boot->config.is_g18g != 0u);
+                            Boot->config.is_g16x != 0u || Boot->config.is_g18g != 0u ||
+                            Boot->config.g16 != NULL);
 }
 
 /* Every chip whose stopped GPU can be started again in place: the ones above,
@@ -850,6 +855,8 @@ static struct agxw_g15_recover_diag *AgxwG17rV27RecoverDiag(struct agxw_g17_boot
 {
     if (Boot == NULL)
         return NULL;
+    if (Boot->config.g16 != NULL)
+        return agxw_g16_boot_recover_diag(Boot);
     if (Boot->config.is_g14_v27_2 != 0u)
         return agxw_g14_v27_2_boot_recover_diag(Boot);
     if (Boot->config.is_g15c != 0u)
@@ -861,6 +868,8 @@ static uint32_t AgxwG17rV27Phase(const struct agxw_g17_boot *Boot)
 {
     if (Boot == NULL)
         return 0u;
+    if (Boot->config.g16 != NULL)
+        return agxw_g16_boot_phase((struct agxw_g17_boot *)Boot);
     if (Boot->config.is_g14_v27_2 != 0u)
         return agxw_g14_v27_2_boot_phase(Boot);
     if (Boot->config.is_g15c != 0u)
@@ -872,6 +881,8 @@ static BOOLEAN AgxwG17rV27Halted(struct agxw_g17_boot *Boot)
 {
     if (Boot == NULL)
         return FALSE;
+    if (Boot->config.g16 != NULL)
+        return agxw_g16_boot_halted(Boot) != 0;
     if (Boot->config.is_g14_v27_2 != 0u)
         return agxw_g14_v27_2_boot_halted(Boot) != 0;
     if (Boot->config.is_g15c != 0u)
@@ -886,6 +897,8 @@ static int AgxwG17rV27BootRecover(struct agxw_g17_boot *Boot)
 {
     if (Boot == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
+    if (Boot->config.g16 != NULL)
+        return agxw_g16_boot_recover(Boot, 0, NULL, NULL);
     if (Boot->config.is_g18g != 0u)
         return agxw_g18_boot_recover(Boot, 1, NULL, NULL);
     if (Boot->config.is_g16x != 0u)
@@ -903,6 +916,8 @@ static int AgxwG17rV27JobRecover(struct agxw_g17_job *Job)
 {
     if (Job == NULL || Job->boot == NULL)
         return AGXW_G17_JOB_ERR_STATE;
+    if (Job->boot->config.g16 != NULL)
+        return agxw_g16_job_recover(Job);
     if (Job->boot->config.is_g18g != 0u)
         return agxw_g18_job_recover(Job);
     if (Job->boot->config.is_g16x != 0u)
@@ -920,7 +935,9 @@ static VOID AgxwG17rV27JobFailStop(struct agxw_g17_job *Job, int Result, uint64_
 {
     if (Job == NULL || Job->boot == NULL)
         return;
-    if (Job->boot->config.is_g14_v27_2 != 0u)
+    if (Job->boot->config.g16 != NULL)
+        agxw_g16_job_fail_stop(Job, Result, Detail);
+    else if (Job->boot->config.is_g14_v27_2 != 0u)
         agxw_g14_v27_2_job_fail_stop(Job, Result, Detail);
     else if (Job->boot->config.is_g15c != 0u)
         agxw_g15_job_fail_stop(Job, Result, Detail);
@@ -932,6 +949,8 @@ static int AgxwG17rV27JobService(struct agxw_g17_job *Job, uint64_t *Tag)
 {
     if (Job == NULL || Job->boot == NULL)
         return AGXW_G17_JOB_ERR_STATE;
+    if (Job->boot->config.g16 != NULL)
+        return agxw_g16_job_service(Job, Tag);
     if (Job->boot->config.is_g18g != 0u)
         return agxw_g18_job_service(Job, Tag);
     if (Job->boot->config.is_g16x != 0u)
@@ -6767,6 +6786,8 @@ static ULONGLONG AgxwG17rG15FaultVa(struct agxw_g17_boot *Boot)
 {
     if (Boot == NULL)
         return 0u;
+    if (Boot->config.g16 != NULL)
+        return agxw_g16_boot_fault_va(Boot);
     if (Boot->config.is_g14_v27_2 != 0u)
         return agxw_g14_v27_2_boot_fault_va(Boot);
     const struct agxw_g15_boot_state *s =
@@ -7802,7 +7823,10 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
         NTSTATUS status = AgxwPrimaryWritesValidateLocked(St->Adapter, PrimaryWrites, TRUE);
         if (!NT_SUCCESS(status)) return status;
     }
-    if (!compute && !(AgxwG17rIsV27Recoverable(St->Boot) && Vm->Job->graphics_ready))
+    /* J715 keeps the prepare it ran before G4 (session 184's render path): its submit checks again,
+     * and the census never grows. */
+    if (!compute && !(AgxwG17rIsV27Recoverable(St->Boot) && St->Boot->config.g16 == NULL &&
+                      Vm->Job->graphics_ready))
     {
         const BOOLEAN hadGraphics = Vm->Job->graphics_ready;
         const uint32_t prevGen = Vm->Job->generation;

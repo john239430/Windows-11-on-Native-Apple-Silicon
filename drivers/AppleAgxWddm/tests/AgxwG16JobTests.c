@@ -21,6 +21,21 @@
  *   - losses (R5, R6, R7): a pipe that is not idle at the post (-62, -84) is a loss, not a
  *     refusal; every path that ends the session (a boot fault, the GPU-off, a failed run after
  *     RUN, a retained stop) publishes S1 through the backend's lost hook before the ASC stops.
+ *
+ * G4, same-boot recovery (R1 with recovery; the fake firmware below runs the 25G83 handshake):
+ *   - a compute that halts: service reports FIRMWARE with the job in flight and nothing faulted;
+ *     agxw_g17_job_recover answers 1 -> 2 -> 3 -> 0 in place (the generation unchanged), records
+ *     the halt (AgxwG17Recovery, one AgxwG17RecoveryLog event with the fault bank's status and
+ *     address, AgxwG15RecoverDiag), bumps the binding generation, loses nothing (no S1, no ASC
+ *     stop), and the next compute runs and retires in the same boot;
+ *   - a render that halts before its TA stage ends: its TPC storage cleared before the answer, the
+ *     next render installs the unit again behind an InitBM and retires;
+ *   - further halts while draining are answered (the job layer's drain); a halt with nothing in
+ *     flight is reported by the boot poll and answered by the boot hook; a phantom (phase 0 for
+ *     50 ms) answers nothing;
+ *   - losses, each on a boot of its own: no phase 1 within 1 s, the generation changed, queues that
+ *     never drain: recover fails, the KMD's fail-stop publishes S1 before the ASC stop; with the
+ *     session's recovery off a halt is the loss it always was.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +44,7 @@
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_boot.h"
 #include "agxw_agx3_refusal.h"
+#include "agxw_g15_boot.h"
 #include "agxw_g16_boot.h"
 #include "agxw_g16_job.h"
 #include "agxw_contract.h"
@@ -64,18 +80,120 @@ static int p_alloc(void *c, uint64_t bytes, uint64_t *pa, uint8_t **cpu)
 static uint8_t *p_ram(void *c, uint64_t pa, uint64_t bytes) { (void)c; (void)bytes; return pa_cpu(pa); }
 static uint32_t p_rd32(void *c, uint64_t pa) { (void)c; return (pa & 0xffff) == 0x8114 ? (1u << 17) : 0u; } /* I2A empty, A2I not full */
 static void p_wr32(void *c, uint64_t pa, uint32_t v) { (void)c; (void)pa; (void)v; }
-static uint64_t p_rd64(void *c, uint64_t pa) { (void)c; (void)pa; return 0; }
+/* the GPU MMU's fault banks (SGX +0xd800 selector, +0xd8c0 status, +0xd8c8 address): bank 3 holds
+ * the 2026-12-03 fault (status 0x81690a2311, VA 0x10000000480) once the fake firmware halts */
+#define FAKE_SGX UINT64_C(0x300000000)
+static uint64_t bank_sel = 5, bank_status[8], bank_addr[8];
+static unsigned bank_sel_writes;
+static uint64_t p_rd64(void *c, uint64_t pa)
+{
+    (void)c;
+    if (pa == FAKE_SGX + 0xd800u) return bank_sel;
+    if (pa == FAKE_SGX + 0xd8c0u) return bank_sel < 8u ? bank_status[bank_sel] : 0u;
+    if (pa == FAKE_SGX + 0xd8c8u) return bank_sel < 8u ? bank_addr[bank_sel] : 0u;
+    return 0;
+}
 static uint64_t doorbells;
-static void p_wr64(void *c, uint64_t pa, uint64_t v) { (void)c; (void)v; if ((pa & 0xffff) == 0x8808) doorbells++; }
+static void p_wr64(void *c, uint64_t pa, uint64_t v)
+{
+    (void)c;
+    if (pa == FAKE_SGX + 0xd800u) { bank_sel = v; bank_sel_writes++; return; }
+    if ((pa & 0xffff) == 0x8808) doorbells++;
+}
 static void p_nop(void *c, void *p, uint64_t n) { (void)c; (void)p; (void)n; }
-static void p_udelay(void *c, uint32_t us) { (void)c; now_us_v += us; }
+static struct agx16_session sess;
+
+/* ---- the fake firmware's recovery handshake (25G83: FirmwareData phase +0x4fb0, generation +0x4fa0) ----
+ * It halts the next job when asked (phase 1, the fault banks and the snapshot filled), waits for the
+ * host's 2, then aborts the work (its queue entries consumed, no stamp written) and writes 3, and goes on
+ * at the host's 0 (halting again `further` times). It steps whenever the host waits. */
+static struct {
+    int halt, idle_halt, state, never3, gen_change, no_consume, further;
+    uint64_t ack_at, generation;
+    uint32_t dead_kind, dead_n;
+    uint32_t host_wrote[16];
+    unsigned n_host;
+} fwr;
+static void fwr_reset(void) { memset(&fwr, 0, sizeof fwr); fwr.generation = 0x2a; bank_sel = 5; memset(bank_status, 0, sizeof bank_status); memset(bank_addr, 0, sizeof bank_addr); bank_sel_writes = 0; }
+static uint32_t fd_phase(void) { uint32_t v = 0; if (sess.obj[AGX16_FIRMWARE_DATA].cpu) memcpy(&v, sess.obj[AGX16_FIRMWARE_DATA].cpu + AGX16_FD_PHASE, 4); return v; }
+static void fd_put_phase(uint32_t v) { memcpy(sess.obj[AGX16_FIRMWARE_DATA].cpu + AGX16_FD_PHASE, &v, 4); }
+static void fwr_halt(void)
+{
+    uint8_t *fd = sess.obj[AGX16_FIRMWARE_DATA].cpu;
+    const uint64_t entry = ((uint64_t)sess.job.target << 32) | 0xf7u;
+    memcpy(fd + AGX16_FD_GENERATION, &fwr.generation, 8);
+    memset(fd + AGX16_FD_SNAPSHOT, 0, 8u * AGX16_FD_SNAPSHOT_ENTRIES);
+    if (sess.job.kind)
+        memcpy(fd + AGX16_FD_SNAPSHOT + 8u * 3u, &entry, 8);
+    bank_status[3] = UINT64_C(0x81690a2311);
+    bank_addr[3] = UINT64_C(0x10000000480) >> 6;
+    fd_put_phase(1);
+    fwr.state = 1;
+}
+static void fwr_consume(void)
+{
+    static const int q[3] = {G_TA_QSTATE, G_FS_QSTATE, G_C_QSTATE};
+    static const int ch[3] = {AGX16_CH_TA, AGX16_CH_FS, AGX16_CH_COMPUTE};
+    for (int i = 0; i < 3; i++) {
+        uint32_t w;
+        memcpy(&w, sess.g[q[i]].cpu + AGX16_QSTATE_WRITE, 4);
+        memcpy(sess.g[q[i]].cpu + AGX16_QSTATE_READ, &w, 4);
+        memcpy(sess.chan_state[ch[i]].cpu + AGX16_STATE_READ, &sess.producer[ch[i]], 4);
+        memcpy(sess.chan_state[ch[i]].cpu + AGX16_STATE_COMPLETION, &sess.producer[ch[i]], 4);
+    }
+}
+static void fwr_step(void)
+{
+    if (sess.obj[AGX16_FIRMWARE_DATA].cpu == NULL)
+        return;
+    const uint32_t ph = fd_phase();
+    switch (fwr.state) {
+    case 0:
+        if ((fwr.halt && sess.job.kind && !(sess.job.kind == fwr.dead_kind && sess.job.n == fwr.dead_n)) || fwr.idle_halt) {
+            fwr.halt = fwr.idle_halt = 0;
+            fwr_halt();
+        }
+        break;
+    case 1:
+        if (ph == 2) { fwr.state = 2; fwr.ack_at = now_us_v; }
+        break;
+    case 2:
+        if (now_us_v - fwr.ack_at >= 2000u) {
+            fwr.dead_kind = sess.job.kind;
+            fwr.dead_n = sess.job.n;
+            if (!fwr.no_consume) fwr_consume();
+            if (fwr.gen_change) { const uint64_t g = fwr.generation + 1u; memcpy(sess.obj[AGX16_FIRMWARE_DATA].cpu + AGX16_FD_GENERATION, &g, 8); }
+            if (!fwr.never3) { fd_put_phase(3); fwr.state = 3; }
+        }
+        break;
+    case 3:
+        if (ph == 0) {
+            fwr.state = 0;
+            if (fwr.further > 0) { fwr.further--; fwr_halt(); }
+        }
+        break;
+    }
+}
+/* the host's writes of the phase word, seen as it writes them back */
+static void p_clean(void *c, void *p, uint64_t n)
+{
+    (void)c;
+    const uint8_t *w = sess.obj[AGX16_FIRMWARE_DATA].cpu ? sess.obj[AGX16_FIRMWARE_DATA].cpu + AGX16_FD_PHASE : NULL;
+    if (w && w >= (const uint8_t *)p && w + 4 <= (const uint8_t *)p + n && fwr.n_host < 16u) {
+        const uint32_t v = fd_phase();
+        if (fwr.n_host == 0u || fwr.host_wrote[fwr.n_host - 1u] != v)
+            fwr.host_wrote[fwr.n_host++] = v;
+    }
+}
+static void p_udelay(void *c, uint32_t us) { (void)c; now_us_v += us; fwr_step(); }
+/* the firmware runs for `us` while the host does nothing */
+static void fw_run(uint32_t us) { for (uint32_t t = 0; t < us; t += 100u) { now_us_v += 100u; fwr_step(); } }
 static uint64_t p_now(void *c) { (void)c; return now_us_v; }
 static void p_log(void *c, const char *m) { (void)c; printf("     agx16: %s\n", m); }
 static const struct agx16_platform_ops pops = {
     .rd32 = p_rd32, .wr32 = p_wr32, .rd64 = p_rd64, .wr64 = p_wr64, .alloc = p_alloc, .ram = p_ram,
-    .clean = p_nop, .invalidate = p_nop, .udelay = p_udelay, .now_us = p_now, .log = p_log,
+    .clean = p_clean, .invalidate = p_nop, .udelay = p_udelay, .now_us = p_now, .log = p_log,
 };
-static struct agx16_session sess;
 
 /* ---- fake boot ---- */
 static uint8_t handoff_buf[0x4000], ttbat_buf[0x4000];
@@ -92,15 +210,21 @@ static void b_asc(struct agxw_g17_boot *b, uint32_t *x, uint32_t *y, uint32_t *z
 static struct agx16_session *b_sess(struct agxw_g17_boot *b) { (void)b; return &sess; }
 /* what km/AppleAgxWddmJ715Gpu.c J715Lost does */
 static void b_lost(struct agxw_g17_boot *b) { (void)b; losts++; event('L'); sess.ready = false; (void)agx16_session_set_pstate(&sess, AGX16_PSTATE_BOOT); }
-static const struct agxw_g16_backend backend = {b_run, b_poll, b_stop, b_asc, b_sess, b_lost};
+/* what km/AppleAgxWddmJ715Gpu.c J715Poll and J715RecoverDiag do */
+static int b_poll_service(struct agxw_g17_boot *b) { (void)b; return agx16_session_service(&sess) < 0 ? AGXW_G17_BOOT_ERR_PROTOCOL : 0; }
+static struct agxw_g15_recover_diag diag;
+static struct agxw_g15_recover_diag *b_diag(struct agxw_g17_boot *b) { (void)b; return &diag; }
+static const struct agxw_g16_backend backend = {b_run, b_poll_service, b_stop, b_asc, b_sess, b_lost,
+                                                agxw_g16_job_backend_handshake, agxw_g16_job_backend_phase,
+                                                b_diag};
 /* a run that fails after it started the ASC */
 static int b_run_fails(struct agxw_g17_boot *b) { b->trace.cpu_started_mask = 1u; return AGXW_G17_BOOT_ERR_PROTOCOL; }
-static const struct agxw_g16_backend backend_fails = {b_run_fails, b_poll, b_stop, b_asc, b_sess, b_lost};
+static const struct agxw_g16_backend backend_fails = {b_run_fails, b_poll, b_stop, b_asc, b_sess, b_lost, NULL, NULL, NULL};
 static uint32_t o_r32(void *c, uint32_t w, uint32_t o) { (void)c; (void)w; (void)o; return 0; }
 static void o_w32(void *c, uint32_t w, uint32_t o, uint32_t v) { (void)c; (void)w; (void)o; (void)v; }
 static uint64_t o_r64(void *c, uint32_t w, uint32_t o) { (void)c; (void)w; (void)o; return 0; }
 static void o_w64(void *c, uint32_t w, uint32_t o, uint64_t v) { (void)c; (void)w; (void)o; (void)v; }
-static void o_us(void *c, uint32_t us) { (void)c; now_us_v += us; }
+static void o_us(void *c, uint32_t us) { (void)c; now_us_v += us; fwr_step(); }
 static uint64_t o_ctr(void *c) { (void)c; return now_us_v * 24u; }
 static void o_bar(void *c) { (void)c; }
 static int tlbis;
@@ -328,6 +452,273 @@ static void context_tests(void)
           "context: USC base 0x4c_0000_0000 refused (G16G needs bit 40)");
     c.usc_exec_base = UINT64_C(2) << 40;
     CHECK(agxw_profile_context_private_validate(prof, &c, sizeof c) == -1, "context: USC base 2^41 refused");
+}
+
+/* ======== G4: same-boot recovery ======== */
+
+static int host_wrote_is(const uint32_t *want, unsigned n)
+{
+    if (fwr.n_host != n)
+        return 0;
+    for (unsigned i = 0; i < n; i++)
+        if (fwr.host_wrote[i] != want[i])
+            return 0;
+    return 1;
+}
+
+/* On the live boot and job: a compute halt and a render halt recovered in place, further halts, an
+ * idle halt and a phantom; the next jobs run in the same boot. */
+static void recovery_tests(struct agxw_g17_job *job, const uint8_t *pay, size_t pay_bytes,
+                           const uint8_t *rp)
+{
+    static const uint32_t two_zero[2] = {2u, 0u};
+    uint64_t tag = 0;
+    uint32_t polls = 0;
+    int rc;
+
+    sess.recover = true; /* as AgxwJ715BootRender sets it after the carrier job */
+    sess.ready = true;   /* as agx16_session_ready leaves it (the fake has no firmware to boot) */
+    fwr_reset();
+    memset(&diag, 0, sizeof diag);
+    const int stops0 = stops;
+    const uint8_t gen0 = sess.binding_generation ? sess.binding_generation : 1u;
+    const uint32_t halts0 = boot.recovery.halts, log0 = boot.recovery_log.count;
+    CHECK(agx16_session_set_pstate(&sess, 5) == 0 && selectors_are(500), "recovery: S5 before the halt");
+
+    /* ---- a compute halts (the 2026-12-03 GMMU fault's shape) ---- */
+    const uint32_t n = sess.c_jobs + 1u;
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0x8000);
+    CHECK(rc == 0, "recovery: a compute posted (%d)", rc);
+    const uint32_t gen_cp = job->compute_submitted_generation;
+    fwr.halt = 1;
+    fw_run(500);
+    rc = agxw_g17_job_service(job, &tag);
+    CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && !job->faulted && !boot.faulted && boot.running && sess.ready &&
+              sess.job.kind == AGX16_JOB_COMPUTE && job->inflight_generation == gen_cp,
+          "recovery: a halt is reported FIRMWARE with the job in flight and nothing faulted (%d)", rc);
+    CHECK(agxw_g16_boot_phase(&boot) == 1u && agxw_g16_boot_halted(&boot) == 1 &&
+              agxw_g17_job_retirement_proven(job) == 0,
+          "recovery: the boot sees the halt; nothing retired");
+    events_reset();
+    rc = agxw_g17_job_recover(job);
+    CHECK(rc == 0, "recovery: agxw_g17_job_recover recovers the compute in place (%d)", rc);
+    CHECK(host_wrote_is(two_zero, 2u) && fd_phase() == 0u,
+          "recovery: phase 1 -> host 2 -> firmware 3 -> host 0 (host wrote %u values)", fwr.n_host);
+    CHECK(n_events == 0u && stops == stops0 && boot.running && !boot.faulted && sess.ready && selectors_are(500),
+          "recovery: no loss: no S1, no ASC stop, the boot running (%s)", events);
+    CHECK(job->inflight_generation == 0u && job->inflight_count == 0u && !job->faulted && job->needs_command &&
+              job->compute_generation == gen_cp && agxw_g17_job_compute_generation_retired_proven(job, gen_cp) == 1 &&
+              agxw_g17_job_retirement_proven(job) == 1,
+          "recovery: the aborted generation counts as done, nothing in flight, the next submit needs its command");
+    CHECK(sess.c_jobs == n && sess.binding_generation == (uint8_t)(gen0 + 1u),
+          "recovery: agx16 ended the job with its ordinal (%u) and started a new binding epoch (%u -> %u)",
+          sess.c_jobs, gen0, sess.binding_generation);
+    CHECK(boot.recovery.halts == halts0 + 1u && boot.recovery.completed >= 1u && boot.recovery.pending == 0u &&
+              boot.recovery.generation == 0x2au,
+          "recovery: AgxwG17Recovery: one halt answered, generation 0x2a");
+    {
+        const struct agxw_g17_recovery_event *e = agxw_g17_boot_recovery_event(&boot);
+        CHECK(boot.recovery_log.count == log0 + 1u && e != NULL && e->kind == AGXW_G17_RECOVERY_EVENT_HALT &&
+                  e->fault_info == UINT64_C(0x81690a2311) && (e->fault_address << 6) == UINT64_C(0x10000000480) &&
+                  e->halt.slot_word == 3u && e->halt.slots_walked == 8u && e->halt.slot_mask == 0x8u &&
+                  e->blamed == 3u && e->computes == 1u && e->newest[1] == n && e->generation == 0x2au,
+              "recovery: AgxwG17RecoveryLog: the fault bank (3), its status and address, the snapshot entry naming the job");
+        CHECK(agxw_g16_boot_fault_va(&boot) == UINT64_C(0x10000000480) && bank_sel == 5u && bank_sel_writes == 9u,
+              "recovery: the fault VA 0x10000000480 for the KMD's context fault; the bank selector restored");
+    }
+    CHECK(diag.magic == AGXW_G15_RECOVER_DIAG_MAGIC && diag.attempts == 1u && diag.succeeded == 1u &&
+              diag.fail_step == AGXW_G15_RECOVER_OK && diag.entry_compute_inflight == 1u &&
+              diag.boot_recoveries_ok >= 1u && diag.further_halts == 0u,
+          "recovery: AgxwG15RecoverDiag: one attempt, succeeded, a compute in flight at entry");
+    /* the next compute: the next ordinal, the unit installed again, retired in the same boot */
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0x8001);
+    CHECK(rc == 0 && sess.job.n == n + 1u &&
+              agx16_get32(sess.g[G_CU_UMA_PAGE].cpu, AGX16_UMA_COMPLETED) == n,
+          "recovery: the next compute posts as job %u with the unit installed again (UMA completed %u) (%d)",
+          n + 1u, agx16_get32(sess.g[G_CU_UMA_PAGE].cpu, AGX16_UMA_COMPLETED), rc);
+    fw_retire(n + 1u);
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x8001, "recovery: the next compute retires in the same boot (%d)", rc);
+
+    /* ---- a render halts before its TA stage ends ---- */
+    rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x8100, NULL);
+    CHECK(rc == 0 && sess.job.kind == AGX16_JOB_RENDER, "recovery: a render posted (%d)", rc);
+    const uint64_t tpc = sess.job.tpc_dirty;
+    memset(sess.g[G_PS_TPC].cpu, 0xcc, (size_t)tpc);
+    fwr.halt = 1;
+    fw_run(500);
+    rc = agxw_g17_job_service(job, &tag);
+    CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && !job->faulted, "recovery: the render's halt (%d)", rc);
+    rc = agxw_g17_job_recover(job);
+    {
+        int zero = 1;
+        for (uint64_t i = 0; i < tpc; i++)
+            zero &= sess.g[G_PS_TPC].cpu[i] == 0u;
+        CHECK(rc == 0 && tpc != 0u && zero && sess.rec.tpc_cleared == tpc && sess.rec.ta_unfinished == 1u &&
+                  diag.entry_render_inflight == 1u,
+              "recovery: the render recovered, its %llu TPC bytes cleared before the answer (%d)",
+              (unsigned long long)tpc, rc);
+    }
+    {
+        const uint32_t ta_w = agx16_get32(sess.g[G_TA_QSTATE].cpu, AGX16_QSTATE_WRITE);
+        const uint32_t rn = sess.r_draws;
+        rc = agxw_g17_job_submit_ex(job, rp, 320, NULL, 0x8101, NULL);
+        CHECK(rc == 0 && sess.job.target == agx16_stamp(rn + 1u) && sess.job.ta_head == (ta_w + 2u) % AGX16_QUEUE_CAP &&
+                  agx16_get32(sess.g[G_TA_RING].cpu, 8u * ta_w) ==
+                      (uint32_t)(sess.g[G_PB_CACHED].va + AGX16_PB_INITBM_OFF) &&
+                  !sess.job.first,
+              "recovery: the next render installs the unit again: an InitBM, then its TA work; the next stamp (%d)", rc);
+        fw_retire_render();
+        (void)agxw_g17_job_service(job, &tag);
+        rc = kmd_spin(job, &tag, &polls);
+        CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x8101, "recovery: the next render retires (%d)", rc);
+    }
+
+    /* ---- further halts while the job layer drains ---- */
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0x8200);
+    fwr.halt = 1;
+    fwr.further = 2;
+    fw_run(500);
+    rc = agxw_g17_job_service(job, &tag);
+    const uint32_t halts1 = boot.recovery.halts;
+    rc = agxw_g17_job_recover(job);
+    CHECK(rc == 0 && diag.further_halts == 2u && boot.recovery.halts == halts1 + 3u,
+          "recovery: two further halts answered while draining (%d, %u)", rc, diag.further_halts);
+    const uint32_t nn = sess.c_jobs + 1u;
+    rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, 0x8201);
+    fw_retire(nn);
+    (void)agxw_g17_job_service(job, &tag);
+    rc = kmd_spin(job, &tag, &polls);
+    CHECK(rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x8201, "recovery: a compute after them retires (%d)", rc);
+
+    /* ---- a halt with nothing in flight: the boot poll reports it, the boot hook answers it ---- */
+    fwr.idle_halt = 1;
+    fw_run(200);
+    rc = agxw_g17_boot_poll(&boot);
+    CHECK(rc == AGXW_G17_BOOT_ERR_REPORT && boot.recovery.pending == 1u,
+          "recovery: an idle halt: the boot poll reports it (%d)", rc);
+    const uint32_t halts2 = boot.recovery.halts;
+    rc = agxw_g16_boot_recover(&boot, 0, NULL, NULL);
+    CHECK(rc == 0 && boot.recovery.pending == 0u && boot.recovery.halts == halts2 + 1u && fd_phase() == 0u &&
+              agxw_g17_boot_poll(&boot) == 0,
+          "recovery: the boot hook answers an idle halt; the poll is quiet again (%d)", rc);
+
+    /* ---- a phantom: nothing in flight, phase 0 for 50 ms ---- */
+    {
+        const unsigned host0 = fwr.n_host;
+        const uint32_t ok0 = diag.boot_recoveries_ok, logn = boot.recovery_log.count;
+        const uint64_t t0 = now_us_v;
+        rc = agxw_g16_boot_recover(&boot, 0, NULL, NULL);
+        CHECK(rc == 0 && now_us_v - t0 >= 50000u && fwr.n_host == host0 && diag.boot_recoveries_ok == ok0 + 1u &&
+                  boot.recovery_log.count == logn,
+              "recovery: a phantom (phase 0 for 50 ms) answers nothing and logs no halt (%d)", rc);
+    }
+    CHECK(stops == stops0 && !boot.faulted && sess.ready, "recovery: no loss in any of them");
+    CHECK(agx16_session_set_pstate(&sess, 1) == 0, "recovery: S1 again");
+}
+
+/* The session as a fresh boot finds it: ready, recovery set, every pipe idle at its ordinal. */
+static void session_idle(void)
+{
+    static const int q[3] = {G_TA_QSTATE, G_FS_QSTATE, G_C_QSTATE};
+    static const int ch[3] = {AGX16_CH_TA, AGX16_CH_FS, AGX16_CH_COMPUTE};
+    sess.ready = true;
+    sess.recover = true;
+    sess.job.kind = 0;
+    fd_put_phase(0);
+    for (int i = 0; i < 3; i++) {
+        uint32_t w;
+        memcpy(&w, sess.g[q[i]].cpu + AGX16_QSTATE_WRITE, 4);
+        memcpy(sess.g[q[i]].cpu + AGX16_QSTATE_READ, &w, 4);
+        memcpy(sess.chan_state[ch[i]].cpu + AGX16_STATE_READ, &sess.producer[ch[i]], 4);
+        memcpy(sess.chan_state[ch[i]].cpu + AGX16_STATE_COMPLETION, &sess.producer[ch[i]], 4);
+    }
+    /* the compute ordinal where the queue stands (a job a loss dropped advanced the queue alone) */
+    {
+        const uint32_t w = agx16_get32(sess.g[G_C_QSTATE].cpu, AGX16_QSTATE_WRITE);
+        sess.c_jobs = sess.c_jobs - sess.c_jobs % AGX16_QUEUE_CAP + w;
+    }
+    wr32(sess.g[G_C_USER_STAMP].cpu, 0, agx16_stamp(sess.c_jobs));
+    wr32(sess.g[G_C_FW_STAMP].cpu, 0, agx16_stamp(sess.c_jobs));
+    fwr_reset();
+}
+
+/* Recoveries that fail, each on a boot of its own: the KMD's fail-stop is the loss it always was. */
+static void recovery_loss_tests(const struct agxw_g17_boot_ops *bops, const struct agxw_g17_boot_config *cfg,
+                                const struct agxw_g17_job_ops *jops, const struct agxw_g17_job_vm *jvm,
+                                const uint8_t *pay, size_t pay_bytes)
+{
+    static struct agxw_g17_boot rb[4];
+    static struct agxw_g17_job rj[4];
+    static const char *const what[4] = {"no phase 1 within 1 s", "the generation changed", "queues that never drain",
+                                        "recovery off: a halt"};
+    uint64_t tag = 0;
+    for (int k = 0; k < 4; k++) {
+        session_idle();
+        int rc = agxw_g17_boot_run(&rb[k], bops, cfg);
+        rc |= agxw_g17_boot_replace_context(&rb[k], jvm->context, jvm->ttb0, jvm->ttb1);
+        rc |= agxw_g17_job_open_compute(&rj[k], &rb[k], jops, NULL, jvm, pay, pay_bytes);
+        CHECK(rc == 0 && rj[k].published, "recovery loss %d: a boot and a job (%d)", k, rc);
+        memset(&diag, 0, sizeof diag);
+        CHECK(agx16_session_set_pstate(&sess, 9) == 0 && selectors_are(900), "recovery loss %d: S9", k);
+        rc = agxw_g17_job_submit_compute_ex(&rj[k], pay, pay_bytes, NULL, 0x9000u + (uint64_t)k);
+        CHECK(rc == 0 && sess.job.kind == AGX16_JOB_COMPUTE, "recovery loss %d: a compute posted (%d)", k, rc);
+        if (k == 0) {
+            /* the firmware never halts the job: the KMD's TDR path asks for a recovery anyway */
+            events_reset();
+            rc = agxw_g17_job_recover(&rj[k]);
+            CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && diag.fail_step == AGXW_G15_RECOVER_HANDSHAKE &&
+                      diag.fail_status == AGXW_G17_BOOT_ERR_TIMEOUT && !sess.ready && selectors_are(100),
+                  "recovery loss: %s: recover fails (TIMEOUT at the handshake), agx16 published S1 (%d)", what[k], rc);
+        } else if (k < 3) {
+            fwr.halt = 1;
+            if (k == 1)
+                fwr.gen_change = 1;
+            else
+                fwr.no_consume = 1;
+            fw_run(500);
+            rc = agxw_g17_job_service(&rj[k], &tag);
+            CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && !rj[k].faulted, "recovery loss %d: halted (%d)", k, rc);
+            events_reset();
+            rc = agxw_g17_job_recover(&rj[k]);
+            if (k == 1)
+                CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && diag.fail_step == AGXW_G15_RECOVER_HANDSHAKE &&
+                          diag.fail_status == AGXW_G17_BOOT_ERR_PROTOCOL && !sess.ready && selectors_are(100) &&
+                          rb[k].recovery.failed == 1u,
+                      "recovery loss: %s: recover fails (PROTOCOL at the handshake), S1 (%d)", what[k], rc);
+            else
+                CHECK(rc == AGXW_G17_JOB_ERR_TIMEOUT && diag.fail_step == AGXW_G15_RECOVER_DRAIN_WINDOW,
+                      "recovery loss: %s: recover fails (the 500 ms drain window) (%d)", what[k], rc);
+        } else {
+            sess.recover = false; /* the session never allowed a recovery: as before G4 */
+            fwr.halt = 1;
+            fw_run(500);
+            events_reset();
+            rc = agxw_g17_job_service(&rj[k], &tag);
+            CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && rj[k].faulted && rb[k].faulted && strcmp(events, "LS") == 0 &&
+                      selectors_are(100),
+                  "recovery loss: %s with recovery off is the loss it always was: S1 before the ASC stop (%d, %s)",
+                  what[k], rc, events);
+            continue;
+        }
+        if (agx16_session_set_pstate(&sess, 9) != 0) {}
+        events_reset();
+        if (k == 1) {
+            /* no fail-stop from the KMD: agx16 dropped the job, so the next service is the loss */
+            rc = agxw_g17_job_service(&rj[k], &tag);
+            CHECK(rc == AGXW_G17_JOB_ERR_FIRMWARE && rj[k].faulted && rb[k].faulted && strcmp(events, "LS") == 0 &&
+                      selectors_are(100),
+                  "recovery loss: %s: the job agx16 dropped is a loss at the next service, S1 before the ASC stop (%d, %s)",
+                  what[k], rc, events);
+            continue;
+        }
+        /* the KMD's answer to a failed recovery (AgxwG17rV27JobFailStop) */
+        agxw_g16_job_fail_stop(&rj[k], AGXW_G17_JOB_ERR_FIRMWARE, 0u);
+        CHECK(rj[k].faulted && rb[k].faulted && strcmp(events, "LS") == 0 && selectors_are(100) &&
+                  agxw_g17_job_service(&rj[k], &tag) < 0,
+              "recovery loss: %s: the fail-stop publishes S1 before the ASC stop; the job stays failed (%s)", what[k], events);
+    }
 }
 
 int main(void)
@@ -741,6 +1132,10 @@ int main(void)
               "refusal: attachment and compute refusals leave the job and boot unfaulted, no ASC stop");
     }
 
+    /* ======== G4: same-boot recovery on the live job ======== */
+    recovery_tests(&job, pay, sizeof pay, rp);
+    sess.recover = false; /* the timeout below is the pre-G4 path */
+
     /* a job that never retires: agx16's host timeout (AGX16_JOB_TIMEOUT_US, 5 s) faults the job and the boot,
      * run at a raised state: S1 again before the ASC stops (R2, R6) */
     CHECK(agx16_session_set_pstate(&sess, 9) == 0 && selectors_are(900), "raised to S9 before the timeout");
@@ -831,6 +1226,9 @@ int main(void)
     rc = agxw_g17_boot_stop_retained(&boot7);
     CHECK(rc == 0 && strcmp(events, "LS") == 0 && selectors_are(100),
           "loss: a retained stop publishes S1 before the ASC stop (%d, %s)", rc, events);
+
+    /* ======== G4: recoveries that fail are losses ======== */
+    recovery_loss_tests(&bops, &cfg, &jops, &jvm, pay, sizeof pay);
 
     printf("%s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails != 0;

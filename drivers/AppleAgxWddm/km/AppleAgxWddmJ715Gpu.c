@@ -13,6 +13,8 @@
 #include <ntddk.h>
 
 #include "agxw_agx3_boot.h"
+#include "agxw_g15_boot.h"
+#include "agxw_g16_boot.h"
 #include "agxw_g16_job.h"
 #include "agx16_session.h"
 #include "AppleAgxWddmJ715.h"
@@ -311,6 +313,8 @@ struct j715_state {
     struct agxw_g17_boot_config config;
     struct agx16_session session;
     struct agxw_j715_probe *probe;
+    /* AgxwG15RecoverDiag for J715's same-boot recovery (G4), kept with the session */
+    struct agxw_g15_recover_diag recover_diag;
 };
 
 static BOOLEAN J715Zero(ULONG64 pa, SIZE_T bytes)
@@ -481,8 +485,17 @@ static void J715Lost(struct agxw_g17_boot *b)
     (void)agx16_session_set_pstate(&st->session, AGX16_PSTATE_BOOT);
 }
 
+static struct agxw_g15_recover_diag *J715RecoverDiag(struct agxw_g17_boot *b)
+{
+    struct j715_state *st = b != NULL ? (struct j715_state *)b->g16 : NULL;
+    return st != NULL ? &st->recover_diag : NULL;
+}
+
+/* Same-boot recovery (G4): the handshake and phase hooks are the job backend's, on this session;
+ * the session allows a recovery only on the G17R start (AgxwJ715BootRender sets it). */
 static const struct agxw_g16_backend g_j715_backend = {
     J715Run, J715Poll, J715Stop, J715ReadAsc, J715Session, J715Lost,
+    agxw_g16_job_backend_handshake, agxw_g16_job_backend_phase, J715RecoverDiag,
 };
 
 static const struct agxw_g17_boot_ops g_j715_boot_ops = {
@@ -593,6 +606,11 @@ int AgxwJ715BootRender(struct agxw_g17_boot *boot, struct agxw_g17_boot_config *
          * J715 is 6 (AgxwG17RenderInitialize). */
         st->session.settle_us = AGXW_G16_JOB_SETTLE_US;
         st->session.poll_us = 20;
+        /* G4: a halt for recovery (FirmwareData phase 1) is answered in place from here on
+         * (agxw_g16_job_recover), the snapshot recorded but not relied on (its layout is
+         * unverified: recover_snapshot stays off). The carrier job above ran without it: a halt
+         * there is still the boot's loss. Untested on the Air until session 189. */
+        st->session.recover = true;
     }
     out->boot_status = status;
     J715Report(out, st, t0);

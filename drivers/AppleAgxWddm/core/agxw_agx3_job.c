@@ -5539,10 +5539,10 @@ int agxw_g17_job_recover(struct agxw_g17_job *j)
 
     if (j == NULL || j->boot == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
-    /* J715 (G16G): the agx16 firmware session has no halt handshake (its boot
-     * is never agxw_g17_boot_recoverable): nothing touched. */
+    /* J715 (G16G): the agx16 session's own halt handshake at the 25G83 offsets (G4,
+     * agxw_g16_job_recover, modelled on G15C's); never the J813 rings below. */
     if (j->boot->config.g16 != NULL)
-        return AGXW_G17_JOB_ERR_BUSY;
+        return agxw_g16_job_recover(j);
     if (!agxw_g17_boot_recoverable(j->boot) || !j->published || j->faulted)
         return AGXW_G17_JOB_ERR_BUSY;
     r = &j->recovery;
@@ -5669,15 +5669,12 @@ void agxw_g17_job_fail_stop(struct agxw_g17_job *j, int status)
     if (j == NULL || j->boot == NULL || j->faulted)
         return;
     /* J715 (G16G): what is in flight is agx16's, not the J813 rings fault()
-     * reads back. Fault the job and its boot as agxw_g16_job.c does; its
-     * service then ends the job in flight (AGXW_G17_JOB_ERR_FIRMWARE). */
+     * reads back. agxw_g16_job_fail_stop drops it and faults the job and its
+     * boot (S1, the ASC stopped); its service then reports FIRMWARE. */
     if (j->boot->config.g16 != NULL)
     {
         (void)fail(j, status, 0u);
-        j->faulted = 1;
-        j->trace.faulted = 1;
-        j->trace.retained = 1;
-        agxw_g17_boot_fault(j->boot, AGXW_G17_BOOT_ERR_REPORT, (uint64_t)(int64_t)status);
+        agxw_g16_job_fail_stop(j, status, (uint64_t)(int64_t)status);
         return;
     }
     j->compute_reg_valid = 0;
