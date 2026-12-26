@@ -6,6 +6,7 @@
  * driver-range rule). Open and census, command checks, submit/busy/service/retire with the tag,
  * the proofs and timestamps, hand-off to a second VM (a new binding generation) and back, the
  * attachment lists, a TTBAT mismatch, a timeout that faults the boot and stops the ASC.
+ * G6's cases are listed where they run: above g6_tests (render coverage) and g6_timestamp_tests.
  *
  * G2 (FAILURE-MODES-g16g-25g83.md; the case names are the document's):
  *   - flush (C3): J715 never skips the direct WriteBack flush; other profiles keep upstream's rule;
@@ -41,36 +42,6 @@
  *     last answer cut to what was left), a halt every 300 ms with queues that never drain (at the
  *     1.5 s total, no window running out): recover fails, the KMD's fail-stop publishes S1 before the
  *     ASC stop; with the session's recovery off a halt is the loss it always was.
- *
- * G6, render coverage (the session set up as J715Run sets it: 2048 layers, growth, the partial store):
- *   - layers: a 6-layer cube map checked, prepared, posted as one layered pass and retired; 2049 layers
- *     refused (LAYERS); J715's bounds: 16385 pixels (DIMENSIONS), a 64 KiB tile buffer
- *     (TILEBUFFER_SIZE); a layered depth buffer whose last layer is not mapped (ADDRESS_RANGE);
- *   - growth through the KMD's prepare: the census grows at its end (its prefix unchanged), the new
- *     records mapped in the VM and accepted by the KMD's verifier, retired_target_count moves; a
- *     hand-off maps them into another VM; a job opened later has them; no prepare while a job is in
- *     flight; a submit without the prepare is refused as before;
- *   - refusal past the bound (UNSUPPORTED with agx16's -83, nothing grown), a chunk without RAM
- *     (ALLOCATION with -120, nothing faulted, the next prepare goes on);
- *   - partial render: the PB grows to its cap and is installed with the render (an InitBM), the render
- *     is admitted, its partial pass stores the bound depth;
- *   - recovery: a 64-layer render's TPC is cleared into its chunks before the answer.
- *
- * G6 part 2, firmware timestamps and soft faults (T1-T8, S1-S2; the counter at J715's 1 GHz):
- *   - gate off: agx16 leaves the ITS cells alone, a compute's and a render's timestamps are the boot counter
- *     before the post and at the retirement (one span for TA and FS, the last generation only), the ticks at
- *     the counter's rate, no calibration record, J715's GET_PARAMS byte for byte as before;
- *   - the gates: no enable while a job is in flight or without a session; enabled between jobs, the ticks are
- *     24 MHz; GPU_TIMESTAMPS_PUBLISHED only with the mode on, SOFT_FAULTS only with the firmware's word at 3;
- *     the fault reports agx16 drained;
- *   - gate on: each job's own ITS (the post cleared the cells), TA/FS pairs, 64 generations kept, the KMD's
- *     conversion (agxw_clock_ticks_to_ns at the job layer's rate) to exact nanosecond spans, monotonic across
- *     jobs; a job that writes no ITS or a pair whose end is before its start reads 0 and counts as missing; a
- *     start before the last end counts as backwards;
- *   - the measurement: seconds of jobs pin 24 MHz between hz_low and hz_high (within 0.1 %), 20 minutes within
- *     a few Hz; a counter window that reads backwards is no sample; a firmware at 25 MHz falls outside the
- *     bounds and its long jobs outside their windows; the bounds' arithmetic equals 128-bit integer division on
- *     20000 crafted records (carries out of every limb) and keeps its edge rules.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -590,6 +561,21 @@ static uint32_t census_snapshot(struct agxw_g17_job *job, uint64_t *va, uint64_t
     return n;
 }
 
+/*
+ * G6, render coverage (the session set up as J715Run sets it: 2048 layers, growth, the partial store):
+ *   - layers: a 6-layer cube map checked, prepared, posted as one layered pass and retired; 2049 layers
+ *     refused (LAYERS); J715's bounds: 16385 pixels (DIMENSIONS), a 64 KiB tile buffer
+ *     (TILEBUFFER_SIZE); a layered depth buffer whose last layer is not mapped (ADDRESS_RANGE);
+ *   - growth through the KMD's prepare: the census grows at its end (its prefix unchanged), the new
+ *     records mapped in the VM and accepted by the KMD's verifier, retired_target_count moves; a
+ *     hand-off maps them into another VM; a job opened later has them; no prepare while a job is in
+ *     flight; a submit without the prepare is refused as before;
+ *   - refusal past the bound (UNSUPPORTED with agx16's -83, nothing grown), a chunk without RAM
+ *     (ALLOCATION with -120, nothing faulted, the next prepare goes on);
+ *   - partial render: the PB grows to its cap and is installed with the render (an InitBM), the render
+ *     is admitted, its partial pass stores the bound depth;
+ *   - recovery: a 64-layer render's TPC is cleared into its chunks before the answer.
+ */
 static void g6_tests(struct agxw_g17_job *job, struct vmx *A, struct vmx *B, const struct agxw_g17_job_vm *jvmA,
                      const struct agxw_g17_job_vm *jvmB, uint64_t ttbA, uint64_t ttbB)
 {
@@ -764,7 +750,23 @@ static void g6_tests(struct agxw_g17_job *job, struct vmx *A, struct vmx *B, con
 #undef G6CMD
 }
 
-/* ======== G6 part 2: firmware timestamps and soft faults (FAILURE-MODES-g16g-25g83.md T1-T8, S1-S2) ======== */
+/* ======== G6 part 2: firmware timestamps and soft faults (FAILURE-MODES-g16g-25g83.md T1-T8, S1-S2) ========
+ * The cases, with the boot counter at J715's 1 GHz:
+ *   - gate off: agx16 leaves the ITS cells alone, a compute's and a render's timestamps are the boot counter
+ *     before the post and at the retirement (one span for TA and FS, the last generation only), the ticks at
+ *     the counter's rate, no calibration record, J715's GET_PARAMS byte for byte as before;
+ *   - the gates: no enable while a job is in flight or without a session; enabled between jobs, the ticks are
+ *     24 MHz; GPU_TIMESTAMPS_PUBLISHED only with the mode on, SOFT_FAULTS only with the firmware's word at 3;
+ *     the fault reports agx16 drained;
+ *   - gate on: each job's own ITS (the post cleared the cells), TA/FS pairs, 64 generations kept, the KMD's
+ *     conversion (agxw_clock_ticks_to_ns at the job layer's rate) to exact nanosecond spans, monotonic across
+ *     jobs; a job that writes no ITS or a pair whose end is before its start reads 0 and counts as missing; a
+ *     start before the last end counts as backwards;
+ *   - the measurement: seconds of jobs pin 24 MHz between hz_low and hz_high (within 0.1 %), 20 minutes within
+ *     a few Hz; a counter window that reads backwards is no sample; a firmware at 25 MHz falls outside the
+ *     bounds and its long jobs outside their windows; the bounds' arithmetic equals 128-bit integer division on
+ *     20000 crafted records (carries out of every limb) and keeps its edge rules.
+ */
 
 #define ITS_EPOCH UINT64_C(0x100000000) /* where the fake firmware's ITS clock stands at t = 0 */
 static uint64_t its_at(uint64_t t_us, uint64_t ticks_per_us) { return ITS_EPOCH + t_us * ticks_per_us; }

@@ -94,51 +94,6 @@ int agxw_g16_job_read_timestamps(const struct agxw_g17_job *job, uint32_t genera
                                  uint64_t *frag_start, uint64_t *frag_end);
 int agxw_g16_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                          uint64_t *start_out, uint64_t *end_out);
-int agxw_g16_job_handoff_ready(struct agxw_g17_job *job);
-uint32_t agxw_g16_job_collect_objects(struct agxw_g17_job *job,
-                                      const struct agxw_g17_job_object **out, uint32_t capacity);
-int agxw_g16_job_scrub(struct agxw_g17_job *job);
-int agxw_g16_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm,
-                           uint32_t flags);
-int agxw_g16_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm);
-int agxw_g16_job_ta_split_ready_at(const struct agxw_g17_job *job, uint32_t expected_outer_head);
-void agxw_g16_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
-                                 struct agxw_g17_stall_progress *out);
-
-/* ---- Same-boot recovery (G4; FAILURE-MODES-g16g-25g83.md R1) -----------------------------------
- * With the session's recovery set (the J715 G17R start sets it), a job whose firmware halts for
- * recovery (FirmwareData phase 1) is no loss: service returns AGXW_G17_JOB_ERR_FIRMWARE with the job
- * still in flight and the boot unfaulted, and the KMD either recovers in place (agxw_g17_job_recover,
- * here agxw_g16_job_recover) or fails stop (agxw_g16_job_fail_stop). A timeout without a phase 1
- * stays a loss. Modelled on agxw_g15_job_recover: (1) the handshake (agxw_g16_boot_recover; agx16
- * clears an unfinished TA stage's TPC storage at phase 1, before its answer), (2) the drain, answering
- * at most AGXW_G16_JOB_RECOVER_MAX_HALTS further halts; the attempt ends within
- * AGXW_G16_JOB_RECOVER_TOTAL_US and each drain within AGXW_G16_JOB_RECOVER_WINDOW_US of its handshake,
- * both checked before every further answer too (G15C skips them there), and a further answer waits at
- * most what is left of the total, so DeviceLock is held that long at most (consumed and idle for 20 ms
- * is drained: aborted work writes no stamps), (3) agx16's resync (the job in flight ends with its
- * ordinal, every completion sign gets the value a finished job leaves, the compute unit and pass slot
- * are scrubbed, the next compute and render install their units again, a new binding generation),
- * then the job layer: the aborted generation counts as done, nothing armed, the next submit needs its
- * own command. Returns 0, STATE (nothing to recover on), FIRMWARE (a handshake or the rings failed) or
- * TIMEOUT (the drain did not end in its window or the total, a further answer that ran out of the
- * total included); the step that ended it is in AgxwG15RecoverDiag. Built and host-tested; untested
- * on the Air (session 189). */
-#define AGXW_G16_JOB_RECOVER_MAX_HALTS 32u
-#define AGXW_G16_JOB_RECOVER_TOTAL_US 1500000u
-#define AGXW_G16_JOB_RECOVER_WINDOW_US 500000u
-#define AGXW_G16_JOB_RECOVER_IDLE_US 20000u
-int agxw_g16_job_recover(struct agxw_g17_job *job);
-/* A recovery that failed or was not tried: the job in flight dropped, the job and the boot faulted
- * (S1 published, the ASC stopped), as every other loss. */
-void agxw_g16_job_fail_stop(struct agxw_g17_job *job, int status, uint64_t detail);
-/* The backend's recovery hooks (struct agxw_g16_backend handshake and phase) on the session its
- * session hook names; the KMD's J715 backend wires them. */
-struct agxw_g16_halt;
-int agxw_g16_job_backend_handshake(struct agxw_g17_boot *b, int has_inflight,
-                                   void (*on_phase1)(void *ctx), void *ctx, uint32_t limit_us,
-                                   struct agxw_g16_halt *out);
-uint32_t agxw_g16_job_backend_phase(struct agxw_g17_boot *b);
 
 /* ---- Firmware timestamps and soft faults (G6, part 2; FAILURE-MODES-g16g-25g83.md T1-T8, S1-S2) ----------
  * Off by default: read_timestamps and read_compute_timestamps give the CPU counter spans of before G6 (the boot
@@ -207,6 +162,52 @@ int agxw_g16_job_timestamp_calibration(const struct agxw_g17_job *job, struct ag
  * both 0 with fewer than two samples, no counter rate, or a latest end not after the first start; hz_high
  * UINT64_MAX when the latest post is not after the first retirement; UINT64_MAX for a quotient past 64 bits. */
 void agxw_g16_ts_calib_bounds(struct agxw_g16_ts_calib *c);
+
+int agxw_g16_job_handoff_ready(struct agxw_g17_job *job);
+uint32_t agxw_g16_job_collect_objects(struct agxw_g17_job *job,
+                                      const struct agxw_g17_job_object **out, uint32_t capacity);
+int agxw_g16_job_scrub(struct agxw_g17_job *job);
+int agxw_g16_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm,
+                           uint32_t flags);
+int agxw_g16_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm);
+int agxw_g16_job_ta_split_ready_at(const struct agxw_g17_job *job, uint32_t expected_outer_head);
+void agxw_g16_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
+                                 struct agxw_g17_stall_progress *out);
+
+/* ---- Same-boot recovery (G4; FAILURE-MODES-g16g-25g83.md R1) -----------------------------------
+ * With the session's recovery set (the J715 G17R start sets it), a job whose firmware halts for
+ * recovery (FirmwareData phase 1) is no loss: service returns AGXW_G17_JOB_ERR_FIRMWARE with the job
+ * still in flight and the boot unfaulted, and the KMD either recovers in place (agxw_g17_job_recover,
+ * here agxw_g16_job_recover) or fails stop (agxw_g16_job_fail_stop). A timeout without a phase 1
+ * stays a loss. Modelled on agxw_g15_job_recover: (1) the handshake (agxw_g16_boot_recover; agx16
+ * clears an unfinished TA stage's TPC storage at phase 1, before its answer), (2) the drain, answering
+ * at most AGXW_G16_JOB_RECOVER_MAX_HALTS further halts; the attempt ends within
+ * AGXW_G16_JOB_RECOVER_TOTAL_US and each drain within AGXW_G16_JOB_RECOVER_WINDOW_US of its handshake,
+ * both checked before every further answer too (G15C skips them there), and a further answer waits at
+ * most what is left of the total, so DeviceLock is held that long at most (consumed and idle for 20 ms
+ * is drained: aborted work writes no stamps), (3) agx16's resync (the job in flight ends with its
+ * ordinal, every completion sign gets the value a finished job leaves, the compute unit and pass slot
+ * are scrubbed, the next compute and render install their units again, a new binding generation),
+ * then the job layer: the aborted generation counts as done, nothing armed, the next submit needs its
+ * own command. Returns 0, STATE (nothing to recover on), FIRMWARE (a handshake or the rings failed) or
+ * TIMEOUT (the drain did not end in its window or the total, a further answer that ran out of the
+ * total included); the step that ended it is in AgxwG15RecoverDiag. Built and host-tested; untested
+ * on the Air (session 189). */
+#define AGXW_G16_JOB_RECOVER_MAX_HALTS 32u
+#define AGXW_G16_JOB_RECOVER_TOTAL_US 1500000u
+#define AGXW_G16_JOB_RECOVER_WINDOW_US 500000u
+#define AGXW_G16_JOB_RECOVER_IDLE_US 20000u
+int agxw_g16_job_recover(struct agxw_g17_job *job);
+/* A recovery that failed or was not tried: the job in flight dropped, the job and the boot faulted
+ * (S1 published, the ASC stopped), as every other loss. */
+void agxw_g16_job_fail_stop(struct agxw_g17_job *job, int status, uint64_t detail);
+/* The backend's recovery hooks (struct agxw_g16_backend handshake and phase) on the session its
+ * session hook names; the KMD's J715 backend wires them. */
+struct agxw_g16_halt;
+int agxw_g16_job_backend_handshake(struct agxw_g17_boot *b, int has_inflight,
+                                   void (*on_phase1)(void *ctx), void *ctx, uint32_t limit_us,
+                                   struct agxw_g16_halt *out);
+uint32_t agxw_g16_job_backend_phase(struct agxw_g17_boot *b);
 
 #if defined(__cplusplus)
 }
