@@ -4,6 +4,7 @@
  * core's asynchronous job calls. See agxw_g16_job.h.
  */
 #include "agxw_g16_job.h"
+#include "agxw_agx3_params.h"
 #include "agxw_g15_boot.h"
 #include "agxw_g16_boot.h"
 #include "agxw_kernel_uat.h"
@@ -59,6 +60,12 @@ struct agxw_g16_job_state
     uint32_t halted;
     uint32_t phase1_answers;
     uint32_t recoveries;
+    /* G6 part 2, firmware timestamps (agx16's its_per_job): the ITS of the last 64 retired renders and
+     * computes by generation (G15C's r_ts_cache and cp_ts_cache), and the measurement against the boot
+     * counter. Untouched with the mode off. */
+    struct { uint32_t gen, pad; uint64_t ts[4]; } r_its[64];
+    struct { uint32_t gen, pad; uint64_t ts[2]; } c_its[64];
+    struct agxw_g16_ts_calib cal;
 };
 
 static struct agxw_g16_job_state *g16_state(const struct agxw_g17_job *j)
@@ -700,6 +707,154 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
     return 0;
 }
 
+/* ---- Firmware timestamps (G6, part 2; FAILURE-MODES-g16g-25g83.md T1-T8) -------------------------
+ *
+ * With agx16's its_per_job (agxw_g16_job_enable_firmware_timestamps, behind the J715 start's gate) the
+ * retirement keeps the firmware's ITS of each job by generation, as G15C's g15_retire_ready_engines keeps its
+ * units' ITS (r_ts_cache, cp_ts_cache), and measures it against the boot counter. Without it nothing here runs. */
+
+/* the record's layout, which targets/j715/tools/decode-j715-tscalib.py reads */
+_Static_assert(sizeof(struct agxw_g16_ts_calib) == 160u && offsetof(struct agxw_g16_ts_calib, first) == 48u &&
+                   offsetof(struct agxw_g16_ts_calib, last) == 88u &&
+                   offsetof(struct agxw_g16_ts_calib, hz_low) == 144u,
+               "agxw_g16_ts_calib is 160 bytes as AgxwJ715TsCalib's decoder reads it");
+
+static int g16_its_mode(const struct agxw_g16_job_state *gs)
+{
+    return gs != NULL && gs->s != NULL && gs->s->its_per_job ? 1 : 0;
+}
+
+/* a * b as 128 bits (hi, lo), exactly: 32-bit limbs, no compiler helper (the kernel links none) */
+static void mul128(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+{
+    const uint64_t al = a & 0xffffffffu, ah = a >> 32, bl = b & 0xffffffffu, bh = b >> 32;
+    const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl;
+    const uint64_t mid = (ll >> 32) + (lh & 0xffffffffu) + (hl & 0xffffffffu);
+    *lo = (ll & 0xffffffffu) | (mid << 32);
+    *hi = ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+}
+
+/* a * b > c * d, exactly */
+static int mul_gt(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    uint64_t h1, l1, h2, l2;
+    mul128(a, b, &h1, &l1);
+    mul128(c, d, &h2, &l2);
+    return h1 > h2 || (h1 == h2 && l1 > l2);
+}
+
+/* floor(a * b / d), exactly (restoring division of the 128-bit product); UINT64_MAX when d is 0 or 2^63 or more
+ * (no counter window is) or the quotient needs more than 64 bits */
+static uint64_t mul_div(uint64_t a, uint64_t b, uint64_t d)
+{
+    uint64_t hi, lo, q = 0u, r;
+    mul128(a, b, &hi, &lo);
+    if (d == 0u || (d >> 63) != 0u || hi >= d)
+        return UINT64_MAX;
+    r = hi; /* below d, so below 2^63: r << 1 never loses a bit */
+    for (int i = 63; i >= 0; i--)
+    {
+        r = (r << 1) | ((lo >> i) & 1u);
+        q <<= 1;
+        if (r >= d)
+        {
+            r -= d;
+            q |= 1u;
+        }
+    }
+    return q;
+}
+
+/* One retirement's sample (T2, T4, T5): seqlock-style, so a reader that copies the record without the
+ * KMD's DeviceLock (the journal flush) can tell a torn copy. */
+static void its_sample(struct agxw_g17_job *job, struct agxw_g16_job_state *gs, uint32_t kind,
+                       uint32_t generation, uint64_t start, uint64_t end, uint64_t post, uint64_t retire)
+{
+    struct agxw_g16_ts_calib *c = &gs->cal;
+    volatile uint32_t *updates = &c->updates;
+    *updates = *updates + 1u;
+    g16_barrier(job->boot);
+    if (start == 0u || end < start || retire < post)
+    {
+        c->missing++; /* no ITS, or the counter read backwards between CPUs (I3) */
+    }
+    else
+    {
+        const struct agxw_g16_ts_sample smp = {start, end, post, retire, kind, generation};
+        if (c->samples == 0u)
+            c->first = smp;
+        else if (start < c->last.its_end)
+            c->backwards++;
+        /* the job, at the rate the KMD converts at, longer than the counter saw it in flight */
+        const uint64_t counter_hz = job->boot->config.counter_hz;
+        if (counter_hz != 0u && mul_gt(end - start, counter_hz, retire - post, AGXW_G16_JOB_ITS_HZ))
+            c->outside++;
+        if (end - start > c->max_its_span)
+        {
+            c->max_its_span = end - start;
+            c->max_cpu_span = retire - post;
+        }
+        c->last = smp;
+        c->samples++;
+    }
+    g16_barrier(job->boot);
+    *updates = *updates + 1u;
+}
+
+/* The retired job's ITS (agx16's result), kept by generation; a pair the firmware did not write, or whose end is
+ * before its start, is 0 (T4). The sample spans the job: compute start to end, render TA start to FS end. */
+static void its_retired(struct agxw_g17_job *job, struct agxw_g16_job_state *gs, uint32_t kind,
+                        uint32_t generation, const struct agx16_job_result *res, uint64_t post,
+                        uint64_t retire)
+{
+    uint64_t ts[4] = {res->its[0], res->its[1], res->its[2], res->its[3]};
+    for (uint32_t p = 0; p < 2u; p++)
+        if (ts[2u * p] == 0u || ts[2u * p + 1u] < ts[2u * p])
+            ts[2u * p] = ts[2u * p + 1u] = 0u;
+    if (kind == AGX16_JOB_COMPUTE)
+    {
+        gs->c_its[generation & 63u].gen = generation;
+        gs->c_its[generation & 63u].ts[0] = ts[0];
+        gs->c_its[generation & 63u].ts[1] = ts[1];
+        its_sample(job, gs, kind, generation, ts[0], ts[1], post, retire);
+    }
+    else
+    {
+        gs->r_its[generation & 63u].gen = generation;
+        memcpy(gs->r_its[generation & 63u].ts, ts, sizeof(ts));
+        its_sample(job, gs, kind, generation, ts[0], ts[3], post, retire);
+    }
+}
+
+static int its_read_render(const struct agxw_g16_job_state *gs, uint32_t generation, uint64_t *ta_start,
+                           uint64_t *ta_end, uint64_t *frag_start, uint64_t *frag_end)
+{
+    if (generation == 0u || gs->r_its[generation & 63u].gen != generation)
+        return 0;
+    const uint64_t *ts = gs->r_its[generation & 63u].ts;
+    if (ta_start != NULL)
+        *ta_start = ts[0];
+    if (ta_end != NULL)
+        *ta_end = ts[1];
+    if (frag_start != NULL)
+        *frag_start = ts[2];
+    if (frag_end != NULL)
+        *frag_end = ts[3];
+    return 1;
+}
+
+static int its_read_compute(const struct agxw_g16_job_state *gs, uint32_t generation, uint64_t *start,
+                            uint64_t *end)
+{
+    if (generation == 0u || gs->c_its[generation & 63u].gen != generation)
+        return 0;
+    if (start != NULL)
+        *start = gs->c_its[generation & 63u].ts[0];
+    if (end != NULL)
+        *end = gs->c_its[generation & 63u].ts[1];
+    return 1;
+}
+
 /* ---- Render (phase C) ------------------------------------------------------------------- */
 
 /* G6: room in pass slot 0 for the render before its post, with nothing in flight (the KMD publishes
@@ -904,6 +1059,8 @@ int agxw_g16_job_read_timestamps(const struct agxw_g17_job *job, uint32_t genera
     /* counter ticks measured by the CPU: one span covers both stages (agx16 publishes TA
      * and FS together) */
     const struct agxw_g16_job_state *gs = g16_state(job);
+    if (g16_its_mode(gs)) /* G6: the firmware's TA and FS timestamps instead */
+        return its_read_render(gs, generation, ta_start, ta_end, frag_start, frag_end);
     if (gs == NULL || generation == 0u || generation != gs->last_render_generation ||
         gs->last_render_start_ns == 0u || gs->last_render_end_ns <= gs->last_render_start_ns)
         return 0;
@@ -1052,6 +1209,8 @@ int agxw_g16_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_
                                          uint64_t *start_out, uint64_t *end_out)
 {
     const struct agxw_g16_job_state *gs = g16_state(job);
+    if (g16_its_mode(gs)) /* G6: the firmware's start and end instead */
+        return its_read_compute(gs, generation, start_out, end_out);
     if (gs == NULL || generation == 0u || generation != gs->last_generation ||
         gs->last_start_ns == 0u || gs->last_end_ns <= gs->last_start_ns)
         return 0;
@@ -1214,6 +1373,9 @@ int agxw_g16_job_service(struct agxw_g17_job *job, uint64_t *tag)
         gs->last_render_end_ns = g16_counter(job->boot);
         job->generation = gs->inflight_generation;
     }
+    if (g16_its_mode(gs)) /* G6: the job's firmware timestamps, against the counter values just taken */
+        its_retired(job, gs, kind, gs->inflight_generation, &res, gs->inflight_start_ns,
+                    kind == AGX16_JOB_COMPUTE ? gs->last_end_ns : gs->last_render_end_ns);
     gs->inflight_kind = 0u;
     gs->inflight_generation = 0u;
     job->inflight_generation = 0u;
@@ -1663,4 +1825,100 @@ void agxw_g16_job_fail_stop(struct agxw_g17_job *job, int status, uint64_t detai
     /* job_fault faults the boot only for a published job */
     if (job->boot != NULL && !job->boot->faulted)
         agxw_g17_boot_fault(job->boot, AGXW_G17_BOOT_ERR_REPORT, detail);
+}
+
+/* ---- Firmware timestamps and soft faults: the gates' side (G6, part 2) --------------------------------------- */
+
+int agxw_g16_job_enable_firmware_timestamps(struct agxw_g17_boot *b)
+{
+    struct agx16_session *s = g16_session(b);
+    if (s == NULL || !b->running || b->faulted)
+        return AGXW_G17_JOB_ERR_STATE;
+    if (agx16_session_busy(s) != 0u)
+        return AGXW_G17_JOB_ERR_BUSY; /* the mode changes only between jobs (T8) */
+    s->its_per_job = true;
+    return 0;
+}
+
+int agxw_g16_job_firmware_timestamps(const struct agxw_g17_boot *b)
+{
+    const struct agx16_session *s = g16_session(b);
+    return s != NULL && s->its_per_job ? 1 : 0;
+}
+
+uint64_t agxw_g16_job_timestamp_hz(const struct agxw_g17_boot *b)
+{
+    if (agxw_g16_job_firmware_timestamps(b))
+        return AGXW_G16_JOB_ITS_HZ;
+    return (b != NULL && b->config.counter_hz != 0u) ? b->config.counter_hz : UINT64_C(24000000);
+}
+
+int agxw_g16_job_soft_faults(const struct agxw_g17_boot *b)
+{
+    const struct agx16_session *s = g16_session(b);
+    const uint8_t *globals = s != NULL ? s->obj[AGX16_GLOBALS].cpu : NULL;
+    return globals != NULL && agx16_get32(globals, AGX16_GLOBALS_SOFT_FAULTS) == AGX16_SOFT_FAULTS_ON ? 1 : 0;
+}
+
+uint64_t agxw_g16_job_gated_features(const struct agxw_g17_boot *b, uint32_t gates)
+{
+    uint64_t features = 0u;
+    if ((gates & AGXW_G16_GATE_TIMESTAMPS) != 0u && agxw_g16_job_firmware_timestamps(b))
+        features |= AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED;
+    if ((gates & AGXW_G16_GATE_SOFT_FAULTS) != 0u && agxw_g16_job_soft_faults(b))
+        features |= AGXW_G17_FEATURE_SOFT_FAULTS;
+    return features;
+}
+
+uint32_t agxw_g16_job_fault_events(const struct agxw_g17_boot *b, uint32_t last[4])
+{
+    const struct agx16_session *s = g16_session(b);
+    if (last != NULL)
+        for (uint32_t i = 0; i < 4u; i++)
+            last[i] = s != NULL ? s->rec.last_fault_event[i] : 0u;
+    return s != NULL ? s->rec.fault_events : 0u;
+}
+
+int agxw_g16_job_timestamp_calibration(const struct agxw_g17_job *job, struct agxw_g16_ts_calib *out)
+{
+    const struct agxw_g16_job_state *gs = g16_state(job);
+    if (out == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+    if (gs == NULL || job->boot == NULL || !g16_its_mode(gs))
+        return AGXW_G17_JOB_ERR_STATE;
+    /* the journal flush reads without DeviceLock: an odd or changed count is a torn copy */
+    const volatile uint32_t *updates = &gs->cal.updates;
+    const uint32_t before = *updates;
+    g16_barrier(job->boot);
+    memcpy(out, &gs->cal, sizeof(*out));
+    g16_barrier(job->boot);
+    if ((before & 1u) != 0u || *updates != before)
+    {
+        memset(out, 0, sizeof(*out));
+        return AGXW_G17_JOB_ERR_BUSY;
+    }
+    out->magic = AGXW_G16_TS_CALIB_MAGIC;
+    out->version = AGXW_G16_TS_CALIB_VERSION;
+    out->size = (uint32_t)sizeof(*out);
+    out->its_hz = AGXW_G16_JOB_ITS_HZ;
+    out->counter_hz = job->boot->config.counter_hz;
+    agxw_g16_ts_calib_bounds(out);
+    return 0;
+}
+
+void agxw_g16_ts_calib_bounds(struct agxw_g16_ts_calib *c)
+{
+    if (c == NULL)
+        return;
+    c->hz_low = c->hz_high = 0u;
+    /* first start .. latest end took at least (latest post - first retirement) and at most (latest retirement
+     * - first post) counter ticks (T2) */
+    const struct agxw_g16_ts_sample *a = &c->first, *z = &c->last;
+    if (c->samples < 2u || c->counter_hz == 0u || z->its_end <= a->its_start || z->cpu_retire <= a->cpu_post)
+        return;
+    const uint64_t ticks = z->its_end - a->its_start;
+    c->hz_low = mul_div(ticks, c->counter_hz, z->cpu_retire - a->cpu_post);
+    c->hz_high = z->cpu_post > a->cpu_retire ? mul_div(ticks, c->counter_hz, z->cpu_post - a->cpu_retire)
+                                             : UINT64_MAX;
 }

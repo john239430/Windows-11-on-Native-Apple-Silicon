@@ -820,6 +820,7 @@ run_suite plain agxw-g16-job "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Werr
     -I "$root/core" -I "$root/g16" \
     -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
     -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
+    -I "$root/../AppleAgxGpu/cores/agx-time-core" \
     "$root/tests/AgxwG16JobTests.c" \
     "$root/core/agxw_agx3_job.c" \
     "$root/core/agxw_g16_job.c" \
@@ -846,6 +847,9 @@ run_suite plain agxw-g16-job "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Werr
     "$root/core/agxw_profile.c" \
     "$root/core/agxw_contract.c" \
     "$root/core/agxw_agx3_graph.c" \
+    "$root/core/agxw_clock.c" \
+    "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
+    "$root/core/agxw_agx3_params.c" \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
     "$root/g16/agx16_session.c" \
     "$root/g16/agx16_initdata.c" \
@@ -1168,6 +1172,7 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/core" -I "$root/g16" \
         -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
+        -I "$root/../AppleAgxGpu/cores/agx-time-core" \
         "$root/tests/AgxwG16JobTests.c" \
         "$root/core/agxw_agx3_job.c" \
         "$root/core/agxw_g16_job.c" \
@@ -1194,6 +1199,9 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_profile.c" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_agx3_graph.c" \
+        "$root/core/agxw_clock.c" \
+        "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
+        "$root/core/agxw_agx3_params.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
         "$root/g16/agx16_session.c" \
         "$root/g16/agx16_initdata.c" \
