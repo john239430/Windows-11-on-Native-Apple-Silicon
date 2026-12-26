@@ -24,9 +24,13 @@ as Triton → DXVK → Windows' `vulkan-1.dll` (System32; DXVK asks for it by na
 program would win) → this package's `vulkan_aurora.dll`, found by the loader as above, which then submits on the
 D3D runtime's own device (Mesa's runtime-device bridge: Triton sets `HONEYKRISP_RT_DEVICE=1` for an admitted
 process, and Mesa finds Triton by its module name). That bridge needs submit private v6, which this start offers
-for offscreen work only: a v6 submit that names a primary write is refused (AppleAgxWddm G5,
-`drivers/AppleAgxWddm/FAILURE-MODES-g16g-25g83.md` section H). Mesa decides v6 from the adapter identity alone, so
-the Vulkan driver sends v6 on this adapter too.
+for offscreen work (AppleAgxWddm G5). Since package 0.2.715.11 (G5b) it takes every well-formed v6 record, its write
+vector included: Mesa declares there every write the CPU or another process may read, and G5's refusal of any such
+write was what failed session 190 (`drivers/AppleAgxWddm/FAILURE-MODES-g16g-25g83.md` section H,
+`research/g5b-v6-diagnosis.md` in the windows-boot-air tree). Mesa decides v6 from the adapter identity alone, so the
+Vulkan driver sends v6 on this adapter too. The driver-key DWORD `AgxwJ715OffscreenV6` (the package writes 1) set to
+0 before a start turns the offer off: the adapter then reports submit private v5 as before G5, Vulkan and D3D12 send
+v3 as in session 188, and D3D11 gets no device. A session can set it next to `AgxwRenderArm` to compare the two.
 
 Triton admits a process only through its first-draw switches in this device's driver key, which it finds through
 the service's `Enum` key: `AgxwFirstDrawAll` = 0x4631334A ('J13F', any process but dwm.exe) or `AgxwFirstDrawTest`
@@ -52,8 +56,8 @@ through that Mesa's winsys core and chip table.
    (`gpu/vkprobe`, `gpu/vktests`), or the Direct3D probes in `gpu/vkprobe` on this adapter by name or LUID
    (`--adapter AppleAgxWddm`): `d3dcompute --dxbc` and `d3dgolden --dxbc` (D3D12), `d3d11probe --system-hardware`
    and `d3d11clear` (D3D11; these need a first-draw switch). Each prints an `identity:` line naming the adapter's
-   LUID, its kernel driver's identity (AppleAgxWddm's says `submit_max=6`) and the user-mode driver the runtime
-   loaded, so a run on agx16kmd's adapter cannot pass for this one.
+   LUID, its kernel driver's identity (AppleAgxWddm's says `submit_max=6`, or 5 with `AgxwJ715OffscreenV6` = 0)
+   and the user-mode driver the runtime loaded, so a run on agx16kmd's adapter cannot pass for this one.
 4. The next start is un-armed again and fails closed; remove the device and turn the other driver's GPU boot
    back on. Removing the device does not remove the package's `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` value:
    delete it with the package, or every Vulkan program keeps loading `vulkan_aurora.dll` (which then finds no
@@ -88,5 +92,13 @@ Status:
 - Package 0.2.715.12: G3, G4, G5 and G6 together (the j715 branch after the G6 merge).
 - Package 0.2.715.7 (0.2.715.6 plus Direct3D, step G5: submit private v6 for offscreen work, the D3D11 and D3D12
   drivers registered), session 190 (2026-12-26): the D3D runtime loads AuroraD3D11Triton.dll and AuroraD3D12.dll
-  for this adapter and DXGI lists it; journal clean, adapter up, GPU-side results exact; but with v6 the CPU sees
-  zeros where the GPU wrote and fence waits end as device lost (16 of 30 checks passed). Fix: step G5b.
+  for this adapter and DXGI lists it; the adapter stayed up and the GPU's own work was exact (the tiled cube, read
+  back by the GPU, matches session 188 byte for byte); but every check that reads results back failed (16 of 30
+  passed). The driver had refused every v6 submit that declared a write: 12 refused fences, which the session's
+  journal check did not count. Those jobs never ran; Windows completed their fences anyway and put each device in
+  error, so the CPU read memory the GPU never wrote and the next submit reported the device lost.
+- Package 0.2.715.11 (0.2.715.7 plus step G5b: v6 records with writes taken, the switch `AgxwJ715OffscreenV6`;
+  the same user-mode drivers), session 201 (2026-12-26): 31 of 31 checks; Direct3D 11 (clear/copy/map 4096 of 4096,
+  compute and draw verified) and Direct3D 12 (compute exact, corpus 4 of 4) on this adapter, Vulkan exact under
+  v6, 0 refusals, no fault.
+- Package 0.2.715.13: G3 to G6 and G5b together (the j715 branch after the G5b merge).

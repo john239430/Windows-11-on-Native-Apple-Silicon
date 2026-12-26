@@ -12,9 +12,14 @@
  *   - flush (C3): J715 never skips the direct WriteBack flush; other profiles keep upstream's rule;
  *   - context (F8): a queue's USC base is 2^40 only;
  *   - G5, offscreen v6: only J715's render-only start offers submit private v6
- *     (agxw_profile_offscreen_v6); J715 takes v6 without a primary write and refuses every v6
- *     submit that declares one, keeps v1/v3/v5; every other profile answers every v6 record as
+ *     (agxw_profile_offscreen_v6), keeps v1/v3/v5; every other profile answers every v6 record as
  *     before (checked against the pre-G5 rule);
+ *   - G5b (research/g5b-v6-diagnosis.md): J715 takes v6 records with writes, by the generic v6
+ *     rule (G5 refused every one: session 190's 12 refused fences), session 190's records in
+ *     Mesa's shape included, and still refuses every malformed one; the driver-key switch
+ *     AgxwJ715OffscreenV6 at 0 makes no offer and keeps the pre-G5 identity (v5), any other value
+ *     is the default; on the live job, session 190's refused submits are admitted, posted and
+ *     retired with their own fences;
  *   - settle (P3, P4, P6, I3): needs_settle once the last stage's stamp lands, not for a pipe's
  *     first job; the KMD's spin (25 service calls 2 us apart) retires a compute and a render at
  *     AGXW_G16_JOB_SETTLE_US and not at 100 us; a sign that drops, or a counter that steps back,
@@ -527,10 +532,11 @@ static void context_tests(void)
     CHECK(agxw_profile_context_private_validate(prof, &c, sizeof c) == -1, "context: USC base 2^41 refused");
 }
 
-/* ======== G5: submit private v6 for offscreen work (research/glass-plan-2026-12-25.md, G5 (a)) ======== */
+/* ======== G5: submit private v6 for offscreen work (research/glass-plan-2026-12-25.md, G5 (a)) ========
+ * ======== G5b: its write vector and its switch (research/g5b-v6-diagnosis.md) ======== */
 
-/* A v6 record: header, `reads` read ranges from 4 GiB, then `writes` primary-write ranges from
- * 8 GiB (16 KiB each, user VA on every profile: below every driver range and G14's carve-out). */
+/* A v6 record: header, `reads` read ranges from 4 GiB, then `writes` write ranges from 8 GiB
+ * (16 KiB each, user VA on every profile: below every driver range and G14's carve-out). */
 static uint32_t v6_blob(uint8_t *buf, uint32_t reads, uint32_t writes, uint32_t flags)
 {
     struct agxw_submit_private_v6 h;
@@ -553,7 +559,47 @@ static uint32_t v6_blob(uint8_t *buf, uint32_t reads, uint32_t writes, uint32_t 
     return off;
 }
 
-/* What agxw_profile_submit_private_validate answered for v6 before G5, for every profile. */
+/* A v6 record as Mesa builds it on J715 (agx_device_d3dkmt.c, the v6 branch of the submit):
+ * flags READ_SET_COMPLETE | PRIMARY_WRITE_SET_COMPLETE | HOST_WRITES_RELEASED (+ `extra`), then
+ * the read vector (whole 64 KiB BOs in the data window from 0x50_0000_0000, touching), then the
+ * write vector: first the BOs the job both reads and writes (every second read BO: a CPU-visible
+ * buffer a compute writes is in both vectors), then targets of its own (256 KiB render targets
+ * and copy destinations from 0x58_0000_0000, touching). Each vector ascending, no overlap. */
+static uint32_t v6_mesa_shape(uint8_t *buf, uint32_t reads, uint32_t writes, uint32_t extra)
+{
+    struct agxw_submit_private_v6 h;
+    struct agxw_submit_read_range r;
+    uint32_t off = (uint32_t)sizeof h;
+    memset(&h, 0, sizeof h);
+    h.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
+    h.base.struct_size = (uint32_t)sizeof h;
+    h.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE | AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE |
+                   AGXW_SUBMIT_HOST_WRITES_RELEASED | extra;
+    h.read_range_count = reads;
+    h.primary_write_range_count = writes;
+    memcpy(buf, &h, sizeof h);
+    for (uint32_t i = 0; i < reads; i++) {
+        r.gpu_va = UINT64_C(0x5000000000) + (uint64_t)i * 0x10000u;
+        r.length = 0x10000u;
+        memcpy(buf + off, &r, sizeof r);
+        off += (uint32_t)sizeof r;
+    }
+    for (uint32_t i = 0; i < writes; i++) {
+        if (2u * i < reads) {
+            r.gpu_va = UINT64_C(0x5000000000) + (uint64_t)(2u * i) * 0x10000u;
+            r.length = 0x10000u;
+        } else {
+            r.gpu_va = UINT64_C(0x5800000000) + (uint64_t)i * 0x40000u;
+            r.length = 0x40000u;
+        }
+        memcpy(buf + off, &r, sizeof r);
+        off += (uint32_t)sizeof r;
+    }
+    return off;
+}
+
+/* The generic v6 rule: what agxw_profile_submit_private_validate answered for v6 before G5, on
+ * every profile, J715 included; and what J715 answers again since G5b. */
 static int v6_before_g5(const struct agxw_hardware_profile *p, const uint8_t *blob, uint32_t n)
 {
     const struct agxw_va_layout layout = {p->user_start, p->user_end, p->private_start,
@@ -563,13 +609,42 @@ static int v6_before_g5(const struct agxw_hardware_profile *p, const uint8_t *bl
     return agxw_submit_private_validate_layout((const struct agxw_submit_private *)blob, n, &layout);
 }
 
+/* Session 190's v6 records (runs/s190; research/g5b-v6-diagnosis.md 2.1-2.4). `bytes`: the size
+ * Mesa logged (privLen) or the DDI journal kept (0x1c0, 0x1f0, 0x1e0); 0 where neither kept it
+ * (the read/write split is then an assumption; every one of these declared at least one write). */
+static const struct {
+    const char *what;
+    uint32_t reads, writes, extra, bytes;
+} s190_refused[] = {
+    {"vkcompute: copy, dispatch, copy (the conservative set of a compute outside a transfer scope)", 10, 2, 0, 0},
+    {"vkladder const: the rung's clear-only pass as a deferred-clear fill of its image", 8, 1, 0, 0},
+    {"vkladder copybuf: the same fill", 8, 1, 0, 0},
+    {"vkladder img2buf: the same fill", 8, 1, 0, 0},
+    {"vkladder copyimg: the same fill", 8, 1, 0, 0},
+    {"vkcube --linear: the render into its CPU-mappable LINEAR target", 8, 1, 0, 0},
+    {"d3d11clear: the clear and CopyResource into DXVK's shareable resources", 25, 2, 0, 0},
+    {"d3dcompute: the dispatch's conservative set (ranges=1)", 26, 1, 0, 0},
+    {"d3d11probe --compute-only (fence 48)", 24, 2, 0, 0x1c0},
+    {"d3d11probe --graphics-only (fence 49)", 26, 3, 0, 0x1f0},
+    {"d3d11probe --system-hardware (fence 51)", 23, 3, 0, 0x1c0},
+    {"d3dgolden shader 01 (fence 52)", 25, 3, 0, 0x1e0},
+}, s190_hidden[] = {
+    /* the rungs' work submits, which dxgkrnl failed (0xC01E0200) on the device the fill's
+     * refusal had put in error, so the KMD never saw them; sizes as Mesa logged them */
+    {"vkladder const work (reads 10, writes 7)", 10, 7, 0, 304},
+    {"vkladder copybuf work (reads 9, writes 0)", 9, 0, 0, 176},
+    {"vkladder img2buf work (reads 10, writes 0)", 10, 0, 0, 192},
+    {"vkladder copyimg work (reads 15, writes 1)", 15, 1, 0, 288},
+};
+
 static void offscreen_v6_tests(void)
 {
     const uint32_t complete = AGXW_SUBMIT_READ_SET_COMPLETE | AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE;
     const struct agxw_hardware_profile *j715 = agxw_profile_lookup(AGXW_PROFILE_J715);
     const struct agxw_hardware_profile *j813 = agxw_profile_lookup(AGXW_PROFILE_J813);
     static uint8_t blob[sizeof(struct agxw_submit_private_v6) +
-                        (256u + AGXW_MAX_PRIMARY_WRITE_RANGES) * sizeof(struct agxw_submit_read_range)];
+                        (256u + AGXW_MAX_PRIMARY_WRITE_RANGES + 1u) * sizeof(struct agxw_submit_read_range)];
+    static const uint32_t policies[] = {AGXW_OFFSCREEN_V6_OFF, AGXW_OFFSCREEN_V6_DEFAULT, 2u, 0xffffffffu};
     struct {
         uint32_t reads, writes, flags;
     } kinds[] = {
@@ -577,45 +652,171 @@ static void offscreen_v6_tests(void)
         {0, 0, complete},                                       /* nothing declared */
         {2, 0, complete | AGXW_SUBMIT_HOST_WRITES_RELEASED},    /* as Mesa sends it */
         {1, 0, complete | AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS},
-        {1, 1, complete},                                       /* one primary write */
+        {1, 1, complete},                                       /* one write */
         {0, 1, complete},
+        {2, 1, complete | AGXW_SUBMIT_HOST_WRITES_RELEASED |   /* Mesa's explicit-sync fallback */
+                   AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS},
         {3, AGXW_MAX_PRIMARY_WRITE_RANGES, complete},
         {1, 0, AGXW_SUBMIT_READ_SET_COMPLETE},                  /* write set not complete: bad */
         {1, 0, complete | AGXW_SUBMIT_CLEAN_SET_COMPLETE},      /* a v5 flag: bad */
     };
+    struct agxw_va_layout mesa;
     uint32_t n;
-    int same = 1, offered = 0;
+    int same = 1, offered = 0, kept = 1;
 
-    /* The offer: J715's render-only start, nothing else. */
-    CHECK(agxw_profile_offscreen_v6(j715, 0) == 1, "G5: J715's render-only start (G17R) offers v6 offscreen");
-    CHECK(agxw_profile_offscreen_v6(j715, 1) == 0, "G5: J715's unified start would not (no contract to skip)");
-    CHECK(agxw_profile_offscreen_v6(NULL, 0) == 0, "G5: no profile, no offer");
+    /* The offer: J715's render-only start, nothing else; the switch absent is the default. */
+    CHECK(AGXW_OFFSCREEN_V6_OFF == 0u && AGXW_OFFSCREEN_V6_DEFAULT == 1u,
+          "G5b: AgxwJ715OffscreenV6: 0 off, 1 the default");
+    CHECK(agxw_profile_offscreen_v6(j715, 0, AGXW_OFFSCREEN_V6_DEFAULT) == 1,
+          "G5: J715's render-only start (G17R) offers v6 offscreen (the switch at its default)");
+    CHECK(agxw_profile_offscreen_v6(j715, 1, AGXW_OFFSCREEN_V6_DEFAULT) == 0,
+          "G5: J715's unified start would not (no contract to skip)");
+    CHECK(agxw_profile_offscreen_v6(NULL, 0, AGXW_OFFSCREEN_V6_DEFAULT) == 0, "G5: no profile, no offer");
+    /* G5b: the switch. 0 is the start as it was before G5; any other value is the default. */
+    CHECK(agxw_profile_offscreen_v6(j715, 0, AGXW_OFFSCREEN_V6_OFF) == 0,
+          "G5b: AgxwJ715OffscreenV6 = 0: J715's render-only start makes no v6 offer");
+    CHECK(agxw_profile_offscreen_v6(j715, 0, 2u) == 1 && agxw_profile_offscreen_v6(j715, 0, 0xffffffffu) == 1,
+          "G5b: any value of the switch but 0 is the default (2, 0xffffffff: the offer)");
     for (uint32_t id = 0; id <= AGXW_PROFILE_J715; id++) {
         const struct agxw_hardware_profile *p = agxw_profile_lookup(id);
         if (p == NULL)
             continue;
-        offered += agxw_profile_offscreen_v6(p, 0) + agxw_profile_offscreen_v6(p, 1);
+        for (size_t k = 0; k < sizeof policies / sizeof policies[0]; k++)
+            offered += agxw_profile_offscreen_v6(p, 0, policies[k]) + agxw_profile_offscreen_v6(p, 1, policies[k]);
     }
-    CHECK(offered == 1, "G5: of every profile and both starts only J715 G17R gets the offscreen v6 offer (%d)", offered);
+    CHECK(offered == 3,
+          "G5/G5b: of every profile, both starts and 4 switch values only J715 G17R with the switch not 0 "
+          "gets the offscreen v6 offer (%d of 3)", offered);
 
-    /* J715: v6 with an empty primary-write vector passes, any primary write is refused. */
+    /* The identity's submit_private_max_version: v6 with the offer, otherwise what the start had. */
+    CHECK(agxw_profile_offscreen_v6_max_version(j715, 0, AGXW_OFFSCREEN_V6_DEFAULT, AGXW_SUBMIT_PRIVATE_VERSION_V5) ==
+              AGXW_SUBMIT_PRIVATE_VERSION_V6,
+          "G5: J715's render-only start reports submit private v6 (the switch at its default)");
+    CHECK(agxw_profile_offscreen_v6_max_version(j715, 0, AGXW_OFFSCREEN_V6_OFF, AGXW_SUBMIT_PRIVATE_VERSION_V5) ==
+              AGXW_SUBMIT_PRIVATE_VERSION_V5,
+          "G5b: AgxwJ715OffscreenV6 = 0 keeps the identity J715 had before G5 (v5: Mesa sends v3, as in session 188)");
+    for (uint32_t id = 0; id <= AGXW_PROFILE_J715; id++) {
+        const struct agxw_hardware_profile *p = agxw_profile_lookup(id);
+        if (p == NULL)
+            continue;
+        for (int unified = 0; unified <= 1; unified++) {
+            for (size_t k = 0; k < sizeof policies / sizeof policies[0]; k++) {
+                for (uint32_t v = AGXW_SUBMIT_PRIVATE_VERSION_V5; v <= AGXW_SUBMIT_PRIVATE_VERSION_V6; v++) {
+                    const uint32_t got = agxw_profile_offscreen_v6_max_version(p, unified, policies[k], v);
+                    const uint32_t want = (id == AGXW_PROFILE_J715 && !unified && policies[k] != 0u)
+                                              ? AGXW_SUBMIT_PRIVATE_VERSION_V6
+                                              : v;
+                    if (got != want) {
+                        kept = 0;
+                        printf("     profile %u, unified %d, switch 0x%x, reported %u: %u\n", id, unified,
+                               policies[k], v, got);
+                    }
+                }
+            }
+        }
+    }
+    CHECK(kept, "G5b: every other profile and start keeps the version it reported (v5, or v6 for T6000_G13 and "
+                "the J813 lift) whatever the switch says");
+
+    /* G5b: J715 takes v6 with writes, as J813 does: the write vector is every write the CPU or another
+     * device may observe, not a list of primaries (G5 refused 1 and 20 writes here). */
     n = v6_blob(blob, 1, 0, complete);
     CHECK(agxw_profile_submit_private_validate(j715, (const struct agxw_submit_private *)blob, n) == 0,
-          "G5: J715 takes a v6 submit with reads and no primary write");
+          "G5: J715 takes a v6 submit with reads and no write");
     n = v6_blob(blob, 2, 0, complete | AGXW_SUBMIT_HOST_WRITES_RELEASED);
     CHECK(agxw_profile_submit_private_validate(j715, (const struct agxw_submit_private *)blob, n) == 0,
-          "G5: J715 takes Mesa's v6 shape (HOST_WRITES_RELEASED, no primary write)");
+          "G5: J715 takes Mesa's v6 shape (HOST_WRITES_RELEASED, no write)");
     for (uint32_t w = 1; w <= AGXW_MAX_PRIMARY_WRITE_RANGES; w += 19u) {
         for (uint32_t r = 0; r <= 1; r++) {
             n = v6_blob(blob, r, w, complete);
-            CHECK(agxw_profile_submit_private_validate(j715, (const struct agxw_submit_private *)blob, n) == -1,
-                  "G5: J715 refuses a v6 submit with %u primary write(s) and %u read(s)", w, r);
+            CHECK(agxw_profile_submit_private_validate(j715, (const struct agxw_submit_private *)blob, n) == 0,
+                  "G5b: J715 takes a v6 submit with %u write(s) and %u read(s)", w, r);
             CHECK(agxw_profile_submit_private_validate(j813, (const struct agxw_submit_private *)blob, n) == 0,
-                  "G5: the same record is valid v6 on J813 (%u write(s), %u read(s))", w, r);
+                  "G5b: ... as J813 does (%u write(s), %u read(s))", w, r);
         }
     }
-    /* A v6 header without its counts (24 bytes, the smaller header): refused, and the J715 rule
-     * reads nothing past it (the ASan/UBSan run). */
+    /* Session 190's records, in Mesa's shape: J715 takes every one, as J813 and as Mesa's own pre-submit
+     * check in the layout Mesa derives from J715's GET_PARAMS (agx_device_d3dkmt.c, the v6 branch). */
+    CHECK(agxw_va_layout_from_params_ex(16u, 'G', j715->user_start, j715->user_end, UINT64_C(0x20000000),
+                                        &mesa) == 0 &&
+              mesa.user_start == j715->user_start && mesa.user_end == j715->user_end &&
+              mesa.internal_start == j715->private_start && mesa.internal_end == j715->private_end &&
+              mesa.internal2_start == j715->private2_start && mesa.internal2_end == j715->private2_end,
+          "G5b: Mesa's layout from J715's GET_PARAMS is J715's profile layout");
+    for (int list = 0; list < 2; list++) {
+        const size_t count = list == 0 ? sizeof s190_refused / sizeof s190_refused[0]
+                                       : sizeof s190_hidden / sizeof s190_hidden[0];
+        for (size_t k = 0; k < count; k++) {
+            const uint32_t reads = list == 0 ? s190_refused[k].reads : s190_hidden[k].reads;
+            const uint32_t writes = list == 0 ? s190_refused[k].writes : s190_hidden[k].writes;
+            const uint32_t extra = list == 0 ? s190_refused[k].extra : s190_hidden[k].extra;
+            const uint32_t bytes = list == 0 ? s190_refused[k].bytes : s190_hidden[k].bytes;
+            const char *what = list == 0 ? s190_refused[k].what : s190_hidden[k].what;
+            const struct agxw_submit_private *s = (const struct agxw_submit_private *)blob;
+            n = v6_mesa_shape(blob, reads, writes, extra);
+            CHECK((bytes == 0u || n == bytes) && agxw_submit_private_validate_layout(s, n, &mesa) == 0 &&
+                      agxw_profile_submit_private_validate(j715, s, n) == 0 &&
+                      agxw_profile_submit_private_validate(j813, s, n) == 0,
+                  "G5b: J715 takes session 190's %s (%u bytes: %u reads, %u writes), as Mesa's own check and J813 do",
+                  what, n, reads, writes);
+        }
+    }
+    /* What the write vector may still not be: J715 refuses a malformed record by the generic rule, and
+     * reads a record no further than the layout check proves (the 24-byte header under ASan/UBSan). */
+    {
+        static uint8_t bad[sizeof blob];
+        struct agxw_submit_private_v6 *h = (struct agxw_submit_private_v6 *)bad;
+        struct agxw_submit_read_range *rg = (struct agxw_submit_read_range *)(h + 1);
+        const uint32_t good = v6_mesa_shape(bad, 4, 3, 0);
+        int refused = 1;
+        struct {
+            const char *what;
+            int edit;
+        } cases[] = {
+            {"a write into the first driver range", 0},     {"a write into the runtime graph", 1},
+            {"a write above the user window", 2},           {"writes out of order", 3},
+            {"overlapping writes", 4},                      {"a zero-length write", 5},
+            {"one range short of its counts", 6},           {"one range past its counts", 7},
+            {"a sync count", 8},                            {"a result allocation", 9},
+            {"no PRIMARY_WRITE_SET_COMPLETE", 10},          {"a v5 flag (CLEAN_SET_COMPLETE)", 11},
+            {"21 writes", 12},                              {"16385 write pages", 13},
+        };
+        CHECK(agxw_profile_submit_private_validate(j715, (const struct agxw_submit_private *)bad, good) == 0,
+              "G5b: the base record of the malformed set is taken (4 reads, 3 writes)");
+        for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+            uint32_t size = v6_mesa_shape(bad, 4, 3, 0);
+            struct agxw_submit_read_range *w = rg + 4;
+            switch (cases[c].edit) {
+            /* each edit breaks one rule only: the range it moves stays in order */
+            case 0: w[0].gpu_va = j715->private_start; w[0].length = 0x4000u; break;
+            case 1: w[2].gpu_va = j715->private2_start + 0x100000u; w[2].length = 0x4000u; break;
+            case 2: w[2].gpu_va = j715->user_end; w[2].length = 0x4000u; break;
+            case 3: { struct agxw_submit_read_range t = w[0]; w[0] = w[1]; w[1] = t; } break;
+            case 4: w[1].gpu_va = w[0].gpu_va + 0x4000u; break;
+            case 5: w[1].length = 0u; break;
+            case 6: size -= (uint32_t)sizeof(struct agxw_submit_read_range); break;
+            case 7: size += (uint32_t)sizeof(struct agxw_submit_read_range); break;
+            case 8: h->base.in_sync_count = 1u; break;
+            case 9: h->base.result_allocation = 1u; break;
+            case 10: h->base.flags &= ~AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE; break;
+            case 11: h->base.flags |= AGXW_SUBMIT_CLEAN_SET_COMPLETE; break;
+            case 12: size = v6_blob(bad, 4, AGXW_MAX_PRIMARY_WRITE_RANGES + 1u,
+                                    complete | AGXW_SUBMIT_HOST_WRITES_RELEASED); break;
+            case 13: size = v6_mesa_shape(bad, 4, 1, 0);
+                     w[0].gpu_va = UINT64_C(0x5800000000);
+                     w[0].length = (uint64_t)(AGXW_MAX_PRIMARY_WRITE_PAGES + 1u) * 0x4000u; break;
+            default: break;
+            }
+            const int got = agxw_profile_submit_private_validate(j715, (const struct agxw_submit_private *)bad, size);
+            if (got != -1) {
+                refused = 0;
+                printf("     %s: J715 %d\n", cases[c].what, got);
+            }
+        }
+        CHECK(refused, "G5b: J715 still refuses every malformed v6 record (%zu kinds: both driver ranges, the user "
+                       "window, order, overlap, size, syncs, flags, counts, pages)",
+              sizeof cases / sizeof cases[0]);
+    }
     {
         uint8_t *shorty = malloc(sizeof(struct agxw_submit_private));
         struct agxw_submit_private h;
@@ -676,21 +877,70 @@ static void offscreen_v6_tests(void)
     }
     CHECK(same, "G5: every other profile answers all %zu v6 records as before",
           sizeof kinds / sizeof kinds[0]);
-    /* ...and J715 as before, except that a primary write is now refused. */
+    /* ...and J715 by the same generic rule again: G5's write rule is gone (G5b). */
     same = 1;
     for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
-        int want;
         n = v6_blob(blob, kinds[k].reads, kinds[k].writes, kinds[k].flags);
-        want = kinds[k].writes != 0u ? -1 : v6_before_g5(j715, blob, n);
-        if (agxw_profile_submit_private_validate(j715, (const struct agxw_submit_private *)blob, n) != want) {
+        if (agxw_profile_submit_private_validate(j715, (const struct agxw_submit_private *)blob, n) !=
+            v6_before_g5(j715, blob, n)) {
             same = 0;
             printf("     J715, record %zu: not as expected\n", k);
         }
     }
-    CHECK(same, "G5: J715 answers every v6 record as before but for its primary writes");
+    CHECK(same, "G5b: J715 answers every v6 record by the generic v6 rule, writes and all");
     CHECK(v6_before_g5(j715, blob, v6_blob(blob, 1, 0, complete)) == 0 &&
+              v6_before_g5(j715, blob, v6_blob(blob, 1, 1, complete)) == 0 &&
               v6_before_g5(agxw_profile_lookup(AGXW_PROFILE_G14), blob, v6_blob(blob, 1, 0, complete)) == -1,
-          "G5: the reference itself: v6 was valid in J715's VA, never on G14");
+          "G5: the reference itself: v6 (with or without a write) was valid in J715's VA, never on G14");
+}
+
+/* G5b on the live job: session 190's twelve refused submits as AgxwSubmitG17Locked takes them
+ * (km/AppleAgxWddmSubmitSync.c): the profile check first, whose refusal is a refused fence that
+ * dxgkrnl completes with nothing run (journal PRIVATE_DATA, AgxwRefusedFenceSeen; Mesa's wait then
+ * returns on memory the GPU never wrote); an admitted one goes to the job, which the firmware runs
+ * and whose retirement reports that fence (the KMD's DMA_COMPLETED, after which dxgkrnl signals
+ * the monitored fence the CPU waits on). Each must now reach the GPU and retire with its own fence. */
+static void g5b_s190_sequence(struct agxw_g17_job *job, const uint8_t *pay, uint32_t pay_bytes)
+{
+    const struct agxw_hardware_profile *j715 = agxw_profile_lookup(AGXW_PROFILE_J715);
+    static uint8_t blob[sizeof(struct agxw_submit_private_v6) + 64u * sizeof(struct agxw_submit_read_range)];
+    const uint32_t retired0 = sess.c_jobs; /* compute jobs retired on pipe 0 so far */
+    uint32_t refused = 0, posted = 0, retired = 0;
+
+    for (size_t k = 0; k < sizeof s190_refused / sizeof s190_refused[0]; k++) {
+        const uint64_t fence = UINT64_C(0x19000) + (uint64_t)k;
+        const uint32_t n = v6_mesa_shape(blob, s190_refused[k].reads, s190_refused[k].writes,
+                                         s190_refused[k].extra);
+        uint64_t tag = 0;
+        int rc;
+        if (agxw_profile_submit_private_validate(j715, (const struct agxw_submit_private *)blob, n) != 0) {
+            refused++; /* PRIVATE_DATA: a refused fence, nothing posted */
+            continue;
+        }
+        const uint32_t next = sess.c_jobs + 1u;
+        rc = agxw_g17_job_submit_compute_ex(job, pay, pay_bytes, NULL, fence);
+        if (rc != 0) {
+            printf("     %s: submit %d\n", s190_refused[k].what, rc);
+            continue;
+        }
+        posted++;
+        rc = agxw_g17_job_service(job, &tag);
+        fw_retire(next);
+        if (rc == AGXW_G17_JOB_SERVICE_PENDING)
+            rc = agxw_g17_job_service(job, &tag);
+        if (rc == AGXW_G17_JOB_SERVICE_PENDING)
+            rc = kmd_spin(job, &tag, NULL);
+        if (rc == AGXW_G17_JOB_SERVICE_RETIRED && tag == fence)
+            retired++;
+        else
+            printf("     %s: service %d, tag 0x%llx (fence 0x%llx)\n", s190_refused[k].what, rc,
+                   (unsigned long long)tag, (unsigned long long)fence);
+    }
+    CHECK(refused == 0 && posted == sizeof s190_refused / sizeof s190_refused[0] && retired == posted &&
+              sess.c_jobs - retired0 == retired && !job->faulted,
+          "G5b: session 190's %zu refused submits reach the GPU: %u refused fence(s) (s190: 12), %u posted, "
+          "%u retired with their own fence",
+          sizeof s190_refused / sizeof s190_refused[0], refused, posted, retired);
 }
 
 /* ======== G4: same-boot recovery ======== */
@@ -1956,6 +2206,7 @@ int main(void)
     flush_policy_tests();
     context_tests();
     offscreen_v6_tests();
+    g5b_s190_sequence(&job, pay, (uint32_t)sizeof pay);
     const int stops0 = stops;
 
     /* ---- the settle hook (P3, P4, P6, I3) ---- */

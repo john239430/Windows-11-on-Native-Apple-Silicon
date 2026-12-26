@@ -738,7 +738,8 @@ NTSTATUS AgxwSubmitG17Locked(
     }
     /* Do not open/modify a job under an unadvertised write-ownership ABI.
      * J715's render-only start (G17OffscreenV6) takes v6 beside v1/v3/v5:
-     * the profile check above refused any v6 primary write. */
+     * the profile check above took the record whole, its write vector
+     * included (no primary exists on that start; G5b). */
     if (!Adapter->G17OffscreenV6 &&
         Adapter->G17PrimaryWriteContract !=
         (((const struct agxw_submit_private *)Submit->pDmaBufferPrivateData)->version ==
@@ -861,7 +862,7 @@ NTSTATUS AgxwSubmitArgumentsValidate(
     {
         const struct agxw_submit_private *p = Submit->pDmaBufferPrivateData;
         /* G17OffscreenV6 (J715's render-only start): v6 for offscreen work,
-         * its primary writes refused by the profile in AgxwSubmitG17Locked. */
+         * checked whole by the profile in AgxwSubmitG17Locked. */
         if (p->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
             Adapter->Identity.gpu_generation != 13u &&
             !Adapter->G17OffscreenV6 &&

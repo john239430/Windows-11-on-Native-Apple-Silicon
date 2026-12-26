@@ -65,8 +65,8 @@ OpenGL run on it, and DirectX 11 apps at feature level 10_1; DirectX 12 doesn't 
 GPU, "Apple M4 Metal Graphics". The GPU starts at its base clock, 338 MHz; it also runs at 1,470 MHz with every
 result exact, and will speed up by itself once the Mac reads the chip's temperatures. Glass's own GPU driver
 now runs compute, draws and runs Vulkan on the M4 GPU from Windows (December 26, 2026): every result exact,
-every picture pixel-exact. A GPU fault now stops only the program that caused it. Windows already loads its
-Direct3D drivers on it; making them right is next, then the desktop.
+every picture pixel-exact. A GPU fault now stops only the program that caused it. DirectX 12 and
+DirectX 11 run on it too, every result exact (December 26). The desktop on it is next.
 
 Have another Mac with M4? The MacBook Air 13″, MacBook Pro 14″, iMac and Mac mini are ready to test:
 [help test](targets/m4/README.md).
