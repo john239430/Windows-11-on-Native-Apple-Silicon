@@ -31,7 +31,7 @@ static const GUID MESA_VENDOR_FORMAT = {
 /* ------------------------------------------------------------------ */
 
 static HRESULT WINAPI
-EngineAdapterAttach(
+EngineAdapterAttach_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -49,7 +49,17 @@ EngineAdapterAttach(
 }
 
 static HRESULT WINAPI
-EngineAdapterDetach(
+EngineAdapterAttach(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = EngineAdapterAttach_impl(Pipeline);
+    MesaTrace("EngineAdapterAttach", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterDetach_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -61,7 +71,17 @@ EngineAdapterDetach(
 }
 
 static HRESULT WINAPI
-EngineAdapterClearContext(
+EngineAdapterDetach(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = EngineAdapterDetach_impl(Pipeline);
+    MesaTrace("EngineAdapterDetach", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterClearContext_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -77,7 +97,17 @@ EngineAdapterClearContext(
 }
 
 static HRESULT WINAPI
-EngineAdapterQueryPreferredFormat(
+EngineAdapterClearContext(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = EngineAdapterClearContext_impl(Pipeline);
+    MesaTrace("EngineAdapterClearContext", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterQueryPreferredFormat_impl(
     _Inout_ PWINBIO_PIPELINE          Pipeline,
     _Out_   PWINBIO_REGISTERED_FORMAT StandardFormat,
     _Out_   PWINBIO_UUID              VendorFormat
@@ -97,7 +127,19 @@ EngineAdapterQueryPreferredFormat(
 }
 
 static HRESULT WINAPI
-EngineAdapterQueryIndexVectorSize(
+EngineAdapterQueryPreferredFormat(
+    _Inout_ PWINBIO_PIPELINE          Pipeline,
+    _Out_   PWINBIO_REGISTERED_FORMAT StandardFormat,
+    _Out_   PWINBIO_UUID              VendorFormat
+    )
+{
+    HRESULT hr = EngineAdapterQueryPreferredFormat_impl(Pipeline, StandardFormat, VendorFormat);
+    MesaTrace("EngineAdapterQueryPreferredFormat", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterQueryIndexVectorSize_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PSIZE_T          IndexElementCount
     )
@@ -115,7 +157,18 @@ EngineAdapterQueryIndexVectorSize(
 }
 
 static HRESULT WINAPI
-EngineAdapterQueryHashAlgorithms(
+EngineAdapterQueryIndexVectorSize(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PSIZE_T          IndexElementCount
+    )
+{
+    HRESULT hr = EngineAdapterQueryIndexVectorSize_impl(Pipeline, IndexElementCount);
+    MesaTrace("EngineAdapterQueryIndexVectorSize", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterQueryHashAlgorithms_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PSIZE_T          AlgorithmCount,
     _Out_   PSIZE_T          AlgorithmBufferSize,
@@ -134,7 +187,20 @@ EngineAdapterQueryHashAlgorithms(
 }
 
 static HRESULT WINAPI
-EngineAdapterSetHashAlgorithm(
+EngineAdapterQueryHashAlgorithms(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PSIZE_T          AlgorithmCount,
+    _Out_   PSIZE_T          AlgorithmBufferSize,
+    _Out_   PUCHAR          *AlgorithmBuffer
+    )
+{
+    HRESULT hr = EngineAdapterQueryHashAlgorithms_impl(Pipeline, AlgorithmCount, AlgorithmBufferSize, AlgorithmBuffer);
+    MesaTrace("EngineAdapterQueryHashAlgorithms", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterSetHashAlgorithm_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    SIZE_T           AlgorithmBufferSize,
     _In_    PUCHAR           AlgorithmBuffer
@@ -146,13 +212,25 @@ EngineAdapterSetHashAlgorithm(
     return E_NOTIMPL;
 }
 
+static HRESULT WINAPI
+EngineAdapterSetHashAlgorithm(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    SIZE_T           AlgorithmBufferSize,
+    _In_    PUCHAR           AlgorithmBuffer
+    )
+{
+    HRESULT hr = EngineAdapterSetHashAlgorithm_impl(Pipeline, AlgorithmBufferSize, AlgorithmBuffer);
+    MesaTrace("EngineAdapterSetHashAlgorithm", hr);
+    return hr;
+}
+
 /*
  * How many more samples enrollment needs. WinBio shows this as the progress
  * count in Settings, so it must track the enclave rather than a local guess —
  * the driver's session mirrors whatever the SEP last reported as remaining.
  */
 static HRESULT WINAPI
-EngineAdapterQuerySampleHint(
+EngineAdapterQuerySampleHint_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PSIZE_T          SampleHint
     )
@@ -170,11 +248,22 @@ EngineAdapterQuerySampleHint(
     return S_OK;
 }
 
+static HRESULT WINAPI
+EngineAdapterQuerySampleHint(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PSIZE_T          SampleHint
+    )
+{
+    HRESULT hr = EngineAdapterQuerySampleHint_impl(Pipeline, SampleHint);
+    MesaTrace("EngineAdapterQuerySampleHint", hr);
+    return hr;
+}
+
 /*
  * The sensor adapter's verdict arrives here. "Sample" is a courtesy title.
  */
 static HRESULT WINAPI
-EngineAdapterAcceptSampleData(
+EngineAdapterAcceptSampleData_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _In_    PWINBIO_BIR           SampleBuffer,
     _In_    SIZE_T                SampleSize,
@@ -210,7 +299,21 @@ EngineAdapterAcceptSampleData(
 }
 
 static HRESULT WINAPI
-EngineAdapterExportEngineData(
+EngineAdapterAcceptSampleData(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _In_    PWINBIO_BIR           SampleBuffer,
+    _In_    SIZE_T                SampleSize,
+    _In_    WINBIO_BIR_PURPOSE    Purpose,
+    _Out_   PWINBIO_REJECT_DETAIL RejectDetail
+    )
+{
+    HRESULT hr = EngineAdapterAcceptSampleData_impl(Pipeline, SampleBuffer, SampleSize, Purpose, RejectDetail);
+    MesaTrace("EngineAdapterAcceptSampleData", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterExportEngineData_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _In_    WINBIO_BIR_DATA_FLAGS Flags,
     _Out_   PWINBIO_BIR          *SampleBuffer,
@@ -222,6 +325,19 @@ EngineAdapterExportEngineData(
     UNREFERENCED_PARAMETER(SampleBuffer);
     UNREFERENCED_PARAMETER(SampleSize);
     return WINBIO_E_UNSUPPORTED_DATA_FORMAT;
+}
+
+static HRESULT WINAPI
+EngineAdapterExportEngineData(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _In_    WINBIO_BIR_DATA_FLAGS Flags,
+    _Out_   PWINBIO_BIR          *SampleBuffer,
+    _Out_   PSIZE_T               SampleSize
+    )
+{
+    HRESULT hr = EngineAdapterExportEngineData_impl(Pipeline, Flags, SampleBuffer, SampleSize);
+    MesaTrace("EngineAdapterExportEngineData", hr);
+    return hr;
 }
 
 /* ------------------------------------------------------------------ */
@@ -261,7 +377,7 @@ MesaResolveMatchedIdentity(
 }
 
 static HRESULT WINAPI
-EngineAdapterVerifyFeatureSet(
+EngineAdapterVerifyFeatureSet_impl(
     _Inout_ PWINBIO_PIPELINE         Pipeline,
     _In_    PWINBIO_IDENTITY         Identity,
     _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor,
@@ -315,7 +431,25 @@ EngineAdapterVerifyFeatureSet(
 }
 
 static HRESULT WINAPI
-EngineAdapterIdentifyFeatureSet(
+EngineAdapterVerifyFeatureSet(
+    _Inout_ PWINBIO_PIPELINE         Pipeline,
+    _In_    PWINBIO_IDENTITY         Identity,
+    _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor,
+    _Out_   PBOOLEAN                 Match,
+    _Out_   PUCHAR                  *PayloadBlob,
+    _Out_   PSIZE_T                  PayloadBlobSize,
+    _Out_   PUCHAR                  *HashValue,
+    _Out_   PSIZE_T                  HashSize,
+    _Out_   PWINBIO_REJECT_DETAIL    RejectDetail
+    )
+{
+    HRESULT hr = EngineAdapterVerifyFeatureSet_impl(Pipeline, Identity, SubFactor, Match, PayloadBlob, PayloadBlobSize, HashValue, HashSize, RejectDetail);
+    MesaTrace("EngineAdapterVerifyFeatureSet", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterIdentifyFeatureSet_impl(
     _Inout_ PWINBIO_PIPELINE          Pipeline,
     _Out_   PWINBIO_IDENTITY          Identity,
     _Out_   PWINBIO_BIOMETRIC_SUBTYPE SubFactor,
@@ -355,6 +489,23 @@ EngineAdapterIdentifyFeatureSet(
     return MesaBioFlatToIdentity(&owner, Identity, SubFactor);
 }
 
+static HRESULT WINAPI
+EngineAdapterIdentifyFeatureSet(
+    _Inout_ PWINBIO_PIPELINE          Pipeline,
+    _Out_   PWINBIO_IDENTITY          Identity,
+    _Out_   PWINBIO_BIOMETRIC_SUBTYPE SubFactor,
+    _Out_   PUCHAR                   *PayloadBlob,
+    _Out_   PSIZE_T                   PayloadBlobSize,
+    _Out_   PUCHAR                   *HashValue,
+    _Out_   PSIZE_T                   HashSize,
+    _Out_   PWINBIO_REJECT_DETAIL     RejectDetail
+    )
+{
+    HRESULT hr = EngineAdapterIdentifyFeatureSet_impl(Pipeline, Identity, SubFactor, PayloadBlob, PayloadBlobSize, HashValue, HashSize, RejectDetail);
+    MesaTrace("EngineAdapterIdentifyFeatureSet", hr);
+    return hr;
+}
+
 /* ------------------------------------------------------------------ */
 /* enrollment                                                          */
 /* ------------------------------------------------------------------ */
@@ -384,7 +535,7 @@ MesaEnrollmentStatus(
 }
 
 static HRESULT WINAPI
-EngineAdapterCreateEnrollment(
+EngineAdapterCreateEnrollment_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -414,7 +565,17 @@ EngineAdapterCreateEnrollment(
 }
 
 static HRESULT WINAPI
-EngineAdapterUpdateEnrollment(
+EngineAdapterCreateEnrollment(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = EngineAdapterCreateEnrollment_impl(Pipeline);
+    MesaTrace("EngineAdapterCreateEnrollment", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterUpdateEnrollment_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _Out_   PWINBIO_REJECT_DETAIL RejectDetail
     )
@@ -442,7 +603,18 @@ EngineAdapterUpdateEnrollment(
 }
 
 static HRESULT WINAPI
-EngineAdapterGetEnrollmentStatus(
+EngineAdapterUpdateEnrollment(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _Out_   PWINBIO_REJECT_DETAIL RejectDetail
+    )
+{
+    HRESULT hr = EngineAdapterUpdateEnrollment_impl(Pipeline, RejectDetail);
+    MesaTrace("EngineAdapterUpdateEnrollment", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterGetEnrollmentStatus_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _Out_   PWINBIO_REJECT_DETAIL RejectDetail
     )
@@ -466,7 +638,18 @@ EngineAdapterGetEnrollmentStatus(
 }
 
 static HRESULT WINAPI
-EngineAdapterGetEnrollmentHash(
+EngineAdapterGetEnrollmentStatus(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _Out_   PWINBIO_REJECT_DETAIL RejectDetail
+    )
+{
+    HRESULT hr = EngineAdapterGetEnrollmentStatus_impl(Pipeline, RejectDetail);
+    MesaTrace("EngineAdapterGetEnrollmentStatus", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterGetEnrollmentHash_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PUCHAR          *HashValue,
     _Out_   PSIZE_T          HashSize
@@ -484,7 +667,19 @@ EngineAdapterGetEnrollmentHash(
 }
 
 static HRESULT WINAPI
-EngineAdapterCheckForDuplicate(
+EngineAdapterGetEnrollmentHash(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PUCHAR          *HashValue,
+    _Out_   PSIZE_T          HashSize
+    )
+{
+    HRESULT hr = EngineAdapterGetEnrollmentHash_impl(Pipeline, HashValue, HashSize);
+    MesaTrace("EngineAdapterGetEnrollmentHash", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterCheckForDuplicate_impl(
     _Inout_ PWINBIO_PIPELINE          Pipeline,
     _Inout_ PWINBIO_IDENTITY          Identity,
     _Inout_ PWINBIO_BIOMETRIC_SUBTYPE SubFactor,
@@ -518,7 +713,20 @@ EngineAdapterCheckForDuplicate(
 }
 
 static HRESULT WINAPI
-EngineAdapterCommitEnrollment(
+EngineAdapterCheckForDuplicate(
+    _Inout_ PWINBIO_PIPELINE          Pipeline,
+    _Inout_ PWINBIO_IDENTITY          Identity,
+    _Inout_ PWINBIO_BIOMETRIC_SUBTYPE SubFactor,
+    _Out_   PBOOLEAN                  Duplicate
+    )
+{
+    HRESULT hr = EngineAdapterCheckForDuplicate_impl(Pipeline, Identity, SubFactor, Duplicate);
+    MesaTrace("EngineAdapterCheckForDuplicate", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterCommitEnrollment_impl(
     _Inout_ PWINBIO_PIPELINE         Pipeline,
     _In_    PWINBIO_IDENTITY         Identity,
     _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor,
@@ -554,7 +762,21 @@ EngineAdapterCommitEnrollment(
 }
 
 static HRESULT WINAPI
-EngineAdapterDiscardEnrollment(
+EngineAdapterCommitEnrollment(
+    _Inout_ PWINBIO_PIPELINE         Pipeline,
+    _In_    PWINBIO_IDENTITY         Identity,
+    _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor,
+    _In_    PUCHAR                   PayloadBlob,
+    _In_    SIZE_T                   PayloadBlobSize
+    )
+{
+    HRESULT hr = EngineAdapterCommitEnrollment_impl(Pipeline, Identity, SubFactor, PayloadBlob, PayloadBlobSize);
+    MesaTrace("EngineAdapterCommitEnrollment", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterDiscardEnrollment_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -573,7 +795,17 @@ EngineAdapterDiscardEnrollment(
 }
 
 static HRESULT WINAPI
-EngineAdapterControlUnit(
+EngineAdapterDiscardEnrollment(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = EngineAdapterDiscardEnrollment_impl(Pipeline);
+    MesaTrace("EngineAdapterDiscardEnrollment", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterControlUnit_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    ULONG            ControlCode,
     _In_    PUCHAR           SendBuffer,
@@ -599,7 +831,24 @@ EngineAdapterControlUnit(
 }
 
 static HRESULT WINAPI
-EngineAdapterControlUnitPrivileged(
+EngineAdapterControlUnit(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    ULONG            ControlCode,
+    _In_    PUCHAR           SendBuffer,
+    _In_    SIZE_T           SendBufferSize,
+    _In_    PUCHAR           ReceiveBuffer,
+    _In_    SIZE_T           ReceiveBufferSize,
+    _Out_   PSIZE_T          ReceiveDataSize,
+    _Out_   PULONG           OperationStatus
+    )
+{
+    HRESULT hr = EngineAdapterControlUnit_impl(Pipeline, ControlCode, SendBuffer, SendBufferSize, ReceiveBuffer, ReceiveBufferSize, ReceiveDataSize, OperationStatus);
+    MesaTrace("EngineAdapterControlUnit", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterControlUnitPrivileged_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    ULONG            ControlCode,
     _In_    PUCHAR           SendBuffer,
@@ -621,6 +870,23 @@ EngineAdapterControlUnitPrivileged(
                         ReceiveBuffer, ReceiveBufferSize, &returned);
     *ReceiveDataSize = returned;
     *OperationStatus = FAILED(hr) ? (ULONG)hr : 0;
+    return hr;
+}
+
+static HRESULT WINAPI
+EngineAdapterControlUnitPrivileged(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    ULONG            ControlCode,
+    _In_    PUCHAR           SendBuffer,
+    _In_    SIZE_T           SendBufferSize,
+    _In_    PUCHAR           ReceiveBuffer,
+    _In_    SIZE_T           ReceiveBufferSize,
+    _Out_   PSIZE_T          ReceiveDataSize,
+    _Out_   PULONG           OperationStatus
+    )
+{
+    HRESULT hr = EngineAdapterControlUnitPrivileged_impl(Pipeline, ControlCode, SendBuffer, SendBufferSize, ReceiveBuffer, ReceiveBufferSize, ReceiveDataSize, OperationStatus);
+    MesaTrace("EngineAdapterControlUnitPrivileged", hr);
     return hr;
 }
 

@@ -73,7 +73,7 @@ MesaStorageSelect(
 /* ------------------------------------------------------------------ */
 
 static HRESULT WINAPI
-StorageAdapterAttach(
+StorageAdapterAttach_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -91,7 +91,17 @@ StorageAdapterAttach(
 }
 
 static HRESULT WINAPI
-StorageAdapterDetach(
+StorageAdapterAttach(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = StorageAdapterAttach_impl(Pipeline);
+    MesaTrace("StorageAdapterAttach", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterDetach_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -103,7 +113,17 @@ StorageAdapterDetach(
 }
 
 static HRESULT WINAPI
-StorageAdapterClearContext(
+StorageAdapterDetach(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = StorageAdapterDetach_impl(Pipeline);
+    MesaTrace("StorageAdapterDetach", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterClearContext_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -120,7 +140,17 @@ StorageAdapterClearContext(
 }
 
 static HRESULT WINAPI
-StorageAdapterCreateDatabase(
+StorageAdapterClearContext(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = StorageAdapterClearContext_impl(Pipeline);
+    MesaTrace("StorageAdapterClearContext", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterCreateDatabase_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _In_    PWINBIO_UUID          DatabaseId,
     _In_    WINBIO_BIOMETRIC_TYPE Factor,
@@ -145,7 +175,24 @@ StorageAdapterCreateDatabase(
 }
 
 static HRESULT WINAPI
-StorageAdapterEraseDatabase(
+StorageAdapterCreateDatabase(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _In_    PWINBIO_UUID          DatabaseId,
+    _In_    WINBIO_BIOMETRIC_TYPE Factor,
+    _In_    PWINBIO_UUID          Format,
+    _In_    LPCWSTR               FilePath,
+    _In_    LPCWSTR               ConnectString,
+    _In_    SIZE_T                IndexElementCount,
+    _In_    SIZE_T                InitialSize
+    )
+{
+    HRESULT hr = StorageAdapterCreateDatabase_impl(Pipeline, DatabaseId, Factor, Format, FilePath, ConnectString, IndexElementCount, InitialSize);
+    MesaTrace("StorageAdapterCreateDatabase", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterEraseDatabase_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    PWINBIO_UUID     DatabaseId,
     _In_    LPCWSTR          FilePath,
@@ -167,7 +214,20 @@ StorageAdapterEraseDatabase(
 }
 
 static HRESULT WINAPI
-StorageAdapterOpenDatabase(
+StorageAdapterEraseDatabase(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    PWINBIO_UUID     DatabaseId,
+    _In_    LPCWSTR          FilePath,
+    _In_    LPCWSTR          ConnectString
+    )
+{
+    HRESULT hr = StorageAdapterEraseDatabase_impl(Pipeline, DatabaseId, FilePath, ConnectString);
+    MesaTrace("StorageAdapterEraseDatabase", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterOpenDatabase_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    PWINBIO_UUID     DatabaseId,
     _In_    LPCWSTR          FilePath,
@@ -194,7 +254,20 @@ StorageAdapterOpenDatabase(
 }
 
 static HRESULT WINAPI
-StorageAdapterCloseDatabase(
+StorageAdapterOpenDatabase(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    PWINBIO_UUID     DatabaseId,
+    _In_    LPCWSTR          FilePath,
+    _In_    LPCWSTR          ConnectString
+    )
+{
+    HRESULT hr = StorageAdapterOpenDatabase_impl(Pipeline, DatabaseId, FilePath, ConnectString);
+    MesaTrace("StorageAdapterOpenDatabase", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterCloseDatabase_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -209,13 +282,23 @@ StorageAdapterCloseDatabase(
     return S_OK;
 }
 
+static HRESULT WINAPI
+StorageAdapterCloseDatabase(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = StorageAdapterCloseDatabase_impl(Pipeline);
+    MesaTrace("StorageAdapterCloseDatabase", hr);
+    return hr;
+}
+
 static const GUID MESA_STORAGE_VENDOR_FORMAT = {
     0x6b3a3e1c, 0x2b4d, 0x4e6f,
     { 0x9a, 0x11, 0x0c, 0x5e, 0x7d, 0x2f, 0x8a, 0x02 }
 };
 
 static HRESULT WINAPI
-StorageAdapterGetDataFormat(
+StorageAdapterGetDataFormat_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PWINBIO_UUID     Format,
     _Out_   PWINBIO_VERSION  Version
@@ -234,7 +317,19 @@ StorageAdapterGetDataFormat(
 }
 
 static HRESULT WINAPI
-StorageAdapterGetDatabaseSize(
+StorageAdapterGetDataFormat(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PWINBIO_UUID     Format,
+    _Out_   PWINBIO_VERSION  Version
+    )
+{
+    HRESULT hr = StorageAdapterGetDataFormat_impl(Pipeline, Format, Version);
+    MesaTrace("StorageAdapterGetDataFormat", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterGetDatabaseSize_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PSIZE_T          AvailableRecordCount,
     _Out_   PSIZE_T          TotalRecordCount
@@ -256,7 +351,19 @@ StorageAdapterGetDatabaseSize(
 }
 
 static HRESULT WINAPI
-StorageAdapterGetRecordCount(
+StorageAdapterGetDatabaseSize(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PSIZE_T          AvailableRecordCount,
+    _Out_   PSIZE_T          TotalRecordCount
+    )
+{
+    HRESULT hr = StorageAdapterGetDatabaseSize_impl(Pipeline, AvailableRecordCount, TotalRecordCount);
+    MesaTrace("StorageAdapterGetDatabaseSize", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterGetRecordCount_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PSIZE_T          RecordCount
     )
@@ -272,7 +379,18 @@ StorageAdapterGetRecordCount(
 }
 
 static HRESULT WINAPI
-StorageAdapterAddRecord(
+StorageAdapterGetRecordCount(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PSIZE_T          RecordCount
+    )
+{
+    HRESULT hr = StorageAdapterGetRecordCount_impl(Pipeline, RecordCount);
+    MesaTrace("StorageAdapterGetRecordCount", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterAddRecord_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _In_    PWINBIO_STORAGE_RECORD RecordContents
     )
@@ -289,7 +407,18 @@ StorageAdapterAddRecord(
 }
 
 static HRESULT WINAPI
-StorageAdapterDeleteRecord(
+StorageAdapterAddRecord(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _In_    PWINBIO_STORAGE_RECORD RecordContents
+    )
+{
+    HRESULT hr = StorageAdapterAddRecord_impl(Pipeline, RecordContents);
+    MesaTrace("StorageAdapterAddRecord", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterDeleteRecord_impl(
     _Inout_ PWINBIO_PIPELINE         Pipeline,
     _In_    PWINBIO_IDENTITY         Identity,
     _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor
@@ -321,6 +450,10 @@ StorageAdapterDeleteRecord(
                             ? MESA_BIO_CTRL_INDEX_REMOVE_SID
                             : MESA_BIO_CTRL_INDEX_REMOVE,
                         &flat, sizeof(flat), NULL, 0, &returned);
+    /* Nothing enrolled for that finger: WinBio's code for it, which WbioSrvc expects
+     * (and passes over) when it clears a finger before enrolling it again. */
+    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+        return WINBIO_E_DATABASE_NO_SUCH_RECORD;
     if (FAILED(hr))
         return hr;
 
@@ -329,7 +462,19 @@ StorageAdapterDeleteRecord(
 }
 
 static HRESULT WINAPI
-StorageAdapterQueryBySubject(
+StorageAdapterDeleteRecord(
+    _Inout_ PWINBIO_PIPELINE         Pipeline,
+    _In_    PWINBIO_IDENTITY         Identity,
+    _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor
+    )
+{
+    HRESULT hr = StorageAdapterDeleteRecord_impl(Pipeline, Identity, SubFactor);
+    MesaTrace("StorageAdapterDeleteRecord", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterQueryBySubject_impl(
     _Inout_ PWINBIO_PIPELINE         Pipeline,
     _In_    PWINBIO_IDENTITY         Identity,
     _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor
@@ -340,13 +485,24 @@ StorageAdapterQueryBySubject(
     HRESULT               hr;
     uint32_t              i;
     BOOL                  wildcard;
+    BOOL                  anyone;
 
     if (Pipeline == NULL || Pipeline->StorageContext == NULL || Identity == NULL)
         return E_POINTER;
 
-    hr = MesaBioIdentityToFlat(Identity, SubFactor, &flat);
-    if (FAILED(hr))
-        return hr;
+    /* WINBIO_ID_TYPE_WILDCARD means "any identity": the service asks it to
+     * learn whether anything is enrolled at all (sign-in options). */
+    anyone = (Identity->Type == WINBIO_ID_TYPE_WILDCARD);
+    if (anyone) {
+        memset(&flat, 0, sizeof(flat));
+        flat.subfactor = (uint32_t)SubFactor;
+    } else if (Identity->Type != WINBIO_ID_TYPE_SID) {
+        return WINBIO_E_DATABASE_NO_RESULTS;
+    } else {
+        hr = MesaBioIdentityToFlat(Identity, SubFactor, &flat);
+        if (FAILED(hr))
+            return hr;
+    }
 
     ctx = (PMESA_STORAGE_CONTEXT)Pipeline->StorageContext;
     hr = MesaStorageRefresh(Pipeline, ctx);
@@ -358,18 +514,32 @@ StorageAdapterQueryBySubject(
 
     for (i = 0; i < ctx->Records.count; i++) {
         const mesa_bio_identity_t *e = &ctx->Records.entries[i].id;
-        if (e->sid_len == flat.sid_len &&
-            memcmp(e->sid, flat.sid, e->sid_len) == 0 &&
+        if ((anyone ||
+             (e->sid_len == flat.sid_len && memcmp(e->sid, flat.sid, e->sid_len) == 0)) &&
             (wildcard || e->subfactor == flat.subfactor)) {
             ctx->Cursor = i;
             return MesaStorageSelect(ctx, i);
         }
     }
-    return WINBIO_E_DATABASE_NO_SUCH_RECORD;
+    /* A query that finds nothing is NO_RESULTS; NO_SUCH_RECORD makes the
+     * service abandon enrolment set-up for an account with no fingers yet. */
+    return WINBIO_E_DATABASE_NO_RESULTS;
 }
 
 static HRESULT WINAPI
-StorageAdapterQueryByContent(
+StorageAdapterQueryBySubject(
+    _Inout_ PWINBIO_PIPELINE         Pipeline,
+    _In_    PWINBIO_IDENTITY         Identity,
+    _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor
+    )
+{
+    HRESULT hr = StorageAdapterQueryBySubject_impl(Pipeline, Identity, SubFactor);
+    MesaTrace("StorageAdapterQueryBySubject", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterQueryByContent_impl(
     _Inout_ PWINBIO_PIPELINE         Pipeline,
     _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor,
     _In_    PULONG                   IndexVector,
@@ -387,7 +557,20 @@ StorageAdapterQueryByContent(
 }
 
 static HRESULT WINAPI
-StorageAdapterFirstRecord(
+StorageAdapterQueryByContent(
+    _Inout_ PWINBIO_PIPELINE         Pipeline,
+    _In_    WINBIO_BIOMETRIC_SUBTYPE SubFactor,
+    _In_    PULONG                   IndexVector,
+    _In_    SIZE_T                   IndexElementCount
+    )
+{
+    HRESULT hr = StorageAdapterQueryByContent_impl(Pipeline, SubFactor, IndexVector, IndexElementCount);
+    MesaTrace("StorageAdapterQueryByContent", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterFirstRecord_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -405,7 +588,17 @@ StorageAdapterFirstRecord(
 }
 
 static HRESULT WINAPI
-StorageAdapterNextRecord(
+StorageAdapterFirstRecord(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = StorageAdapterFirstRecord_impl(Pipeline);
+    MesaTrace("StorageAdapterFirstRecord", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterNextRecord_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -423,7 +616,17 @@ StorageAdapterNextRecord(
 }
 
 static HRESULT WINAPI
-StorageAdapterGetCurrentRecord(
+StorageAdapterNextRecord(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = StorageAdapterNextRecord_impl(Pipeline);
+    MesaTrace("StorageAdapterNextRecord", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterGetCurrentRecord_impl(
     _Inout_ PWINBIO_PIPELINE       Pipeline,
     _Out_   PWINBIO_STORAGE_RECORD RecordContents
     )
@@ -442,7 +645,18 @@ StorageAdapterGetCurrentRecord(
 }
 
 static HRESULT WINAPI
-StorageAdapterNotifyPowerChange(
+StorageAdapterGetCurrentRecord(
+    _Inout_ PWINBIO_PIPELINE       Pipeline,
+    _Out_   PWINBIO_STORAGE_RECORD RecordContents
+    )
+{
+    HRESULT hr = StorageAdapterGetCurrentRecord_impl(Pipeline, RecordContents);
+    MesaTrace("StorageAdapterGetCurrentRecord", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterNotifyPowerChange_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    ULONG            PowerEventType
     )
@@ -462,7 +676,18 @@ StorageAdapterNotifyPowerChange(
 }
 
 static HRESULT WINAPI
-StorageAdapterControlUnit(
+StorageAdapterNotifyPowerChange(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    ULONG            PowerEventType
+    )
+{
+    HRESULT hr = StorageAdapterNotifyPowerChange_impl(Pipeline, PowerEventType);
+    MesaTrace("StorageAdapterNotifyPowerChange", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterControlUnit_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    ULONG            ControlCode,
     _In_    PUCHAR           SendBuffer,
@@ -488,7 +713,24 @@ StorageAdapterControlUnit(
 }
 
 static HRESULT WINAPI
-StorageAdapterControlUnitPrivileged(
+StorageAdapterControlUnit(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    ULONG            ControlCode,
+    _In_    PUCHAR           SendBuffer,
+    _In_    SIZE_T           SendBufferSize,
+    _In_    PUCHAR           ReceiveBuffer,
+    _In_    SIZE_T           ReceiveBufferSize,
+    _Out_   PSIZE_T          ReceiveDataSize,
+    _Out_   PULONG           OperationStatus
+    )
+{
+    HRESULT hr = StorageAdapterControlUnit_impl(Pipeline, ControlCode, SendBuffer, SendBufferSize, ReceiveBuffer, ReceiveBufferSize, ReceiveDataSize, OperationStatus);
+    MesaTrace("StorageAdapterControlUnit", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterControlUnitPrivileged_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    ULONG            ControlCode,
     _In_    PUCHAR           SendBuffer,
@@ -510,6 +752,23 @@ StorageAdapterControlUnitPrivileged(
                         ReceiveBuffer, ReceiveBufferSize, &returned);
     *ReceiveDataSize = returned;
     *OperationStatus = FAILED(hr) ? (ULONG)hr : 0;
+    return hr;
+}
+
+static HRESULT WINAPI
+StorageAdapterControlUnitPrivileged(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    ULONG            ControlCode,
+    _In_    PUCHAR           SendBuffer,
+    _In_    SIZE_T           SendBufferSize,
+    _In_    PUCHAR           ReceiveBuffer,
+    _In_    SIZE_T           ReceiveBufferSize,
+    _Out_   PSIZE_T          ReceiveDataSize,
+    _Out_   PULONG           OperationStatus
+    )
+{
+    HRESULT hr = StorageAdapterControlUnitPrivileged_impl(Pipeline, ControlCode, SendBuffer, SendBufferSize, ReceiveBuffer, ReceiveBufferSize, ReceiveDataSize, OperationStatus);
+    MesaTrace("StorageAdapterControlUnitPrivileged", hr);
     return hr;
 }
 

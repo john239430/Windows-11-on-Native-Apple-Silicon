@@ -52,11 +52,12 @@
 /* ======================================================================== */
 
 #define J813_AUDIO_EXT_MAGIC             0x5458334Au /* "J3XT" */
+#define J704_AUDIO_BOARD_ID              0x22u
 #define J813_AUDIO_BOARD_ID              0x24u
 #define J815_AUDIO_BOARD_ID              0x26u
 #define J813_AUDIO_FLAG_DCBLK_VALID      (1u << 8) /* ext_amp_dcblk from the ADT */
 
-/* Base validation plus: T8142 extension (J813 4-amp or J815 6-amp), page-aligned leap DVA. */
+/* Base validation plus: T8142 extension (J813 4-amp, J815/J704 6-amp), page-aligned leap DVA. */
 int ntasi_t8142_handoff_validate(const struct j804_audio_handoff *h,
                                  uint64_t mapped_arena_size);
 
@@ -212,15 +213,21 @@ extern const struct ntasi_tas2764_amp_desc
 extern const struct ntasi_tas2764_amp_desc
     ntasi_t8142_j815_amps[NTASI_T8142_J815_AMP_COUNT];
 
+/* J704 (MacBook Pro 14" M5, T8142) ADT speaker-config order (MBP layout):
+ * 0x38 LW1, 0x3b RW1, 0x39 LW2, 0x3c RW2, 0x3a LT, 0x3d RT; slots 0..5. */
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_t8142_j704_amps[NTASI_T8142_J815_AMP_COUNT];
+
 struct ntasi_t8142_amp_init_params {
     uint32_t amp_index;       /* 0..(amp_count-1) in ADT speaker-config order */
-    uint32_t amp_count;       /* 0 or 4 = J813, 6 = J815 */
+    uint32_t amp_count;       /* 0 or 4 = J813, 6 = J815/J704 */
     unsigned int amp_gain;    /* clamped <= 15 */
     unsigned int dvc;         /* always emitted as the 0xc8 resting value */
     const uint8_t *bop_config;/* 24 bytes, or NULL for the preset */
     const uint8_t *tx_zd;     /* 8 bytes, or NULL (idle slots left hi-Z) */
     bool    dc_blk_valid;     /* ADT amp-dcblocker-config present */
     uint8_t dc_blk[2];
+    uint32_t board_id;        /* optional: J704_AUDIO_BOARD_ID selects MBP 6-amp map */
 };
 
 /* J804's script body with J813's amp, DC blockers and fixed 250-BCLK ratio.

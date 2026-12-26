@@ -77,6 +77,9 @@ bool ntasi_smcgpio_pin_valid(uint32_t pin);
 /* pin is one of the published reset pins. */
 bool ntasi_smcgpio_pin_allowed(uint32_t pin);
 
+/* pin is permitted under an explicit board allow-list mask. */
+bool ntasi_smcgpio_pin_allowed_in_mask(uint32_t pin, uint64_t allowed_mask);
+
 /*
  * The algorithmic "gP%02x" key for `pin`, as the same big-endian u32
  * encoding AppleSmcCore's key codec uses. Fails (ERR_ARGUMENT) for pins
@@ -93,6 +96,10 @@ int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key);
  * a pin.
  */
 int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask);
+
+/* Dynamic variant for boards whose ACPI _DSD "ntasp,smc-gpio-pin-afe-reset"
+ * names a valid SMC GPIO pin below 32 outside the static default mask. */
+int ntasi_smcgpio_mtp_reset_mask_any(uint32_t pin, uint32_t *mask);
 
 /*
  * The key family of a board's SMC GPIO pins: apple,smc-gpio ("gP%02x", the
@@ -188,6 +195,14 @@ int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
                                   struct ntasi_smcgpio_op *ops,
                                   size_t capacity,
                                   size_t *count);
+
+int ntasi_smcgpio_plan_mask_write_allowed(uint64_t set_mask,
+                                          uint64_t clear_mask,
+                                          uint64_t connected_mask,
+                                          uint64_t allowed_mask,
+                                          struct ntasi_smcgpio_op *ops,
+                                          size_t capacity,
+                                          size_t *count);
 
 /* -- battery charge-limit planning ---------------------------------------- *
  *

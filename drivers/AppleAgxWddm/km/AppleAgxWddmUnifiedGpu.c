@@ -1429,7 +1429,8 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
             (P->config.is_g15c == 2u ||
              (P->config.is_g15c != 0u && P->config.chip_id == 0x6030u));
         BOOLEAN pinned = (P->config.chip_id == 0u || P->config.chip_id == 0x8103u ||
-                          P->config.chip_id == 0x6031u || is_g15s_pinned);
+                          P->config.chip_id == 0x6031u || P->config.chip_id == 0x6034u ||
+                          is_g15s_pinned);
         if (pinned)
         {
             const uint64_t *wb = P->config.is_g14_v27_2 != 0u
@@ -1626,7 +1627,8 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
             size = AgxwG15sWindowSize[w];
         }
         else if (P->config.is_g15c != 0u &&
-                 (P->config.chip_id == 0u || P->config.chip_id == 0x6031u))
+                 (P->config.chip_id == 0u || P->config.chip_id == 0x6031u ||
+                  P->config.chip_id == 0x6034u))
         {
             base = AgxwG15cWindowBase[w];
             size = AgxwG15cWindowSize[w];

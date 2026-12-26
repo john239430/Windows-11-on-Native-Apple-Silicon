@@ -27,7 +27,7 @@ int main(int argc, char **argv)
 
     if (argc != 3) {
         fprintf(stderr, "usage: %s PROFILE OUTPUT.bin\n"
-                        "  PROFILE: t6050 | t6050-j714s | t8122-j613 | t8142-j813 | t8152-j804 | t6030-j514s | t6031-j516c\n", argv[0]);
+                        "  PROFILE: t6050 | t6050-j714s | t8122-j613 | t8132-j713 | t6040-j616s | t6041-j616c | t8142-j813 | t8152-j804 | t6030-j514s | t6031-j516c\n", argv[0]);
         return EXIT_FAILURE;
     }
     profile = argv[1];
@@ -40,6 +40,15 @@ int main(int argc, char **argv)
     } else if (strcmp(profile, "t8122-j613") == 0) {
         payload = ntasi_aic3_t8122_fixture();
         aliases = ntasi_aic3_t8122_aliases(&alias_count);
+    } else if (strcmp(profile, "t8132-j713") == 0) {
+        payload = ntasi_aic3_t8132_fixture();
+        aliases = ntasi_aic3_t8132_aliases(&alias_count);
+    } else if (strcmp(profile, "t6040-j616s") == 0) {
+        payload = ntasi_aic3_t6040_fixture();
+        aliases = ntasi_aic3_t6040_aliases(&alias_count);
+    } else if (strcmp(profile, "t6041-j616c") == 0) {
+        payload = ntasi_aic3_t6041_fixture();
+        aliases = ntasi_aic3_t6040_aliases(&alias_count);
     } else if (strcmp(profile, "t8142-j813") == 0) {
         payload = ntasi_aic3_t8142_fixture();
         aliases = ntasi_aic3_t8142_aliases(&alias_count);

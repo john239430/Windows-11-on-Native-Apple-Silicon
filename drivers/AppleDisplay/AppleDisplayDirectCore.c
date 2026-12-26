@@ -109,6 +109,57 @@ const struct asi_dcp_board_config asi_dcp_board_j815 = {
     .crashlog_size = 0x17000u,
 };
 
+const struct asi_dcp_board_config asi_dcp_board_j704 = {
+    .board_id = ASI_DCP_BOARD_J704,
+    .proto = ASI_DCP_PROTO_V27_2,
+    .windows = {
+        [ASI_DIRECT_DISP_0] = {ASI_J813_DISP_0_BASE, ASI_J813_DISP_0_LENGTH},
+        [ASI_DIRECT_DISP_1] = {ASI_J813_DISP_1_BASE, ASI_J813_DISP_1_LENGTH},
+        [ASI_DIRECT_DISP0_DART] = {ASI_J813_DISP0_DART_BASE,
+                                 ASI_J813_DISP0_DART_LENGTH},
+        [ASI_DIRECT_DCP_DART] = {ASI_J813_DCP_DART_BASE, ASI_J813_DCP_DART_LENGTH},
+        [ASI_DIRECT_DISP_2] = {ASI_J813_DISP_2_BASE, ASI_J813_DISP_2_LENGTH},
+        [ASI_DIRECT_DISP_3] = {ASI_J813_DISP_3_BASE, ASI_J813_DISP_3_LENGTH},
+        [ASI_DIRECT_DISP_4] = {ASI_J813_DISP_4_BASE, ASI_J813_DISP_4_LENGTH},
+    },
+    .asc_offset = ASI_J813_ASC_OFFSET,
+    .mailbox_offset = ASI_J813_MAILBOX_OFFSET,
+    .sid_dcp = ASI_J813_DCP_SID,
+    .sid_piodma = ASI_J813_PIODMA_SID,
+    .sid_scanout = ASI_J813_SCANOUT_SID,
+    .require_range_inv = 1u,
+    .dva_base = ASI_J813_DVA_BASE,
+    .arena_base = ASI_J815_ARENA_BASE,
+    .arena_length = ASI_J815_ARENA_LENGTH,
+    .d411_regs = {
+        {ASI_J813_DISP_0_BASE, ASI_J813_DISP_0_LENGTH},
+        {ASI_J813_DISP_1_BASE, ASI_J813_DISP_1_LENGTH},
+        {ASI_J813_DISP_2_BASE, ASI_J813_DISP_2_LENGTH},
+        {ASI_J813_DISP_3_BASE, ASI_J813_DISP_3_LENGTH},
+        {ASI_J813_DISP_4_BASE, ASI_J813_DISP_4_LENGTH},
+        {UINT64_C(0x382720000), 8u},
+        {UINT64_C(0x3827a4000), 4u},
+    },
+    .d411_reg_count = 7u,
+    .bw_scratch_addr = UINT64_C(0x382720000),
+    .bw_doorbell_addr = UINT64_C(0x3827a4000),
+    .clocks_hz = {UINT64_C(24000000), 0u},
+    .clock_count = 1u,
+    .primary_slot = 2u,
+    .cursor_slot = 3u,
+    .panel_width = ASI_J704_PANEL_WIDTH,
+    .panel_height = ASI_J704_PANEL_HEIGHT,
+    .panel_stride = ASI_J704_PANEL_STRIDE,
+    .panel_width_mm = ASI_J704_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J704_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J704_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J704_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J704_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J704_PREFERRED_REFRESH_HZ,
+    .crashlog_iova = 0u,
+    .crashlog_size = 0u,
+};
+
 const struct asi_dcp_board_config asi_dcp_board_j516c = {
     .board_id = ASI_DCP_BOARD_J516C,
     .proto = ASI_DCP_PROTO_V27_2,
@@ -207,6 +258,214 @@ const struct asi_dcp_board_config asi_dcp_board_j514s = {
     .panel_peak_nits = ASI_J514S_PANEL_PEAK_NITS,
     .edr_ceiling_x1000 = ASI_J514S_EDR_CEILING_X1000,
     .preferred_refresh_hz = ASI_J514S_PREFERRED_REFRESH_HZ,
+    .crashlog_iova = 0u,
+    .crashlog_size = 0u,
+    .dart_t8020 = 0u,
+};
+
+const struct asi_dcp_board_config asi_dcp_board_j516s = {
+    .board_id = ASI_DCP_BOARD_J516S,
+    .proto = ASI_DCP_PROTO_V27_2,
+    .windows = {
+        [ASI_DIRECT_DISP_0] = {ASI_J514S_DISP_0_BASE, ASI_J514S_DISP_0_LENGTH},
+        [ASI_DIRECT_DISP_1] = {ASI_J514S_DISP_1_BASE, ASI_J514S_DISP_1_LENGTH},
+        [ASI_DIRECT_DISP0_DART] = {ASI_J514S_DISP0_DART_BASE,
+                                 ASI_J514S_DISP0_DART_LENGTH},
+        [ASI_DIRECT_DCP_DART] = {ASI_J514S_DCP_DART_BASE, ASI_J514S_DCP_DART_LENGTH},
+        [ASI_DIRECT_DISP_2] = {ASI_J514S_DISP_2_BASE, ASI_J514S_DISP_2_LENGTH},
+        [ASI_DIRECT_DISP_3] = {ASI_J514S_DISP_3_BASE, ASI_J514S_DISP_3_LENGTH},
+        [ASI_DIRECT_DISP_4] = {ASI_J514S_DISP_4_BASE, ASI_J514S_DISP_4_LENGTH},
+    },
+    .asc_offset = ASI_J514S_ASC_OFFSET,
+    .mailbox_offset = ASI_J514S_MAILBOX_OFFSET,
+    .sid_dcp = ASI_J514S_DCP_SID,
+    .sid_piodma = ASI_J514S_PIODMA_SID,
+    .sid_scanout = ASI_J514S_SCANOUT_SID,
+    .require_range_inv = 0u,
+    .dva_base = ASI_J514S_DVA_BASE,
+    .arena_base = ASI_J514S_ARENA_BASE,
+    .arena_length = ASI_J514S_ARENA_LENGTH,
+    .d411_regs = {
+        {ASI_J514S_DISP_0_BASE, ASI_J514S_DISP_0_D411_LENGTH},
+        {ASI_J514S_DISP_1_BASE, ASI_J514S_DISP_1_LENGTH},
+        {ASI_J514S_DISP_2_BASE, ASI_J514S_DISP_2_LENGTH},
+        {ASI_J514S_DISP_3_BASE, ASI_J514S_DISP_3_LENGTH},
+        {ASI_J514S_DISP_4_BASE, ASI_J514S_DISP_4_LENGTH},
+        {0u, 0u},
+        {0u, 0u},
+    },
+    .d411_reg_count = 5u,
+    .bw_scratch_addr = ASI_J514S_BW_SCRATCH_BASE,
+    .bw_doorbell_addr = 0u,
+    .clocks_hz = {ASI_J514S_CLOCK0_HZ, 0u},
+    .clock_count = 2u,
+    .primary_slot = ASI_J514S_PRIMARY_SLOT,
+    .cursor_slot = ASI_J514S_CURSOR_SLOT,
+    .panel_width = ASI_J516C_PANEL_WIDTH,
+    .panel_height = ASI_J516C_PANEL_HEIGHT,
+    .panel_stride = ASI_J516C_PANEL_STRIDE,
+    .panel_width_mm = ASI_J516C_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J516C_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J516C_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J516C_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J516C_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J516C_PREFERRED_REFRESH_HZ,
+    .crashlog_iova = 0u,
+    .crashlog_size = 0u,
+    .dart_t8020 = 0u,
+};
+
+const struct asi_dcp_board_config asi_dcp_board_j514c = {
+    .board_id = ASI_DCP_BOARD_J514C,
+    .proto = ASI_DCP_PROTO_V27_2,
+    .windows = {
+        [ASI_DIRECT_DISP_0] = {ASI_J516C_DISP_0_BASE, ASI_J516C_DISP_0_LENGTH},
+        [ASI_DIRECT_DISP_1] = {ASI_J516C_DISP_1_BASE, ASI_J516C_DISP_1_LENGTH},
+        [ASI_DIRECT_DISP0_DART] = {ASI_J516C_DISP0_DART_BASE,
+                                 ASI_J516C_DISP0_DART_LENGTH},
+        [ASI_DIRECT_DCP_DART] = {ASI_J516C_DCP_DART_BASE, ASI_J516C_DCP_DART_LENGTH},
+        [ASI_DIRECT_DISP_2] = {ASI_J516C_DISP_2_BASE, ASI_J516C_DISP_2_LENGTH},
+        [ASI_DIRECT_DISP_3] = {ASI_J516C_DISP_3_BASE, ASI_J516C_DISP_3_LENGTH},
+        [ASI_DIRECT_DISP_4] = {ASI_J516C_DISP_4_BASE, ASI_J516C_DISP_4_LENGTH},
+    },
+    .asc_offset = ASI_J516C_ASC_OFFSET,
+    .mailbox_offset = ASI_J516C_MAILBOX_OFFSET,
+    .sid_dcp = ASI_J516C_DCP_SID,
+    .sid_piodma = ASI_J516C_PIODMA_SID,
+    .sid_scanout = ASI_J516C_SCANOUT_SID,
+    .require_range_inv = 0u,
+    .dva_base = ASI_J516C_DVA_BASE,
+    .arena_base = ASI_J516C_ARENA_BASE,
+    .arena_length = ASI_J516C_ARENA_LENGTH,
+    .d411_regs = {
+        {ASI_J516C_DISP_0_BASE, ASI_J516C_DISP_0_D411_LENGTH},
+        {ASI_J516C_DISP_1_BASE, ASI_J516C_DISP_1_LENGTH},
+        {ASI_J516C_DISP_2_BASE, ASI_J516C_DISP_2_LENGTH},
+        {ASI_J516C_DISP_3_BASE, ASI_J516C_DISP_3_LENGTH},
+        {ASI_J516C_DISP_4_BASE, ASI_J516C_DISP_4_LENGTH},
+        {0u, 0u},
+        {0u, 0u},
+    },
+    .d411_reg_count = 5u,
+    .bw_scratch_addr = ASI_J516C_BW_SCRATCH_BASE,
+    .bw_doorbell_addr = 0u,
+    .clocks_hz = {ASI_J516C_CLOCK0_HZ, 0u},
+    .clock_count = 2u,
+    .primary_slot = ASI_J516C_PRIMARY_SLOT,
+    .cursor_slot = ASI_J516C_CURSOR_SLOT,
+    .panel_width = ASI_J514S_PANEL_WIDTH,
+    .panel_height = ASI_J514S_PANEL_HEIGHT,
+    .panel_stride = ASI_J514S_PANEL_STRIDE,
+    .panel_width_mm = ASI_J514S_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J514S_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J514S_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J514S_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J514S_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J514S_PREFERRED_REFRESH_HZ,
+    .crashlog_iova = 0u,
+    .crashlog_size = 0u,
+    .dart_t8020 = 0u,
+};
+
+const struct asi_dcp_board_config asi_dcp_board_j514m = {
+    .board_id = ASI_DCP_BOARD_J514M,
+    .proto = ASI_DCP_PROTO_V27_2,
+    .windows = {
+        [ASI_DIRECT_DISP_0] = {ASI_J516C_DISP_0_BASE, ASI_J516C_DISP_0_LENGTH},
+        [ASI_DIRECT_DISP_1] = {ASI_J516C_DISP_1_BASE, ASI_J516C_DISP_1_LENGTH},
+        [ASI_DIRECT_DISP0_DART] = {ASI_J516C_DISP0_DART_BASE,
+                                 ASI_J516C_DISP0_DART_LENGTH},
+        [ASI_DIRECT_DCP_DART] = {ASI_J516C_DCP_DART_BASE, ASI_J516C_DCP_DART_LENGTH},
+        [ASI_DIRECT_DISP_2] = {ASI_J516C_DISP_2_BASE, ASI_J516C_DISP_2_LENGTH},
+        [ASI_DIRECT_DISP_3] = {ASI_J516C_DISP_3_BASE, ASI_J516C_DISP_3_LENGTH},
+        [ASI_DIRECT_DISP_4] = {ASI_J516C_DISP_4_BASE, ASI_J516C_DISP_4_LENGTH},
+    },
+    .asc_offset = ASI_J516C_ASC_OFFSET,
+    .mailbox_offset = ASI_J516C_MAILBOX_OFFSET,
+    .sid_dcp = ASI_J516C_DCP_SID,
+    .sid_piodma = ASI_J516C_PIODMA_SID,
+    .sid_scanout = ASI_J516C_SCANOUT_SID,
+    .require_range_inv = 0u,
+    .dva_base = ASI_J516C_DVA_BASE,
+    .arena_base = ASI_J516C_ARENA_BASE,
+    .arena_length = ASI_J516C_ARENA_LENGTH,
+    .d411_regs = {
+        {ASI_J516C_DISP_0_BASE, ASI_J516C_DISP_0_D411_LENGTH},
+        {ASI_J516C_DISP_1_BASE, ASI_J516C_DISP_1_LENGTH},
+        {ASI_J516C_DISP_2_BASE, ASI_J516C_DISP_2_LENGTH},
+        {ASI_J516C_DISP_3_BASE, ASI_J516C_DISP_3_LENGTH},
+        {ASI_J516C_DISP_4_BASE, ASI_J516C_DISP_4_LENGTH},
+        {0u, 0u},
+        {0u, 0u},
+    },
+    .d411_reg_count = 5u,
+    .bw_scratch_addr = ASI_J516C_BW_SCRATCH_BASE,
+    .bw_doorbell_addr = 0u,
+    .clocks_hz = {ASI_J516C_CLOCK0_HZ, 0u},
+    .clock_count = 2u,
+    .primary_slot = ASI_J516C_PRIMARY_SLOT,
+    .cursor_slot = ASI_J516C_CURSOR_SLOT,
+    .panel_width = ASI_J514S_PANEL_WIDTH,
+    .panel_height = ASI_J514S_PANEL_HEIGHT,
+    .panel_stride = ASI_J514S_PANEL_STRIDE,
+    .panel_width_mm = ASI_J514S_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J514S_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J514S_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J514S_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J514S_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J514S_PREFERRED_REFRESH_HZ,
+    .crashlog_iova = 0u,
+    .crashlog_size = 0u,
+    .dart_t8020 = 0u,
+};
+
+const struct asi_dcp_board_config asi_dcp_board_j516m = {
+    .board_id = ASI_DCP_BOARD_J516M,
+    .proto = ASI_DCP_PROTO_V27_2,
+    .windows = {
+        [ASI_DIRECT_DISP_0] = {ASI_J516C_DISP_0_BASE, ASI_J516C_DISP_0_LENGTH},
+        [ASI_DIRECT_DISP_1] = {ASI_J516C_DISP_1_BASE, ASI_J516C_DISP_1_LENGTH},
+        [ASI_DIRECT_DISP0_DART] = {ASI_J516C_DISP0_DART_BASE,
+                                 ASI_J516C_DISP0_DART_LENGTH},
+        [ASI_DIRECT_DCP_DART] = {ASI_J516C_DCP_DART_BASE, ASI_J516C_DCP_DART_LENGTH},
+        [ASI_DIRECT_DISP_2] = {ASI_J516C_DISP_2_BASE, ASI_J516C_DISP_2_LENGTH},
+        [ASI_DIRECT_DISP_3] = {ASI_J516C_DISP_3_BASE, ASI_J516C_DISP_3_LENGTH},
+        [ASI_DIRECT_DISP_4] = {ASI_J516C_DISP_4_BASE, ASI_J516C_DISP_4_LENGTH},
+    },
+    .asc_offset = ASI_J516C_ASC_OFFSET,
+    .mailbox_offset = ASI_J516C_MAILBOX_OFFSET,
+    .sid_dcp = ASI_J516C_DCP_SID,
+    .sid_piodma = ASI_J516C_PIODMA_SID,
+    .sid_scanout = ASI_J516C_SCANOUT_SID,
+    .require_range_inv = 0u,
+    .dva_base = ASI_J516C_DVA_BASE,
+    .arena_base = ASI_J516C_ARENA_BASE,
+    .arena_length = ASI_J516C_ARENA_LENGTH,
+    .d411_regs = {
+        {ASI_J516C_DISP_0_BASE, ASI_J516C_DISP_0_D411_LENGTH},
+        {ASI_J516C_DISP_1_BASE, ASI_J516C_DISP_1_LENGTH},
+        {ASI_J516C_DISP_2_BASE, ASI_J516C_DISP_2_LENGTH},
+        {ASI_J516C_DISP_3_BASE, ASI_J516C_DISP_3_LENGTH},
+        {ASI_J516C_DISP_4_BASE, ASI_J516C_DISP_4_LENGTH},
+        {0u, 0u},
+        {0u, 0u},
+    },
+    .d411_reg_count = 5u,
+    .bw_scratch_addr = ASI_J516C_BW_SCRATCH_BASE,
+    .bw_doorbell_addr = 0u,
+    .clocks_hz = {ASI_J516C_CLOCK0_HZ, 0u},
+    .clock_count = 2u,
+    .primary_slot = ASI_J516C_PRIMARY_SLOT,
+    .cursor_slot = ASI_J516C_CURSOR_SLOT,
+    .panel_width = ASI_J516C_PANEL_WIDTH,
+    .panel_height = ASI_J516C_PANEL_HEIGHT,
+    .panel_stride = ASI_J516C_PANEL_STRIDE,
+    .panel_width_mm = ASI_J516C_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J516C_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J516C_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J516C_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J516C_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J516C_PREFERRED_REFRESH_HZ,
     .crashlog_iova = 0u,
     .crashlog_size = 0u,
     .dart_t8020 = 0u,
@@ -322,6 +581,196 @@ const struct asi_dcp_board_config asi_dcp_board_j804 = {
     .postoffice_mbox_length = ASI_J804_POSTOFFICE_MBOX_LENGTH,
 };
 
+#define ASI_T8132_BOARD_COMMON                                                \
+    .proto = ASI_DCP_PROTO_V27_2,                                             \
+    .windows = {                                                              \
+        [ASI_DIRECT_DISP_0] = {ASI_T8132_DISP_0_BASE,                         \
+                               ASI_T8132_DISP_0_LENGTH},                      \
+        [ASI_DIRECT_DISP_1] = {ASI_T8132_DISP_1_BASE,                         \
+                               ASI_T8132_DISP_1_LENGTH},                      \
+        [ASI_DIRECT_DISP0_DART] = {ASI_T8132_DISP0_DART_BASE,                 \
+                                   ASI_T8132_DISP0_DART_LENGTH},              \
+        [ASI_DIRECT_DCP_DART] = {ASI_T8132_DCP_DART_BASE,                     \
+                                 ASI_T8132_DCP_DART_LENGTH},                  \
+        [ASI_DIRECT_DISP_2] = {ASI_T8132_DISP_2_BASE,                         \
+                               ASI_T8132_DISP_2_LENGTH},                      \
+        [ASI_DIRECT_DISP_3] = {ASI_T8132_DISP_3_BASE,                         \
+                               ASI_T8132_DISP_3_LENGTH},                      \
+        [ASI_DIRECT_DISP_4] = {ASI_T8132_DISP_4_BASE,                         \
+                               ASI_T8132_DISP_4_LENGTH},                      \
+    },                                                                        \
+    .asc_offset = ASI_T8132_ASC_OFFSET,                                       \
+    .mailbox_offset = ASI_T8132_MAILBOX_OFFSET,                               \
+    .sid_dcp = ASI_T8132_DCP_SID,                                             \
+    .sid_piodma = ASI_T8132_PIODMA_SID,                                       \
+    .sid_scanout = ASI_T8132_SCANOUT_SID,                                     \
+    .require_range_inv = 1u,                                                  \
+    .dva_base = ASI_T8132_DVA_BASE,                                           \
+    .arena_base = ASI_T8132_ARENA_BASE,                                       \
+    .arena_length = ASI_T8132_ARENA_LENGTH,                                   \
+    .d411_regs = {                                                            \
+        {ASI_T8132_DISP_0_BASE, ASI_T8132_DISP_0_LENGTH},                     \
+        {ASI_T8132_DISP_1_BASE, ASI_T8132_DISP_1_LENGTH},                     \
+        {ASI_T8132_DISP_2_BASE, ASI_T8132_DISP_2_LENGTH},                     \
+        {ASI_T8132_DISP_3_BASE, ASI_T8132_DISP_3_LENGTH},                     \
+        {ASI_T8132_DISP_4_BASE, ASI_T8132_DISP_4_LENGTH},                     \
+        {0u, 0u},                                                             \
+        {0u, 0u},                                                             \
+    },                                                                        \
+    .d411_reg_count = 5u,                                                     \
+    .bw_scratch_addr = 0u,                                                    \
+    .bw_doorbell_addr = 0u,                                                   \
+    .clocks_hz = {ASI_T8132_CLOCK0_HZ, 0u},                                   \
+    .clock_count = 1u,                                                        \
+    .primary_slot = ASI_T8132_PRIMARY_SLOT,                                   \
+    .cursor_slot = ASI_T8132_CURSOR_SLOT,                                     \
+    .crashlog_iova = 0u,                                                      \
+    .crashlog_size = 0u
+
+const struct asi_dcp_board_config asi_dcp_board_j713 = {
+    .board_id = ASI_DCP_BOARD_J713,
+    ASI_T8132_BOARD_COMMON,
+    .panel_width = ASI_J713_PANEL_WIDTH,
+    .panel_height = ASI_J713_PANEL_HEIGHT,
+    .panel_stride = ASI_J713_PANEL_STRIDE,
+    .panel_width_mm = ASI_J713_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J713_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J713_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J713_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J713_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J713_PREFERRED_REFRESH_HZ,
+};
+
+const struct asi_dcp_board_config asi_dcp_board_j715 = {
+    .board_id = ASI_DCP_BOARD_J715,
+    ASI_T8132_BOARD_COMMON,
+    .panel_width = ASI_J715_PANEL_WIDTH,
+    .panel_height = ASI_J715_PANEL_HEIGHT,
+    .panel_stride = ASI_J715_PANEL_STRIDE,
+    .panel_width_mm = ASI_J715_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J715_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J715_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J715_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J715_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J715_PREFERRED_REFRESH_HZ,
+};
+
+const struct asi_dcp_board_config asi_dcp_board_j604 = {
+    .board_id = ASI_DCP_BOARD_J604,
+    ASI_T8132_BOARD_COMMON,
+    .panel_width = ASI_J604_PANEL_WIDTH,
+    .panel_height = ASI_J604_PANEL_HEIGHT,
+    .panel_stride = ASI_J604_PANEL_STRIDE,
+    .panel_width_mm = ASI_J604_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J604_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J604_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J604_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J604_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J604_PREFERRED_REFRESH_HZ,
+};
+
+#define ASI_T604X_BOARD_COMMON                                                \
+    .proto = ASI_DCP_PROTO_V27_2,                                             \
+    .windows = {                                                              \
+        [ASI_DIRECT_DISP_0] = {ASI_T604X_DISP_0_BASE,                         \
+                               ASI_T604X_DISP_0_LENGTH},                      \
+        [ASI_DIRECT_DISP_1] = {ASI_T604X_DISP_1_BASE,                         \
+                               ASI_T604X_DISP_1_LENGTH},                      \
+        [ASI_DIRECT_DISP0_DART] = {ASI_T604X_DISP0_DART_BASE,                 \
+                                   ASI_T604X_DISP0_DART_LENGTH},              \
+        [ASI_DIRECT_DCP_DART] = {ASI_T604X_DCP_DART_BASE,                     \
+                                 ASI_T604X_DCP_DART_LENGTH},                  \
+        [ASI_DIRECT_DISP_2] = {ASI_T604X_DISP_2_BASE,                         \
+                               ASI_T604X_DISP_2_LENGTH},                      \
+        [ASI_DIRECT_DISP_3] = {ASI_T604X_DISP_3_BASE,                         \
+                               ASI_T604X_DISP_3_LENGTH},                      \
+        [ASI_DIRECT_DISP_4] = {ASI_T604X_DISP_4_BASE,                         \
+                               ASI_T604X_DISP_4_LENGTH},                      \
+    },                                                                        \
+    .asc_offset = ASI_T604X_ASC_OFFSET,                                       \
+    .mailbox_offset = ASI_T604X_MAILBOX_OFFSET,                               \
+    .sid_dcp = ASI_T604X_DCP_SID,                                             \
+    .sid_piodma = ASI_T604X_PIODMA_SID,                                       \
+    .sid_scanout = ASI_T604X_SCANOUT_SID,                                     \
+    .require_range_inv = 1u,                                                  \
+    .dva_base = ASI_T604X_DVA_BASE,                                           \
+    .arena_base = ASI_T604X_ARENA_BASE,                                       \
+    .arena_length = ASI_T604X_ARENA_LENGTH,                                   \
+    .d411_regs = {                                                            \
+        {ASI_T604X_DISP_0_BASE, ASI_T604X_DISP_0_D411_LENGTH},                \
+        {ASI_T604X_DISP_1_BASE, ASI_T604X_DISP_1_LENGTH},                     \
+        {ASI_T604X_DISP_2_BASE, ASI_T604X_DISP_2_LENGTH},                     \
+        {ASI_T604X_DISP_3_BASE, ASI_T604X_DISP_3_LENGTH},                     \
+        {ASI_T604X_DISP_4_BASE, ASI_T604X_DISP_4_LENGTH},                     \
+        {0u, 0u},                                                             \
+        {0u, 0u},                                                             \
+    },                                                                        \
+    .d411_reg_count = 5u,                                                     \
+    .bw_scratch_addr = ASI_T604X_BW_SCRATCH_BASE,                             \
+    .bw_doorbell_addr = 0u,                                                   \
+    .clocks_hz = {ASI_T604X_CLOCK0_HZ, 0u},                                   \
+    .clock_count = 2u,                                                        \
+    .primary_slot = ASI_T604X_PRIMARY_SLOT,                                   \
+    .cursor_slot = ASI_T604X_CURSOR_SLOT,                                     \
+    .crashlog_iova = 0u,                                                      \
+    .crashlog_size = 0u
+
+const struct asi_dcp_board_config asi_dcp_board_j614s = {
+    .board_id = ASI_DCP_BOARD_J614S,
+    ASI_T604X_BOARD_COMMON,
+    .panel_width = ASI_J614_PANEL_WIDTH,
+    .panel_height = ASI_J614_PANEL_HEIGHT,
+    .panel_stride = ASI_J614_PANEL_STRIDE,
+    .panel_width_mm = ASI_J614_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J614_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J614_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J614_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J614_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J614_PREFERRED_REFRESH_HZ,
+};
+
+const struct asi_dcp_board_config asi_dcp_board_j616s = {
+    .board_id = ASI_DCP_BOARD_J616S,
+    ASI_T604X_BOARD_COMMON,
+    .panel_width = ASI_J616_PANEL_WIDTH,
+    .panel_height = ASI_J616_PANEL_HEIGHT,
+    .panel_stride = ASI_J616_PANEL_STRIDE,
+    .panel_width_mm = ASI_J616S_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J616_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J616_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J616_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J616_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J616_PREFERRED_REFRESH_HZ,
+};
+
+const struct asi_dcp_board_config asi_dcp_board_j614c = {
+    .board_id = ASI_DCP_BOARD_J614C,
+    ASI_T604X_BOARD_COMMON,
+    .panel_width = ASI_J614_PANEL_WIDTH,
+    .panel_height = ASI_J614_PANEL_HEIGHT,
+    .panel_stride = ASI_J614_PANEL_STRIDE,
+    .panel_width_mm = ASI_J614_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J614_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J614_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J614_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J614_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J614_PREFERRED_REFRESH_HZ,
+};
+
+const struct asi_dcp_board_config asi_dcp_board_j616c = {
+    .board_id = ASI_DCP_BOARD_J616C,
+    ASI_T604X_BOARD_COMMON,
+    .panel_width = ASI_J616_PANEL_WIDTH,
+    .panel_height = ASI_J616_PANEL_HEIGHT,
+    .panel_stride = ASI_J616_PANEL_STRIDE,
+    .panel_width_mm = ASI_J616C_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J616_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J616_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J616_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J616_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J616_PREFERRED_REFRESH_HZ,
+};
+
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
 {
     if (board_id == ASI_DCP_BOARD_J813)
@@ -336,6 +785,99 @@ const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
         return &asi_dcp_board_j313;
     if (board_id == ASI_DCP_BOARD_J804)
         return &asi_dcp_board_j804;
+    if (board_id == ASI_DCP_BOARD_J713)
+        return &asi_dcp_board_j713;
+    if (board_id == ASI_DCP_BOARD_J715)
+        return &asi_dcp_board_j715;
+    if (board_id == ASI_DCP_BOARD_J604)
+        return &asi_dcp_board_j604;
+    if (board_id == ASI_DCP_BOARD_J614S)
+        return &asi_dcp_board_j614s;
+    if (board_id == ASI_DCP_BOARD_J616S)
+        return &asi_dcp_board_j616s;
+    if (board_id == ASI_DCP_BOARD_J614C)
+        return &asi_dcp_board_j614c;
+    if (board_id == ASI_DCP_BOARD_J616C)
+        return &asi_dcp_board_j616c;
+    if (board_id == ASI_DCP_BOARD_J516S)
+        return &asi_dcp_board_j516s;
+    if (board_id == ASI_DCP_BOARD_J514C)
+        return &asi_dcp_board_j514c;
+    if (board_id == ASI_DCP_BOARD_J514M)
+        return &asi_dcp_board_j514m;
+    if (board_id == ASI_DCP_BOARD_J516M)
+        return &asi_dcp_board_j516m;
+    if (board_id == ASI_DCP_BOARD_J704)
+        return &asi_dcp_board_j704;
+    return NULL;
+}
+
+static bool asi_dcp_target_eq_ci(const char *raw, size_t raw_len,
+                                 const char *lower_name)
+{
+    size_t i;
+
+    for (i = 0; lower_name[i] != '\0'; ++i) {
+        char c;
+
+        if (i >= raw_len)
+            return false;
+        c = raw[i];
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        if (c != lower_name[i])
+            return false;
+    }
+    return i == raw_len;
+}
+
+const struct asi_dcp_board_config *asi_dcp_board_lookup_by_target_type(
+    const char *target_type,
+    const struct asi_dcp_board_config *window_family)
+{
+    static const struct {
+        const char *name;
+        const struct asi_dcp_board_config *board;
+    } kTargets[] = {
+        { "j813",  &asi_dcp_board_j813  },
+        { "j815",  &asi_dcp_board_j815  },
+        { "j704",  &asi_dcp_board_j704  },
+        { "j516c", &asi_dcp_board_j516c },
+        { "j514c", &asi_dcp_board_j514c },
+        { "j514m", &asi_dcp_board_j514m },
+        { "j516m", &asi_dcp_board_j516m },
+        { "j514s", &asi_dcp_board_j514s },
+        { "j516s", &asi_dcp_board_j516s },
+        { "j313",  &asi_dcp_board_j313  },
+        { "j804",  &asi_dcp_board_j804  },
+        { "j713",  &asi_dcp_board_j713  },
+        { "j715",  &asi_dcp_board_j715  },
+        { "j604",  &asi_dcp_board_j604  },
+        { "j614s", &asi_dcp_board_j614s },
+        { "j616s", &asi_dcp_board_j616s },
+        { "j614c", &asi_dcp_board_j614c },
+        { "j616c", &asi_dcp_board_j616c },
+    };
+    size_t len;
+    size_t i;
+
+    if (target_type == NULL || target_type[0] == '\0')
+        return NULL;
+    len = strlen(target_type);
+    if (len > 2u &&
+        (target_type[len - 2u] == 'A' || target_type[len - 2u] == 'a') &&
+        (target_type[len - 1u] == 'P' || target_type[len - 1u] == 'p')) {
+        len -= 2u;
+    }
+    for (i = 0; i < sizeof(kTargets) / sizeof(kTargets[0]); ++i) {
+        if (!asi_dcp_target_eq_ci(target_type, len, kTargets[i].name))
+            continue;
+        if (window_family != NULL &&
+            kTargets[i].board->windows[ASI_DIRECT_DISP_0].start !=
+                window_family->windows[ASI_DIRECT_DISP_0].start)
+            return NULL;
+        return kTargets[i].board;
+    }
     return NULL;
 }
 
@@ -360,6 +902,12 @@ const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     if (asi_direct_resources_validate_ex(&asi_dcp_board_j804, memory,
                                        memory_count, 0, tmp) == ASI_DIRECT_OK)
         return &asi_dcp_board_j804;
+    if (asi_direct_resources_validate_ex(&asi_dcp_board_j713, memory,
+                                       memory_count, 0, tmp) == ASI_DIRECT_OK)
+        return &asi_dcp_board_j713;
+    if (asi_direct_resources_validate_ex(&asi_dcp_board_j614s, memory,
+                                       memory_count, 0, tmp) == ASI_DIRECT_OK)
+        return &asi_dcp_board_j614s;
     return NULL;
 }
 
@@ -373,12 +921,49 @@ const struct asi_dcp_board_config *asi_dcp_board_refine_from_fb_length(
     j815_min = (uint64_t)asi_dcp_board_j815.panel_stride *
                (uint64_t)asi_dcp_board_j815.panel_height;
     /* J815 native framebuffer is ~21.5 MiB (j815_min) and its BGRA-shadow alias
-     * maps 0x04FA8000 (~79.6 MiB); J813 native is ~16.2 MiB and its BGRA-shadow
-     * maps 0x03F70000 (~66.5 MiB). */
-    if (board->board_id == ASI_DCP_BOARD_J813 &&
-        ((fb_length >= j815_min && fb_length < UINT64_C(0x2000000)) ||
-         fb_length >= UINT64_C(0x4000000)))
-        return &asi_dcp_board_j815;
+     * maps 0x04FA8000 (~79.6 MiB); J704 native is ~23.8 MiB (3024x1964); J813
+     * native is ~16.2 MiB and its BGRA-shadow maps 0x03F70000 (~66.5 MiB). */
+    if (board->board_id == ASI_DCP_BOARD_J813) {
+        uint64_t j704_min = (uint64_t)asi_dcp_board_j704.panel_stride *
+                            (uint64_t)asi_dcp_board_j704.panel_height;
+        if (fb_length >= j704_min && fb_length < UINT64_C(0x2000000))
+            return &asi_dcp_board_j704;
+        if ((fb_length >= j815_min && fb_length < j704_min) ||
+            fb_length >= UINT64_C(0x4000000))
+            return &asi_dcp_board_j815;
+    }
+    if (board->board_id == ASI_DCP_BOARD_J514S) {
+        uint64_t j516s_min = (uint64_t)asi_dcp_board_j516s.panel_stride *
+                             (uint64_t)asi_dcp_board_j516s.panel_height;
+        if (fb_length >= j516s_min && fb_length < UINT64_C(0x4000000))
+            return &asi_dcp_board_j516s;
+    }
+    if (board->board_id == ASI_DCP_BOARD_J516C) {
+        uint64_t j514c_min = (uint64_t)asi_dcp_board_j514c.panel_stride *
+                             (uint64_t)asi_dcp_board_j514c.panel_height;
+        uint64_t j516c_min = (uint64_t)asi_dcp_board_j516c.panel_stride *
+                             (uint64_t)asi_dcp_board_j516c.panel_height;
+        if (fb_length >= j514c_min && fb_length < j516c_min)
+            return &asi_dcp_board_j514c;
+    }
+    if (board->board_id == ASI_DCP_BOARD_J713) {
+        uint64_t j604_min = (uint64_t)asi_dcp_board_j604.panel_stride *
+                            (uint64_t)asi_dcp_board_j604.panel_height;
+        uint64_t j715_min = (uint64_t)asi_dcp_board_j715.panel_stride *
+                            (uint64_t)asi_dcp_board_j715.panel_height;
+        if (fb_length >= j604_min && fb_length < UINT64_C(0x2000000))
+            return &asi_dcp_board_j604;
+        if (fb_length >= j715_min && fb_length < j604_min)
+            return &asi_dcp_board_j715;
+    }
+    if (board->board_id == ASI_DCP_BOARD_J614S ||
+        board->board_id == ASI_DCP_BOARD_J614C) {
+        uint64_t j616_min = (uint64_t)asi_dcp_board_j616s.panel_stride *
+                            (uint64_t)asi_dcp_board_j616s.panel_height;
+        if (fb_length >= j616_min && fb_length < UINT64_C(0x4000000))
+            return board->board_id == ASI_DCP_BOARD_J614C ? &asi_dcp_board_j616c
+                                                          : &asi_dcp_board_j616s;
+    }
     return board;
 }
 

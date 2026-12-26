@@ -134,6 +134,7 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     WakeAndRcalAllModes;
     BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
     uint32_t    Usb2HostVbusForce;   /* USB2PHY_SIG bits 0-3 to force in host mode */
+    uint32_t    Usb2HostSigMask;     /* USB2PHY_SIG host bits (0 => USB2PHY_SIG_HOST (7<<12); T8132 => (7<<4)) */
     BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: isolate/reset USB2PHY on OFF and cycle on attach */
     BOOLEAN     IsT6050ComboPhy;      /* TRUE: T6050 combo-PHY backend (AppleTypeCT6050Phy.h) */
     /* DisplayPort Alt Mode PHY + crossbar configuration */

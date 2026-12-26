@@ -180,16 +180,24 @@ AppleBcmBtTranslateVendorToken(const char *Vendor, char *Out, size_t OutSize)
         memcpy(Out, "AMKOR", 6);
         return 1;
     }
+    if (strcmp(Vendor, "m") == 0) {
+        if (OutSize < 4)
+            return 0;
+        memcpy(Out, "MUR", 4);
+        return 1;
+    }
     return 0;
 }
 
 static int
-AppleBcmBtFormatFirmwareName(char *Out, size_t OutSize, const char *Stepping,
-                             const char *VendorToken, const char *Suffix,
-                             int IncludeVendor)
+AppleBcmBtFormatFirmwareName(char *Out, size_t OutSize, const char *BoardType,
+                             const char *Stepping, const char *VendorToken,
+                             const char *Suffix, int IncludeVendor)
 {
     static const char prefix[] = "brcm/brcmbt4388";
-    static const char boardSeparator[] = "-" APPLE_BCM_BT_BOARD_TYPE;
+    const char *boardType =
+        (BoardType != NULL && BoardType[0] != '\0') ? BoardType
+                                                    : APPLE_BCM_BT_BOARD_TYPE;
     size_t pos = 0;
     size_t partLength;
 
@@ -212,7 +220,10 @@ AppleBcmBtFormatFirmwareName(char *Out, size_t OutSize, const char *Stepping,
 
     APPEND_LITERAL(prefix);
     APPEND_STRING(Stepping);
-    APPEND_LITERAL(boardSeparator);
+    if (pos + 1 >= OutSize)
+        return 0;
+    Out[pos++] = '-';
+    APPEND_STRING(boardType);
     if (IncludeVendor) {
         if (pos + 1 >= OutSize)
             return 0;
@@ -231,10 +242,12 @@ AppleBcmBtFormatFirmwareName(char *Out, size_t OutSize, const char *Stepping,
 }
 
 int
-AppleBcmBtBuildFirmwareNames(const char *Stepping, const char *VendorToken,
-                             const char *Suffix, char *PrimaryOut,
-                             size_t PrimaryOutSize, char *FallbackOut,
-                             size_t FallbackOutSize)
+AppleBcmBtBuildFirmwareNamesForBoard(const char *BoardType,
+                                     const char *Stepping,
+                                     const char *VendorToken,
+                                     const char *Suffix, char *PrimaryOut,
+                                     size_t PrimaryOutSize, char *FallbackOut,
+                                     size_t FallbackOutSize)
 {
     if (Stepping == NULL || VendorToken == NULL || Suffix == NULL ||
         PrimaryOut == NULL || FallbackOut == NULL)
@@ -242,13 +255,24 @@ AppleBcmBtBuildFirmwareNames(const char *Stepping, const char *VendorToken,
     if (Stepping[0] == '\0' || VendorToken[0] == '\0' || Suffix[0] == '\0')
         return 0;
 
-    if (!AppleBcmBtFormatFirmwareName(PrimaryOut, PrimaryOutSize, Stepping,
-                                      VendorToken, Suffix, 1))
+    if (!AppleBcmBtFormatFirmwareName(PrimaryOut, PrimaryOutSize, BoardType,
+                                      Stepping, VendorToken, Suffix, 1))
         return 0;
-    if (!AppleBcmBtFormatFirmwareName(FallbackOut, FallbackOutSize, Stepping,
-                                      VendorToken, Suffix, 0))
+    if (!AppleBcmBtFormatFirmwareName(FallbackOut, FallbackOutSize, BoardType,
+                                      Stepping, VendorToken, Suffix, 0))
         return 0;
     return 1;
+}
+
+int
+AppleBcmBtBuildFirmwareNames(const char *Stepping, const char *VendorToken,
+                             const char *Suffix, char *PrimaryOut,
+                             size_t PrimaryOutSize, char *FallbackOut,
+                             size_t FallbackOutSize)
+{
+    return AppleBcmBtBuildFirmwareNamesForBoard(
+        APPLE_BCM_BT_BOARD_TYPE, Stepping, VendorToken, Suffix, PrimaryOut,
+        PrimaryOutSize, FallbackOut, FallbackOutSize);
 }
 
 int

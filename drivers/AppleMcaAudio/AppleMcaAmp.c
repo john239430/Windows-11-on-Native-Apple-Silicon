@@ -153,10 +153,7 @@ NTSTATUS AppleMcaAmpProbeAll(PNTASI_MCA_ADAPTER Adapter)
                                                       : STATUS_SUCCESS;
     }
 
-    status = AppleMcaGpioSetOutput(
-        Adapter,
-        Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_SPEAKER_SDZ : NTASI_MCA_GPIO_SPEAKER_SDZ,
-        TRUE);
+    status = AppleMcaGpioSetOutput(Adapter, AppleMcaSpeakerSdzPin(Adapter), TRUE);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -165,37 +162,42 @@ NTSTATUS AppleMcaAmpProbeAll(PNTASI_MCA_ADAPTER Adapter)
 
     Adapter->Telemetry.AmpProbeMask = 0;
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
-        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
-        UCHAR value = 0;
-        ULONG attempt;
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
 
-        if (bus == NULL)
-            continue;
+        for (i = 0; i < ampCount; i++) {
+            const struct ntasi_tas2764_amp_desc *amp = &amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+            UCHAR value = 0;
+            ULONG attempt;
 
-        for (attempt = 0; attempt < 2u; attempt++) {
-            if (!NT_SUCCESS(AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0))) {
-                KeStallExecutionProcessor(2000);
+            if (bus == NULL)
                 continue;
-            }
-            /*
-             * TEMP (page 0, 0x56) is a good liveness probe: it is volatile, so a
-             * plausible value cannot come from a stale cache, and reading it has no
-             * side effects.  A raw 0 means "no reading yet", which still proves the
-             * part acknowledged.
-             */
-            if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
-                                              NTASI_TAS2764_REG_TEMP, &value))) {
-                Adapter->Telemetry.AmpProbeMask |= (1u << i);
-                Adapter->Telemetry.AmpTemp[i] = value;
 
-                (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr,
-                                         NTASI_TAS2764_REG_INT_LTCH0,
-                                         &Adapter->Telemetry.AmpLatchedFault[i]);
-                break;
+            for (attempt = 0; attempt < 2u; attempt++) {
+                if (!NT_SUCCESS(AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0))) {
+                    KeStallExecutionProcessor(2000);
+                    continue;
+                }
+                /*
+                 * TEMP (page 0, 0x56) is a good liveness probe: it is volatile, so a
+                 * plausible value cannot come from a stale cache, and reading it has no
+                 * side effects.  A raw 0 means "no reading yet", which still proves the
+                 * part acknowledged.
+                 */
+                if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                                  NTASI_TAS2764_REG_TEMP, &value))) {
+                    Adapter->Telemetry.AmpProbeMask |= (1u << i);
+                    Adapter->Telemetry.AmpTemp[i] = value;
+
+                    (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                             NTASI_TAS2764_REG_INT_LTCH0,
+                                             &Adapter->Telemetry.AmpLatchedFault[i]);
+                    break;
+                }
+                KeStallExecutionProcessor(2000);
             }
-            KeStallExecutionProcessor(2000);
         }
     }
 
@@ -267,8 +269,12 @@ NTSTATUS AppleMcaAmpInitAll(PNTASI_MCA_ADAPTER Adapter)
         return first_error;
     }
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
         size_t count = 0;
         NTSTATUS status;
@@ -334,13 +340,11 @@ NTSTATUS AppleMcaAmpInitAll(PNTASI_MCA_ADAPTER Adapter)
              * The clamp did not stick.  Do not proceed: drop SDZ, which removes
              * the amplifiers' supply entirely.
              */
-            (VOID)AppleMcaGpioSetOutput(
-                Adapter,
-                Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_SPEAKER_SDZ : NTASI_MCA_GPIO_SPEAKER_SDZ,
-                FALSE);
+            (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSpeakerSdzPin(Adapter), FALSE);
             Adapter->Telemetry.LastError = STATUS_DEVICE_HARDWARE_ERROR;
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
+    }
     }
 
     if (NT_SUCCESS(first_error))
@@ -408,8 +412,12 @@ NTSTATUS AppleMcaAmpSenseArmAll(PNTASI_MCA_ADAPTER Adapter)
         return first_error;
     }
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
         size_t count = 0;
         NTSTATUS status;
@@ -431,6 +439,7 @@ NTSTATUS AppleMcaAmpSenseArmAll(PNTASI_MCA_ADAPTER Adapter)
             continue;
         }
         any = TRUE;
+    }
     }
 
     if (any) {
@@ -475,8 +484,12 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
     if (Adapter->IsT8103)
         return STATUS_ACCESS_DENIED;
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
         size_t count = 0;
         NTSTATUS status;
@@ -498,6 +511,7 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
             continue;
         }
         any = TRUE;
+    }
     }
 
     if (any) {
@@ -688,8 +702,12 @@ NTSTATUS AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
     if (!Adapter->Telemetry.AmpsOutputActive)
         return STATUS_SUCCESS;
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
         size_t count = 0;
 
@@ -705,6 +723,7 @@ NTSTATUS AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
             continue;
 
         (VOID)AppleMcaAmpRunScript(bus, amp->i2c_addr, script, count);
+    }
     }
 
     KeStallExecutionProcessor(7000);
@@ -746,8 +765,12 @@ VOID AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter)
         NTASI_TAS2764_OK)
         return;
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
 
         if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
@@ -763,14 +786,12 @@ VOID AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter)
         (VOID)AppleMcaAmpRunScript(bus, amp->i2c_addr, script + 3, count - 3);
         KeStallExecutionProcessor(3000); /* 2-3 ms settle */
     }
+    }
 
     /* Finally remove the shared supply.  Everything the parts knew -- clamps
      * included -- is gone with it, which is why the resume path re-runs the
      * whole init rather than replaying a cache. */
-    (VOID)AppleMcaGpioSetOutput(
-                Adapter,
-                Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_SPEAKER_SDZ : NTASI_MCA_GPIO_SPEAKER_SDZ,
-                FALSE);
+    (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSpeakerSdzPin(Adapter), FALSE);
     Adapter->Telemetry.AmpsInitialised = FALSE;
     Adapter->Telemetry.AmpsSenseArmed = FALSE;
     Adapter->Telemetry.AmpsOutputActive = FALSE;

@@ -1145,6 +1145,16 @@ static uint64_t J813sNowTicks24Mhz(void *Opaque)
 #define J813S_T6031_PMGR_PWRGATE_PA  UINT64_C(0x292290000)
 #define J813S_T6031_PMGR_PWRGATE_LEN 0x4000u
 
+#define J813S_T8132_PMGR_PS_PA       UINT64_C(0x380700000)
+#define J813S_T8132_PMGR_PS_LEN      0x14000u
+#define J813S_T8132_PMGR_PWRGATE_PA  UINT64_C(0x380724000)
+#define J813S_T8132_PMGR_PWRGATE_LEN 0x2000u
+
+#define J813S_T6040_PMGR_PS_PA       UINT64_C(0x502280000)
+#define J813S_T6040_PMGR_PS_LEN      0x14000u
+#define J813S_T6040_PMGR_PWRGATE_PA  UINT64_C(0x5022a0000)
+#define J813S_T6040_PMGR_PWRGATE_LEN 0x4000u
+
 #define J813S_ASC_CPU_CONTROL        0x44u
 #define J813S_ASC_CPU_STATUS         0x48u
 #define J813S_ASC_CPU_STATUS_IDLE    (1u << 0)
@@ -1464,8 +1474,10 @@ static int J813sS2rPowerDown(void *Opaque)
     if ((Val & (1u << 28)) != 0u)
         WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu),
                              Val & ~((1u << 28) | 0x300u));
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 3u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 0u);
+    if (L->ret_ff != 0u)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 3u);
+    if (L->ret_mem != 0u)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 0u);
     J813sPsLower(C->S2rPs, L->disp_cpu);
     if (L->fe_first == 0u)
         J813sPsLower(C->S2rPs, L->disp_fe);
@@ -1516,8 +1528,10 @@ static int J813sS2rPowerUp(void *Opaque)
     Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu)) &
           ~(0x30fu | (1u << 28));
     WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu), Val | 0xfu);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 0u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 1u);
+    if (L->ret_ff != 0u)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 0u);
+    if (L->ret_mem != 0u)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 1u);
     WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu),
                          Val | 0xfu | (1u << 28));
     KeMemoryBarrier();
@@ -2827,39 +2841,82 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     Platform = asi_direct_gate_check_probe_ex(Board, Probe, ProbeRoot);
     if (Platform == ASI_DIRECT_GATE_OK) {
         C->Ram = MmGetPhysicalMemoryRanges();
-        if ((Board == &asi_dcp_board_j813 || Board == &asi_dcp_board_j815) &&
-            J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t8142;
-            C->S2rPsLen = J813S_T8142_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T8142_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T8142_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T8142_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = J813sMap(J813S_T8142_PSWRDIS_PAGE_PA,
-                                     0x1000u, TRUE);
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
-                C->S2rPsWrDis != NULL)
-                C->S2rEnabled = TRUE;
-        } else if (Board == &asi_dcp_board_j514s && J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t6030;
-            C->S2rPsLen = J813S_T6030_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T6030_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T6030_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T6030_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
-        } else if (Board == &asi_dcp_board_j516c && J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t6031;
-            C->S2rPsLen = J813S_T6031_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T6031_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T6031_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T6031_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
+        if (J813sReadS2rEnableFlag()) {
+            switch (Board->board_id) {
+            case ASI_DCP_BOARD_J813:
+            case ASI_DCP_BOARD_J815:
+            case ASI_DCP_BOARD_J704:
+                C->S2rLayout = &asi_dcp_s2r_layout_t8142;
+                C->S2rPsLen = J813S_T8142_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T8142_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T8142_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T8142_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = J813sMap(J813S_T8142_PSWRDIS_PAGE_PA,
+                                         0x1000u, TRUE);
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
+                    C->S2rPsWrDis != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J514S:
+            case ASI_DCP_BOARD_J516S:
+                C->S2rLayout = &asi_dcp_s2r_layout_t6030;
+                C->S2rPsLen = J813S_T6030_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T6030_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T6030_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T6030_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J516C:
+            case ASI_DCP_BOARD_J514C:
+            case ASI_DCP_BOARD_J514M:
+            case ASI_DCP_BOARD_J516M:
+                C->S2rLayout = &asi_dcp_s2r_layout_t6031;
+                C->S2rPsLen = J813S_T6031_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T6031_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T6031_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T6031_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J713:
+            case ASI_DCP_BOARD_J715:
+            case ASI_DCP_BOARD_J604:
+                C->S2rLayout = &asi_dcp_s2r_layout_t8132;
+                C->S2rPsLen = J813S_T8132_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T8132_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T8132_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T8132_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J614S:
+            case ASI_DCP_BOARD_J616S:
+            case ASI_DCP_BOARD_J614C:
+            case ASI_DCP_BOARD_J616C:
+                C->S2rLayout = (Board->board_id == ASI_DCP_BOARD_J614C ||
+                                Board->board_id == ASI_DCP_BOARD_J616C)
+                                   ? &asi_dcp_s2r_layout_t6041
+                                   : &asi_dcp_s2r_layout_t6040;
+                C->S2rPsLen = J813S_T6040_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T6040_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T6040_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T6040_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            default:
+                break;
+            }
         }
         C->Asc = J813sMap(
             Board->windows[ASI_DIRECT_DISP_3].start + Board->asc_offset,
@@ -4916,8 +4973,6 @@ BOOLEAN AppleDisplayDirectOwnerHdrCapable(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
     return Run != NULL && !Run->Stopped && Run->C.Board != NULL &&
-           (Run->C.Board->board_id == ASI_DCP_BOARD_J516C ||
-            Run->C.Board->board_id == ASI_DCP_BOARD_J514S) &&
            Run->C.Board->panel_peak_nits > Run->C.Board->panel_max_nits;
 }
 

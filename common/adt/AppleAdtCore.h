@@ -175,7 +175,9 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     case 0x6030u:
     case 0x6031u:
     case 0x6034u:
+    case 0x6040u:
     case 0x6041u:
+    case 0x8132u:
     case 0x8142u:
         return APPLE_ADT_MAP_BYTES_LARGE;
     case 0x6050u:
@@ -791,6 +793,191 @@ AppleAdtDetectBoardId(const uint8_t *buf, uint32_t size, uint32_t *outBoardId)
 }
 
 /*
+ * Query root target-type (e.g. "J516c", "J704") and Broadcom wireless board
+ * identity (brcm,board-type / module-instance under wlan or bluetooth nodes)
+ * from live ADT.
+ */
+typedef struct _APPLE_ADT_TARGET_QUERY {
+    char *Out;
+    uint32_t OutSize;
+    uint32_t Lowercase;
+    uint32_t StripApSuffix;
+    uint32_t Valid;
+} APPLE_ADT_TARGET_QUERY;
+
+static __inline int
+AppleAdtTargetTypeCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_TARGET_QUERY *q = (APPLE_ADT_TARGET_QUERY *)userCtx;
+    uint32_t out = 0u;
+    (void)path;
+    (void)pathLen;
+    (void)propRawSize;
+    if (depth == 0u && AppleAdtStrEq(propName, 32u, "target-type") &&
+        propSize > 0u) {
+        for (uint32_t i = 0u; i < propSize && out + 1u < q->OutSize; ++i) {
+            uint8_t ch = propVal[i];
+            if (ch == 0u)
+                break;
+            if (q->Lowercase && ch >= 'A' && ch <= 'Z')
+                ch = (uint8_t)(ch - 'A' + 'a');
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == '-' || ch == '_')
+                q->Out[out++] = (char)ch;
+        }
+        if (q->StripApSuffix && out > 2u &&
+            (q->Out[out - 2u] == 'A' || q->Out[out - 2u] == 'a') &&
+            (q->Out[out - 1u] == 'P' || q->Out[out - 1u] == 'p')) {
+            out -= 2u;
+        }
+        q->Out[out] = '\0';
+        q->Valid = (out > 0u) ? 1u : 0u;
+        return 0;
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtQueryTargetType(const uint8_t *buf, uint32_t size, char *out,
+                        uint32_t outSize, uint32_t lowercase)
+{
+    APPLE_ADT_TARGET_QUERY q;
+    if (!buf || size < 64u || !out || outSize < 2u)
+        return 0;
+    out[0] = '\0';
+    q.Out = out;
+    q.OutSize = outSize;
+    q.Lowercase = lowercase;
+    q.StripApSuffix = 1u;
+    q.Valid = 0u;
+    (void)AppleAdtWalkProps(buf, size, AppleAdtTargetTypeCallback, &q);
+    return (int)q.Valid;
+}
+
+typedef struct _APPLE_ADT_WIRELESS_IDENTITY {
+    char Target[32];         /* e.g. "J516c" (optional "AP" stripped) */
+    char Compatible[40];     /* e.g. "apple,j516c" */
+    char BoardType[48];      /* e.g. "apple,jura" */
+    char ModuleInstance[32]; /* e.g. "jura" */
+    uint32_t TargetValid;
+    uint32_t BoardValid;
+} APPLE_ADT_WIRELESS_IDENTITY;
+
+static __inline int
+AppleAdtWirelessIdCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_WIRELESS_IDENTITY *out = (APPLE_ADT_WIRELESS_IDENTITY *)userCtx;
+    const char *nodeName = path[depth];
+    uint32_t nodeNameLen = pathLen[depth];
+    (void)propRawSize;
+
+    if (depth == 0u && AppleAdtStrEq(propName, 32u, "target-type") &&
+        propSize > 0u && !out->TargetValid) {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < propSize && n + 1u < sizeof(out->Target); ++i) {
+            uint8_t ch = propVal[i];
+            if (ch == 0u)
+                break;
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9'))
+                out->Target[n++] = (char)ch;
+        }
+        if (n > 2u &&
+            (out->Target[n - 2u] == 'A' || out->Target[n - 2u] == 'a') &&
+            (out->Target[n - 1u] == 'P' || out->Target[n - 1u] == 'p')) {
+            n -= 2u;
+        }
+        out->Target[n] = '\0';
+        if (n > 0u && 6u + n < sizeof(out->Compatible)) {
+            static const char kApple[] = "apple,";
+            for (uint32_t i = 0u; i < 6u; ++i)
+                out->Compatible[i] = kApple[i];
+            for (uint32_t i = 0u; i < n; ++i) {
+                char ch = out->Target[i];
+                if (ch >= 'A' && ch <= 'Z')
+                    ch = (char)(ch - 'A' + 'a');
+                out->Compatible[6u + i] = ch;
+            }
+            out->Compatible[6u + n] = '\0';
+            out->TargetValid = 1u;
+        }
+    }
+
+    if (depth >= 2u && AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        (AppleAdtStrEq(nodeName, nodeNameLen, "wlan") ||
+         AppleAdtStrEq(nodeName, nodeNameLen, "bluetooth") ||
+         AppleAdtStrEq(nodeName, nodeNameLen, "bluetooth-pcie")) &&
+        (AppleAdtStrEq(propName, 32u, "brcm,board-type") ||
+         AppleAdtStrEq(propName, 32u, "module-instance")) &&
+        propSize > 0u && !out->BoardValid) {
+        char raw[48];
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < propSize && n + 1u < sizeof(raw); ++i) {
+            uint8_t ch = propVal[i];
+            if (ch == 0u)
+                break;
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == ',' || ch == '-' || ch == '_')
+                raw[n++] = (char)ch;
+        }
+        raw[n] = '\0';
+        if (n > 0u) {
+            uint32_t hasPrefix = (n > 6u &&
+                raw[0] == 'a' && raw[1] == 'p' && raw[2] == 'p' &&
+                raw[3] == 'l' && raw[4] == 'e' && raw[5] == ',') ? 1u : 0u;
+            uint32_t tokStart = hasPrefix ? 6u : 0u;
+            uint32_t tokLen = n - tokStart;
+            if (tokLen > 0u && tokLen < sizeof(out->ModuleInstance) &&
+                6u + tokLen < sizeof(out->BoardType)) {
+                static const char kApple[] = "apple,";
+                for (uint32_t i = 0u; i < 6u; ++i)
+                    out->BoardType[i] = kApple[i];
+                for (uint32_t i = 0u; i < tokLen; ++i) {
+                    char ch = raw[tokStart + i];
+                    if (ch >= 'A' && ch <= 'Z')
+                        ch = (char)(ch - 'A' + 'a');
+                    out->ModuleInstance[i] = ch;
+                    out->BoardType[6u + i] = ch;
+                }
+                out->ModuleInstance[tokLen] = '\0';
+                out->BoardType[6u + tokLen] = '\0';
+                out->BoardValid = 1u;
+            }
+        }
+    }
+    return (out->TargetValid && out->BoardValid) ? 0 : 1;
+}
+
+static __inline int
+AppleAdtQueryWirelessIdentity(const uint8_t *buf, uint32_t size,
+                              APPLE_ADT_WIRELESS_IDENTITY *out)
+{
+    uint8_t *p = (uint8_t *)out;
+    if (!buf || size < 64u || !out)
+        return 0;
+    for (size_t i = 0; i < sizeof(*out); ++i)
+        p[i] = 0;
+    (void)AppleAdtWalkProps(buf, size, AppleAdtWirelessIdCallback, out);
+    return (out->TargetValid || out->BoardValid) ? 1 : 0;
+}
+
+/*
  * GPU & internal-display identity summary extracted from live ADT.
  * Profile selection mirrors enum agxw_profile_id (1..22) and explicitly
  * refuses T6032 (M3 Ultra, chip-id 0x6032 -> returns 0).
@@ -912,7 +1099,8 @@ AppleAdtSelectAgxwProfileId(const APPLE_ADT_GPU_IDENTITY *id)
     case 0x6022u: return 15u; /* AGXW_PROFILE_T6022 */
     case 0x8122u: return 11u; /* AGXW_PROFILE_T8122 */
     case 0x6030u: return 5u;  /* AGXW_PROFILE_J514S */
-    case 0x6031u: return 2u;  /* AGXW_PROFILE_J516C */
+    case 0x6031u:
+    case 0x6034u: return 2u;  /* AGXW_PROFILE_J516C (M3 Max & binned M3 Max) */
     case 0x6032u: return 0u;  /* T6032 M3 Ultra intentionally refused */
     case 0x8132u: return 12u; /* AGXW_PROFILE_T8132 */
     case 0x6040u: return 21u; /* AGXW_PROFILE_T6040 */
@@ -1732,7 +1920,7 @@ AppleAdtQueryAtcPhyDpTunables(
 #define APPLE_ADT_SIO_MAX_DMASHIM     512u
 #define APPLE_ADT_SIO_MAX_DEVTYPE     256u
 #define APPLE_ADT_SIO_MAX_PMGR_PAS    16u
-#define APPLE_ADT_SIO_MAX_DP_PORTS    2u
+#define APPLE_ADT_SIO_MAX_DP_PORTS    4u
 
 typedef struct _APPLE_ADT_SIO_SEGMENT {
     uint64_t Phys;
@@ -1991,7 +2179,7 @@ AppleAdtQuerySioDpAudio(const uint8_t *buf, uint32_t size, APPLE_ADT_SIO_DPAUDIO
     if (out->SioAscPa == 0ULL || out->SioDartPa == 0ULL)
         return 0;
 
-    /* Match each dcpext{0..1} audio phandle to its /arm-io/dp-audio{N} node. */
+    /* Match each dcpext{0..3} audio phandle to its /arm-io/dp-audio{N} node. */
     for (uint32_t s = 0u; s < APPLE_ADT_SIO_MAX_DP_PORTS; ++s) {
         if (out->DcpExtAudioPhandle[s] == 0u)
             continue;

@@ -278,8 +278,7 @@ NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PeriodBytes)
     Port->Ring.RingBytes = TotalBytes;
     Port->Ring.IovaBase = IsAdmac
                               ? DP_AUDIO_RING_IOVA_BASE
-                              : ((Port->PortIndex == 0u) ? DP_AUDIO_SIO_PORT0_RING_IOVA
-                                                         : DP_AUDIO_SIO_PORT1_RING_IOVA);
+                              : DP_AUDIO_SIO_PORT_RING_IOVA(Port->PortIndex);
     Port->Ring.Mapped = TRUE;
     Port->PeriodBytes = PeriodBytes;
     return STATUS_SUCCESS;
@@ -585,7 +584,7 @@ static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
     ULONG MemCount = 0u;
     ULONG HandoffDesc = MAXULONG;
     ULONG PortMask = 0x3u;
-    ULONG PortOrder[DP_AUDIO_MAX_PORTS] = { 0u, 1u };
+    ULONG PortOrder[DP_AUDIO_MAX_PORTS] = { 0u, 1u, 2u, 3u };
     ULONG PortGroups = 0u;
     ULONG i;
 

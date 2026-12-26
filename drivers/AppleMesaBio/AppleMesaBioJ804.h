@@ -44,9 +44,25 @@ typedef struct _MESA_J804_BACKEND {
     mesa_xart_store_t      *XartStore;  /* NonPagedPoolNx allocation */
 
     /* Policy & state */
-    ULONG                   XartWritesRequested; /* Registry DWORD XartWrites (default 0) */
-    ULONG                   XartGuardLevel;      /* Registry DWORD XartGuardLevel (1..2)  */
+    ULONG                   XartWritesRequested; /* XartWrites (default 1) and not XartReadOnly */
+    /*
+     * Native xART write window (Windows owns the SSD): validated window from the handoff, the
+     * \Device\HarddiskN\Partition0 whose GPT matched it, and whether writes are still allowed
+     * this boot (cleared for good on any failed write or read-back).
+     */
+    mesa_j804_xart_window_t XartWindow;
+    BOOLEAN                 XartWindowValid;
+    BOOLEAN                 XartNative;
+    BOOLEAN                 XartNativeDisabled;
+    ULONG                   XartNativeWrites;
+    WCHAR                   XartDiskPath[48];
+    WCHAR                   AcpiBoardName[MESA_J804_BOARD_NAME_MAX + 1U];
+    ULONG                   XartGuardLevel;      /* Registry DWORD XartGuardLevel (0..2)  */
     BOOLEAN                 HwMapped;
+    BOOLEAN                 IsR3;
+    BOOLEAN                 SpiMode2;
+    BOOLEAN                 ColdBoot;
+    BOOLEAN                 Sepos13;
     BOOLEAN                 SepAttached;
     BOOLEAN                 XarmOolReady;
     BOOLEAN                 HasDeferredXarmQuery;
@@ -95,6 +111,10 @@ typedef struct _MESA_J804_BACKEND {
     MESA_J804_SLOT_MAP      SlotMap[MESA_BIO_MAX_SLOTS];
 
     /* Synchronized reply latches filled by MesaJ804PumpMailbox() */
+    BOOLEAN                 BootAck1;
+    BOOLEAN                 BootAck2;
+    BOOLEAN                 BootImg4Ack;
+
     BOOLEAN                 CtrlWaitActive;
     uint8_t                 CtrlWaitTag;
     BOOLEAN                 CtrlReplyReady;
@@ -128,7 +148,107 @@ typedef struct _MESA_J804_BACKEND {
     uint32_t                DiagXartValid;
     uint32_t                DiagRxCount;
     uint32_t                DiagXarmServed;
+    uint32_t                DiagPhaseAMs;
+    uint32_t                DiagPhaseARx;
+    uint32_t                DiagPhaseBMs;
+    uint32_t                DiagPhaseBRx;
+
+    /* Capture-path telemetry (opcodes and status words only) */
+    uint32_t                DiagLastSbioOp;
+    uint32_t                DiagLastSbioErr;
+    uint32_t                DiagLastSbioRc;
+    uint32_t                DiagCapStep;
+    uint32_t                DiagCapRc;
+    uint32_t                DiagCapBegins;
+    uint32_t                DiagCapFrames;
+    uint32_t                DiagCapVerdict;
+    uint32_t                DiagCapReject;
+    uint32_t                DiagCapFrameLen;
+    uint32_t                DiagCapPolls;
+    uint32_t                DiagCapLastStatus;
+    uint32_t                DiagCapFail[8];     /* per step: read, crc, image, assess, unusable, result */
+    uint32_t                DiagAssessFeedback;
+    uint32_t                DiagAssessProblem;
+    uint32_t                DiagAssessDirt;
+    uint32_t                EnrolCounter;       /* images in this enrolment, from 0 (as Linux) */
+
+    /* Keystore layer (AppleMesaBioJ804Keystore.c): identity keybag, enrolment
+     * context and catacombs, ported from Aurora Linux sks.rs / sbio.rs. */
+    uint8_t                *KsImg;              /* SKS request image (OOL in size) */
+    uint8_t                *KsResp;             /* SKS response copy (OOL out size) */
+    BOOLEAN                 KsWedged;           /* an SKS reply was lost this boot */
+    BOOLEAN                 KsHaveBag;          /* KsUuid/KsSecret hold the stored bag */
+    BOOLEAN                 KsProvisioned;      /* bag created this boot */
+    BOOLEAN                 KsDesignated;
+    BOOLEAN                 KsSnapshotBound;
+    BOOLEAN                 KsEmptyContextPrepared;
+    BOOLEAN                 KsRestored;
+    BOOLEAN                 KsEndpointInited;   /* Sepos13 GET_CAPABILITIES + SET_ENV done */
+    uint32_t                KsIpcVersion;       /* SKS IPC header version: 1 or 2 */
+    uint8_t                 KsUuid[16];         /* stored lookup UUID (keybag.bin) */
+    uint8_t                 KsBagUuid[16];      /* enclave COPY_UUID(source) */
+    uint8_t                 KsSecret[32];
+    uint32_t                DiagKsStep;
+    uint32_t                DiagKsStatus;
+    uint32_t                DiagKsFlags;
+    uint32_t                DiagEnrolStep;
+    uint32_t                DiagEnrolStatus;
+    ULONGLONG               LastBringupMs;
+    BOOLEAN                 SensorHeld;         /* PLATFORM_IDENTITY sent this load */
+    BOOLEAN                 AwaitLift;          /* last touch's finger may still be down */
+    BOOLEAN                 StartPending;       /* capture armed, start_capture after lift */
+    ULONGLONG               LiftDeadlineMs;
+    uint32_t                DiagLiftDropped;
+    uint32_t                DiagLiftTimeouts;
+    uint32_t                DiagOrphansPruned;
+    BOOLEAN                 IndexHasRecords;    /* set by the driver core before a capture */
+    BOOLEAN                 MatchOpen;          /* OPERATION_DEVICE_LIST sent for this match */
+    uint32_t                DiagMatchScrd;
+    uint32_t                DiagMatchPolicy;
+    uint32_t                DiagPolicyLen, DiagPolicyW0, DiagPolicyW1, DiagPolicyW2, DiagPolicyW3;
+    uint32_t                DiagProtUnlock;
+    uint32_t                DiagMatchFails;
+    BOOLEAN                 KsPersistenceOwed;  /* a template update is not yet saved */
+    uint32_t                DiagPostMatch, DiagBgOps, DiagTemplateUpdates, DiagPersistFails;
+    MESA_J804_SLOT_MAP      EnrolBaseline[MESA_BIO_MAX_SLOTS]; /* identities before BEGIN_ENROL */
+    uint32_t                DiagRebringups;
+    uint32_t                DiagAssessErr;
+    uint32_t                DiagAssessLen;
+    uint32_t                DiagRelayErr;
 } MESA_J804_BACKEND, *PMESA_J804_BACKEND;
+
+/* Helpers shared by AppleMesaBioJ804.c and AppleMesaBioJ804Keystore.c */
+ULONGLONG MesaJ804NowMs(void);
+VOID      MesaJ804SleepMs(ULONG Ms);
+VOID      MesaJ804WaitStep(ULONG *SpinUs, ULONG SleepMs);
+VOID      MesaJ804LogMsg(PMESA_J804_BACKEND B, const char *Msg);
+int       MesaJ804MboxSend(PMESA_J804_BACKEND B, mesa_j804_msg_t Msg);
+ULONG     MesaJ804PumpMailbox(PMESA_J804_BACKEND B, ULONG MaxMsgs);
+int       MesaJ804SbioTransfer(PMESA_J804_BACKEND B, uint16_t Opcode, const uint8_t *TxPayload,
+                               size_t TxLen, uint32_t *SbioErrOut, uint8_t *RxBuf,
+                               size_t RxCap, size_t *RxLenOut);
+int       MesaJ804SbioCallOk(PMESA_J804_BACKEND B, uint16_t Opcode,
+                             const uint8_t *Tx, size_t TxLen,
+                             uint8_t *Rx, size_t RxCap, size_t *RxLenOut);
+int       MesaJ804ScrdCall(PMESA_J804_BACKEND B, const uint8_t *Cmd, size_t CmdLen,
+                           uint8_t *RxBuf, size_t RxCap, size_t *RxLenOut, int32_t *StatusOut);
+
+/* Keystore layer (AppleMesaBioJ804Keystore.c). All run at PASSIVE_LEVEL. */
+NTSTATUS MesaJ804KsEnsureDir(PMESA_J804_BACKEND B);
+int  MesaJ804KsInit(PMESA_J804_BACKEND B);           /* allocations          */
+VOID MesaJ804KsRelease(PMESA_J804_BACKEND B);
+int  MesaJ804KsSaveXartPrevious(void *Ctx, const mesa_xart_key_t *Key,
+                                const uint8_t *Value, size_t Len, uint8_t Why);
+VOID MesaJ804KsBringup(PMESA_J804_BACKEND B);        /* keybag + restore     */
+int  MesaJ804KsBeginEnrol(PMESA_J804_BACKEND B);     /* context, ACM, BEGIN  */
+int  MesaJ804KsPersistEnrolment(PMESA_J804_BACKEND B);
+int  MesaJ804KsPersistDeletion(PMESA_J804_BACKEND B);
+VOID MesaJ804KsPublishDiag(PMESA_J804_BACKEND B);
+int  MesaJ804KsSaveIndex(PMESA_J804_BACKEND B, const mesa_bio_index_t *Index);
+int  MesaJ804KsLoadIndex(PMESA_J804_BACKEND B, mesa_bio_index_t *Index);
+VOID MesaJ804PruneOrphans(PMESA_J804_BACKEND B, const mesa_bio_index_t *Index);
+VOID MesaJ804KsBeforeMatch(PMESA_J804_BACKEND B);
+VOID MesaJ804KsAfterMatch(PMESA_J804_BACKEND B);
 
 /*
  * Probe ACPI translated resources for a J804 Touch ID device (5 memory windows
@@ -144,6 +264,26 @@ MesaJ804ProbeAndMap(
 
 VOID
 MesaJ804Unmap(
+    _Inout_ PMESA_J804_BACKEND Backend
+    );
+
+/*
+ * Check whether Aura cold-booted SEP since PrepareHardware (e.g., S4 resume).
+ * When TRUE, clears hardware-live flags and resets the one-shot EP_SHMEM guard
+ * so an in-place re-attach (or fallback PnP restart) re-attaches SEP and
+ * re-powers SPI2/Mesa without touching unpowered MMIO.
+ */
+BOOLEAN
+MesaJ804NeedsColdRestart(
+    _Inout_ PMESA_J804_BACKEND Backend
+    );
+
+/*
+ * Re-attach SEP, restore keystore/catacombs, and bring up the Mesa sensor
+ * in-place on the existing MMIO/DMA mappings after S4 hibernate or Fast Startup.
+ */
+int
+MesaJ804ColdReattachInPlace(
     _Inout_ PMESA_J804_BACKEND Backend
     );
 

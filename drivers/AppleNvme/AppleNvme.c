@@ -16,6 +16,7 @@
 
 #include "AppleNvme.h"
 #include "AppleNvmeTelemetry.h"
+#include "../../common/adt/AppleAdtCore.h"
 
 #include <ntddstor.h>
 #include <ntddscsi.h>
@@ -195,6 +196,28 @@ InferCrashDumpProfile(
           ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED))
         return AppleNvmeProfileInvalid;
     return AppleNvmeProfileModernSart3;
+}
+
+static uint32_t
+DetectLiveAdtChipId(void)
+{
+#if defined(_M_ARM64)
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    const uint8_t *probe;
+    uint32_t chipId;
+
+    adtPhys.QuadPart = (LONGLONG)AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
+                                            PAGE_READONLY);
+    if (probe == NULL)
+        return 0u;
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    return chipId;
+#else
+    return 0u;
+#endif
 }
 
 static BOOLEAN
@@ -4155,6 +4178,21 @@ MapResources(
                 Adapter->PmgrPowerPhysical[step->domain] =
                     (ULONGLONG)ranges[resource].RangeStart.QuadPart;
             }
+            Adapter->PmgrSoc = ntasi_ans_pmgr_soc_for_crs(
+                Adapter->AscAperturePhysical, Adapter->PmgrPowerPhysical,
+                APPLE_NVME_PMGR_DOMAIN_COUNT);
+        } else if (Adapter->AscAperturePhysical == NTASI_ANS_T8132_ASC_BASE) {
+            /* T8132 (M4) and T8142 (M5) share ASC base 0x481600000 and PMGR
+             * block 0x380700000 but use distinct domain offsets. Disambiguate
+             * via live ADT chip ID at PASSIVE_LEVEL before deriving ps_ans. */
+            uint32_t chipId = DetectLiveAdtChipId();
+
+            Adapter->PmgrSoc = ntasi_ans_pmgr_soc_for_asc_and_chip(
+                Adapter->AscAperturePhysical, chipId);
+            ANS_LOG("ASC base 0x481600000 shared by T8132/T8142: ADT chip=0x%x "
+                    "-> PMGR layout %s\n",
+                    chipId,
+                    Adapter->PmgrSoc != NULL ? Adapter->PmgrSoc->name : "none");
         }
     }
     if (Adapter->CrashDumpMode) {

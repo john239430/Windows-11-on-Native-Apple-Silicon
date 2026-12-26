@@ -207,6 +207,7 @@ typedef struct _AOP_DEVICE_CONTEXT {
     uint32_t        FwSegCount;
     AOP_DAPF_WIN    DapfWins[AOP_MAX_DAPF_WINS];
     uint32_t        DapfWinCount;
+    CHAR            TargetType[24]; /* lowercase root target-type (e.g. "j700", "j815") */
 
     /* Locked 4-level DART streams */
     AOP_DART_STREAM Dart0;
@@ -675,7 +676,22 @@ static int AopAdtPropCallback(
         }
     }
 
-    if ((AppleAdtStrEq(nodeName, nodeNameLen, "aop") ||
+    if (Depth == 0u && AppleAdtStrEq(PropName, 32u, "target-type") &&
+        PropSize > 0u && Dev->TargetType[0] == '\0') {
+        uint32_t out = 0u;
+        for (uint32_t idx = 0u; idx < PropSize && out + 1u < sizeof(Dev->TargetType); ++idx) {
+            uint8_t ch = PropVal[idx];
+            if (ch == 0u)
+                break;
+            if (ch >= 'A' && ch <= 'Z')
+                ch = (uint8_t)(ch - 'A' + 'a');
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+                Dev->TargetType[out++] = (char)ch;
+        }
+        if (out > 2u && Dev->TargetType[out - 2u] == 'a' && Dev->TargetType[out - 1u] == 'p')
+            out -= 2u;
+        Dev->TargetType[out] = '\0';
+    } else if ((AppleAdtStrEq(nodeName, nodeNameLen, "aop") ||
          AppleAdtStrEq(nodeName, nodeNameLen, "iop-aop-nub")) &&
         AppleAdtStrEq(PropName, 32u, "segment-ranges") && (PropSize % 32u) == 0u) {
         uint32_t cnt = PropSize / 32u;
@@ -832,10 +848,54 @@ static NTSTATUS AopPatchSramBootargs(PAOP_DEVICE_CONTEXT Dev, uint64_t Ec0p, uin
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN AopTryLoadAlsCalPath(PAOP_DEVICE_CONTEXT Dev, PCWSTR Path)
+{
+    UNICODE_STRING uPath;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile = NULL;
+    NTSTATUS st;
+
+    RtlInitUnicodeString(&uPath, Path);
+    InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwCreateFile(&hFile, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+                      FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (NT_SUCCESS(st)) {
+        LARGE_INTEGER off;
+        off.QuadPart = 0;
+        st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb, Dev->AlsCalData,
+                        sizeof(Dev->AlsCalData), &off, NULL);
+        ZwClose(hFile);
+        if (NT_SUCCESS(st) && iosb.Information > 0 && iosb.Information <= sizeof(Dev->AlsCalData)) {
+            Dev->AlsCalLen = (uint32_t)iosb.Information;
+            Dev->AlsCalValid = TRUE;
+            Dev->Live.AdtCalLoaded |= 4u;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void AopFormatBoardAlsPath(WCHAR *Out, size_t OutChars, PCWSTR Prefix,
+                                  const CHAR *Board, PCWSTR Suffix)
+{
+    size_t pos = 0u;
+    size_t i;
+    for (i = 0u; Prefix[i] != L'\0' && pos + 1u < OutChars; ++i)
+        Out[pos++] = Prefix[i];
+    for (i = 0u; Board[i] != '\0' && pos + 1u < OutChars; ++i)
+        Out[pos++] = (WCHAR)(unsigned char)Board[i];
+    for (i = 0u; Suffix[i] != L'\0' && pos + 1u < OutChars; ++i)
+        Out[pos++] = Suffix[i];
+    Out[pos] = L'\0';
+}
+
 static void AopLoadAlsCalFile(PAOP_DEVICE_CONTEXT Dev)
 {
-    static const PCWSTR paths[5] = {
+    static const PCWSTR paths[6] = {
         L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\aop-als-cal.bin",
+        L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\j700-aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\j804-aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\apple\\aop-als-cal.bin",
@@ -843,31 +903,23 @@ static void AopLoadAlsCalFile(PAOP_DEVICE_CONTEXT Dev)
     };
     uint32_t i;
 
-    for (i = 0; i < 5u; i++) {
-        UNICODE_STRING uPath;
-        OBJECT_ATTRIBUTES oa;
-        IO_STATUS_BLOCK iosb;
-        HANDLE hFile = NULL;
-        NTSTATUS st;
+    if (Dev->TargetType[0] != '\0') {
+        WCHAR boardPath[160];
+        AopFormatBoardAlsPath(boardPath, RTL_NUMBER_OF(boardPath),
+                              L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\",
+                              Dev->TargetType, L"-aop-als-cal.bin");
+        if (AopTryLoadAlsCalPath(Dev, boardPath))
+            return;
+        AopFormatBoardAlsPath(boardPath, RTL_NUMBER_OF(boardPath),
+                              L"\\SystemRoot\\System32\\drivers\\apple\\",
+                              Dev->TargetType, L"-aop-als-cal.bin");
+        if (AopTryLoadAlsCalPath(Dev, boardPath))
+            return;
+    }
 
-        RtlInitUnicodeString(&uPath, paths[i]);
-        InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-        st = ZwCreateFile(&hFile, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
-                          FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
-                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
-        if (NT_SUCCESS(st)) {
-            LARGE_INTEGER off;
-            off.QuadPart = 0;
-            st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb, Dev->AlsCalData,
-                            sizeof(Dev->AlsCalData), &off, NULL);
-            ZwClose(hFile);
-            if (NT_SUCCESS(st) && iosb.Information > 0 && iosb.Information <= sizeof(Dev->AlsCalData)) {
-                Dev->AlsCalLen = (uint32_t)iosb.Information;
-                Dev->AlsCalValid = TRUE;
-                Dev->Live.AdtCalLoaded |= 4u;
-                return;
-            }
-        }
+    for (i = 0; i < RTL_NUMBER_OF(paths); i++) {
+        if (AopTryLoadAlsCalPath(Dev, paths[i]))
+            return;
     }
 }
 

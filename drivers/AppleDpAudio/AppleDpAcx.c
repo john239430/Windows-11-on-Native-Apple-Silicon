@@ -57,13 +57,21 @@ typedef struct tagBITMAPINFOHEADER {
 #include <mmreg.h>
 #include <ksmedia.h>
 
-/* {7c4a9101-2d8e-4f12-9a3b-1c8d7e6f5a01} -- USB-C Display Audio 1 (Front) */
+/* {7c4a9101-2d8e-4f12-9a3b-1c8d7e6f5a01} -- Display Audio 1 (dcpext0) */
 DEFINE_GUID(GUID_APPLE_DP_AUDIO_PORT0, 0x7c4a9101, 0x2d8e, 0x4f12, 0x9a, 0x3b,
             0x1c, 0x8d, 0x7e, 0x6f, 0x5a, 0x01);
 
-/* {7c4a9102-2d8e-4f12-9a3b-1c8d7e6f5a02} -- USB-C Display Audio 2 (Rear) */
+/* {7c4a9102-2d8e-4f12-9a3b-1c8d7e6f5a02} -- Display Audio 2 (dcpext1) */
 DEFINE_GUID(GUID_APPLE_DP_AUDIO_PORT1, 0x7c4a9102, 0x2d8e, 0x4f12, 0x9a, 0x3b,
             0x1c, 0x8d, 0x7e, 0x6f, 0x5a, 0x02);
+
+/* {7c4a9103-2d8e-4f12-9a3b-1c8d7e6f5a03} -- Display Audio 3 (dcpext2) */
+DEFINE_GUID(GUID_APPLE_DP_AUDIO_PORT2, 0x7c4a9103, 0x2d8e, 0x4f12, 0x9a, 0x3b,
+            0x1c, 0x8d, 0x7e, 0x6f, 0x5a, 0x03);
+
+/* {7c4a9104-2d8e-4f12-9a3b-1c8d7e6f5a04} -- Display Audio 4 (dcpext3 / Built-in HDMI) */
+DEFINE_GUID(GUID_APPLE_DP_AUDIO_PORT3, 0x7c4a9104, 0x2d8e, 0x4f12, 0x9a, 0x3b,
+            0x1c, 0x8d, 0x7e, 0x6f, 0x5a, 0x04);
 
 #define DP_AUDIO_PIN_HOST_RENDER 0u
 #define DP_AUDIO_PIN_BRIDGE      1u
@@ -610,12 +618,24 @@ VOID DpAudioAcxNotifyJackChange(PDP_AUDIO_PORT Port, BOOLEAN Connected)
         AcxJackChangeStateNotification(Port->Jack);
 }
 
-/* ---- Circuit creation (2 USB-C Display Audio render endpoints) ---- */
+/* ---- Circuit creation (up to 4 external DisplayPort / HDMI Audio render endpoints) ---- */
 
 static NTSTATUS DpAudioCreateOneCircuit(PDP_AUDIO_DEVICE Dev, ULONG PortIdx)
 {
+    static const PCWSTR kPortNames[DP_AUDIO_MAX_PORTS] = {
+        L"Apple Display Audio 1",
+        L"Apple Display Audio 2",
+        L"Apple Display Audio 3",
+        L"Apple Display Audio 4",
+    };
+    static const GUID *const kPortGuids[DP_AUDIO_MAX_PORTS] = {
+        &GUID_APPLE_DP_AUDIO_PORT0,
+        &GUID_APPLE_DP_AUDIO_PORT1,
+        &GUID_APPLE_DP_AUDIO_PORT2,
+        &GUID_APPLE_DP_AUDIO_PORT3,
+    };
     WDFDEVICE Device = Dev->WdfDevice;
-    PDP_AUDIO_PORT Port = &Dev->Ports[PortIdx];
+    PDP_AUDIO_PORT Port;
     PACXCIRCUIT_INIT CirInit = NULL;
     ACX_PIN_CONFIG PinCfg;
     ACX_JACK_CONFIG JackCfg;
@@ -629,18 +649,16 @@ static NTSTATUS DpAudioCreateOneCircuit(PDP_AUDIO_DEVICE Dev, ULONG PortIdx)
     UNICODE_STRING Name;
     NTSTATUS Status;
 
-    if (PortIdx == 0u)
-        RtlInitUnicodeString(&Name, L"Apple Display Audio 1");
-    else
-        RtlInitUnicodeString(&Name, L"Apple Display Audio 2");
+    if (PortIdx >= DP_AUDIO_MAX_PORTS)
+        return STATUS_INVALID_PARAMETER;
+    Port = &Dev->Ports[PortIdx];
+    RtlInitUnicodeString(&Name, kPortNames[PortIdx]);
 
     CirInit = AcxCircuitInitAllocate(Device);
     if (CirInit == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    AcxCircuitInitSetComponentId(CirInit,
-                                 (PortIdx == 0u) ? &GUID_APPLE_DP_AUDIO_PORT0
-                                                 : &GUID_APPLE_DP_AUDIO_PORT1);
+    AcxCircuitInitSetComponentId(CirInit, kPortGuids[PortIdx]);
     Status = AcxCircuitInitAssignName(CirInit, &Name);
     if (!NT_SUCCESS(Status))
         goto fail;
@@ -759,6 +777,8 @@ NTSTATUS DpAudioAcxCreateCircuits(PDP_AUDIO_DEVICE Dev)
     ULONG i;
 
     for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
+        if (!Dev->Ports[i].Present)
+            continue;
         Status = DpAudioCreateOneCircuit(Dev, i);
         if (!NT_SUCCESS(Status))
             return Status;

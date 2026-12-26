@@ -25,6 +25,165 @@ const struct ntasi_tas2764_amp_desc
         { "Right Woofer 2", 0x3c, 3, 5, 20, 22, NTASI_TAS2764_WOOFER,  0u },
 };
 
+/* -- M2/M3 MacBook Air 13" (J413, J613) 4-amp inventory ------------------ *
+ * Verified from Linux DTS (t8112-j413.dts, t8122-j613.dts). Dual I2C buses
+ * (i2c1 left, i2c3 right), 4 SN012776 amps.
+ */
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j413_amps[NTASI_TAS2764_J413_AMP_COUNT] = {
+        { "Left Woofer",    0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0u },
+        { "Left Tweeter",   0x39, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Woofer",   0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0fu },
+        { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+};
+
+/* -- M2/M3 MacBook Air 15" (J415, J615) 6-amp inventory ------------------ *
+ * Verified from Linux DTS (t8112-j415.dts, t8122-j615.dts). Note that MBA 15"
+ * places Tweeter at 0x39/0x3c and Woofer 2 at 0x3a/0x3d (swapped relative to
+ * 14"/16" MacBook Pro).
+ */
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j415_amps[NTASI_TAS2764_J415_AMP_COUNT] = {
+        { "Left Woofer 1",  0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Left Tweeter",   0x39, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
+        { "Left Woofer 2",  0x3a, 1, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Woofer 2", 0x3d, 3, 5, 20, 22, NTASI_TAS2764_WOOFER,  0u },
+};
+
+/* -- M2 MacBook Pro 13" (J493) 4-amp inventory --------------------------- *
+ * Verified from Linux DTS (t8112-j493.dts): front (0x39/0x3c) + rear (0x38/0x3b).
+ */
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j493_amps[NTASI_TAS2764_J493_AMP_COUNT] = {
+        { "Left Front",     0x39, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0u },
+        { "Left Rear",      0x38, 1, 2,  8, 10, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Front",    0x3c, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0fu },
+        { "Right Rear",     0x3b, 3, 3, 12, 14, NTASI_TAS2764_WOOFER,  0u },
+};
+
+/* -- M4 family SN012776/TAS2764 amp inventories --------------------------- *
+ * Verified from live ADTs and Linux DTS (t8132-j713.dts, t8132-j715.dts,
+ * t8132-j604.dts, t8132-j773g.dts, t604x-j614-j616.dtsi).
+ * Note: M4 SoCs drive the audio I2S/TDM fabric from AOP + ADMAC rather than
+ * AP MCA clusters, while the amps live on AP i2c3 (T8132) or i2c1+i2c3 (T604x).
+ */
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j713_amps[NTASI_TAS2764_J713_AMP_COUNT] = {
+        { "Left Woofer",    0x38, 3, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Right Woofer",   0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Tweeter",   0x39, 3, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+};
+
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j715_amps[NTASI_TAS2764_J715_AMP_COUNT] = {
+        { "Left Woofer 1",  0x38, 3, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Tweeter",   0x39, 3, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+        { "Left Woofer 2",  0x3a, 3, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Woofer 2", 0x3d, 3, 5, 20, 22, NTASI_TAS2764_WOOFER,  0u },
+};
+
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j604_amps[NTASI_TAS2764_J604_AMP_COUNT] = {
+        { "Left Woofer 1",  0x38, 3, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Woofer 2",  0x39, 3, 2,  8, 10, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Woofer 2", 0x3c, 3, 3, 12, 14, NTASI_TAS2764_WOOFER,  0u },
+        { "Left Tweeter",   0x3a, 3, 4, 16, 18, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3d, 3, 5, 20, 22, NTASI_TAS2764_TWEETER, 0u },
+};
+
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j614_j616_amps[NTASI_TAS2764_J614_J616_AMP_COUNT] = {
+        { "Left Woofer 1",  0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Woofer 2",  0x39, 1, 2,  8, 10, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Woofer 2", 0x3c, 3, 3, 12, 14, NTASI_TAS2764_WOOFER,  0u },
+        { "Left Tweeter",   0x3a, 1, 4, 16, 18, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3d, 3, 5, 20, 22, NTASI_TAS2764_TWEETER, 0u },
+};
+
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j773_amps[NTASI_TAS2764_J773_AMP_COUNT] = {
+        { "Speaker",        0x38, 3, 0,  0,  2, NTASI_TAS2764_WOOFER,  0u },
+};
+
+static int tas2764_streq(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0') {
+        if (*a != *b)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+const struct ntasi_tas2764_amp_desc *
+ntasi_tas2764_amps_for_board(const char *board, size_t *count_out)
+{
+    if (board == NULL)
+        return NULL;
+    if (tas2764_streq(board, "j314s") || tas2764_streq(board, "j314c") ||
+        tas2764_streq(board, "j316s") || tas2764_streq(board, "j316c") ||
+        tas2764_streq(board, "j414s") || tas2764_streq(board, "j414c") ||
+        tas2764_streq(board, "j416s") || tas2764_streq(board, "j416c") ||
+        tas2764_streq(board, "j504")  ||
+        tas2764_streq(board, "j514s") || tas2764_streq(board, "j514c") ||
+        tas2764_streq(board, "j514m") || tas2764_streq(board, "j516s") ||
+        tas2764_streq(board, "j516c") || tas2764_streq(board, "j516m")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J414S_AMP_COUNT;
+        return ntasi_tas2764_j414s_amps;
+    }
+    if (tas2764_streq(board, "j413") || tas2764_streq(board, "j613")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J413_AMP_COUNT;
+        return ntasi_tas2764_j413_amps;
+    }
+    if (tas2764_streq(board, "j415") || tas2764_streq(board, "j615")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J415_AMP_COUNT;
+        return ntasi_tas2764_j415_amps;
+    }
+    if (tas2764_streq(board, "j493")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J493_AMP_COUNT;
+        return ntasi_tas2764_j493_amps;
+    }
+    if (tas2764_streq(board, "j713")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J713_AMP_COUNT;
+        return ntasi_tas2764_j713_amps;
+    }
+    if (tas2764_streq(board, "j715")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J715_AMP_COUNT;
+        return ntasi_tas2764_j715_amps;
+    }
+    if (tas2764_streq(board, "j604")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J604_AMP_COUNT;
+        return ntasi_tas2764_j604_amps;
+    }
+    if (tas2764_streq(board, "j614s") || tas2764_streq(board, "j616s") ||
+        tas2764_streq(board, "j614c") || tas2764_streq(board, "j616c")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J614_J616_AMP_COUNT;
+        return ntasi_tas2764_j614_j616_amps;
+    }
+    if (tas2764_streq(board, "j773g") || tas2764_streq(board, "j773s")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J773_AMP_COUNT;
+        return ntasi_tas2764_j773_amps;
+    }
+    return NULL;
+}
+
 /* tas2764.c:586-590, sn012776_bop_presets[] */
 const uint8_t ntasi_tas2764_bop_presets[NTASI_TAS2764_BOP_PRESET_COUNT] = {
     0x01, 0x32, 0x02, 0x22, 0x83, 0x2d, 0x80, 0x02, 0x06,

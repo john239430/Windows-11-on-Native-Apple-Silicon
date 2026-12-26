@@ -43,8 +43,9 @@
 
 NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter)
 {
-    const struct ntasi_mca_capture_desc *desc =
-        &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE];
+    const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+    ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+    const struct ntasi_mca_capture_desc *desc;
     uint8_t imon[NTASI_TAS2764_J414S_AMP_COUNT];
     uint8_t vmon[NTASI_TAS2764_J414S_AMP_COUNT];
     ULONG block_bytes;
@@ -59,24 +60,31 @@ NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter)
         return STATUS_DEVICE_NOT_READY;
     }
 
+    Adapter->SenseDesc = ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE];
+    if (ampCount != NTASI_TAS2764_J414S_AMP_COUNT) {
+        Adapter->SenseDesc.channels = ampCount * 2u;
+        Adapter->SenseDesc.slot_mask = (1u << (ampCount * 2u)) - 1u;
+    }
+    desc = &Adapter->SenseDesc;
+
     /*
      * Cross-check the two descriptions of the same wiring before capturing a
      * single frame: the amplifier inventory's imon/vmon slots and the ADT's
-     * twelve-channel sense stream must tile each other exactly.  If they do
-     * not, the model would index the interleaved frame with channel numbers
-     * that mean something else, which is worse than having no model.
+     * sense stream must tile each other exactly.  If they do not, the model
+     * would index the interleaved frame with channel numbers that mean
+     * something else, which is worse than having no model.
      */
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        imon[i] = ntasi_tas2764_j414s_amps[i].imon_slot;
-        vmon[i] = ntasi_tas2764_j414s_amps[i].vmon_slot;
+    for (i = 0; i < ampCount; i++) {
+        imon[i] = amps[i].imon_slot;
+        vmon[i] = amps[i].vmon_slot;
     }
-    if (ntasi_mca_capture_check_sense_slots(imon, vmon,
-                                            NTASI_TAS2764_J414S_AMP_COUNT,
+    if (ntasi_mca_capture_check_sense_slots(imon, vmon, ampCount,
                                             desc->channels) != NTASI_MCA_CAPTURE_OK) {
         Adapter->Telemetry.SenseStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    if (desc->channels != ntasi_spksafe_j414s_globals.channels) {
+    if (ampCount == NTASI_TAS2764_J414S_AMP_COUNT &&
+        desc->channels != ntasi_spksafe_j414s_globals.channels) {
         Adapter->Telemetry.SenseStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }

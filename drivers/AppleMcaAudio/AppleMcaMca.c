@@ -125,6 +125,14 @@ static ULONG AppleMcaPsForCluster(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
     }
     if (Adapter->J316s)
         return Cluster < 3u ? NTASI_MCA_J316S_PS_MCA0 + Cluster * 8u : 0;
+    if (Adapter->IsT6031) {
+        switch (Cluster) {
+        case 0: return NTASI_MCA_T6031_PS_MCA0;
+        case 1: return NTASI_MCA_T6031_PS_MCA1;
+        case 2: return NTASI_MCA_T6031_PS_MCA2;
+        default: return 0;
+        }
+    }
     if (Adapter->IsT6030) {
         switch (Cluster) {
         case 0: return NTASI_MCA_T6030_PS_MCA0;
@@ -290,21 +298,27 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
         NTASI_MCA_J414S_TDM_MASK_LEFT,
         NTASI_MCA_J414S_TDM_MASK_RIGHT,
     };
+    static const ULONG quad_masks[2] = {
+        0x05u, /* slots 0, 2 */
+        0x0au, /* slots 1, 3 */
+    };
     static const ULONG t8103_clusters[1] = {
         NTASI_MCA_T8103_SPEAKER_CLUSTER,
     };
     static const ULONG t8103_masks[1] = {
         0x03u,
     };
+    const ULONG amp_count = AppleMcaTas2764AmpCount(Adapter);
     const ULONG *clusters_used = Adapter->IsT8103 ? t8103_clusters : j414s_clusters;
-    const ULONG *tdm_masks = Adapter->IsT8103 ? t8103_masks : j414s_masks;
+    const ULONG *tdm_masks = Adapter->IsT8103 ? t8103_masks
+                                              : (amp_count == 4u ? quad_masks : j414s_masks);
     const ULONG cluster_count = Adapter->IsT8103 ? 1u : 2u;
     const ULONG bclk_ratio = Adapter->IsT8103 ? NTASI_MCA_J414S_BCLK_RATIO_PRIMARY
                                               : NTASI_MCA_J414S_BCLK_RATIO_SECONDARY;
     const ULONG tdm_chans = Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
-                                             : (NTASI_TAS2764_J414S_AMP_COUNT / 2u);
+                                             : (amp_count / 2u);
     const ULONG dma_chans = Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
-                                             : NTASI_TAS2764_J414S_AMP_COUNT;
+                                             : amp_count;
     PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
     PVOID sw = Adapter->Mapped[NTASI_MCA_RES_MCA_SWITCH];
     ULONG i;

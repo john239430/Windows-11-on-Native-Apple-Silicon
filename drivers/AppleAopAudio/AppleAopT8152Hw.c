@@ -2540,6 +2540,8 @@ static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
         if (State->Prof.Board == NtasiAopBoardJ813) {
             if (State->HandoffValid && State->Handoff.ext_board_id == J815_AUDIO_BOARD_ID)
                 RtlCopyMemory(State->AdtBoard, "j815\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+            else if (State->HandoffValid && State->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
+                RtlCopyMemory(State->AdtBoard, "j704\0\0\0\0", NTASI_SGV2_BOARD_MAX);
             else
                 RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
             State->AdtBoardValid = TRUE;
@@ -2714,6 +2716,7 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
             q.dc_blk_valid = ((State->Handoff.flags & J813_AUDIO_FLAG_DCBLK_VALID) != 0u);
             q.dc_blk[0] = State->Handoff.ext_amp_dcblk[0];
             q.dc_blk[1] = State->Handoff.ext_amp_dcblk[1];
+            q.board_id = State->Handoff.ext_board_id;
             rc = ntasi_t8142_build_amp_init_script(&q, script, RTL_NUMBER_OF(script), &count);
             if (rc != NTASI_TAS2764_OK) {
                 T8152EmergencyDropSdz(State, "amp init script build failed");
@@ -3975,10 +3978,32 @@ static ULONGLONG T8152FirstWindow(WDFCMRESLIST ResourcesTranslated)
 
 BOOLEAN AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated)
 {
-    ULONGLONG first = T8152FirstWindow(ResourcesTranslated);
+    ULONG count, i;
+    ULONG memCount = 0u;
+    ULONGLONG first = 0ULL;
 
-    return (first == NTASI_T8152_ASC_PHYS_BASE || first == NTASI_T8142_ASC_PHYS_BASE)
-               ? TRUE : FALSE;
+    if (ResourcesTranslated == NULL)
+        return FALSE;
+
+    count = WdfCmResourceListGetCount(ResourcesTranslated);
+    for (i = 0u; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (desc == NULL)
+            continue;
+        if (desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) {
+            if (memCount == 0u)
+                (VOID)RtlCmDecodeMemIoResource(desc, &first);
+            memCount++;
+        }
+    }
+
+    if (first == NTASI_T8152_ASC_PHYS_BASE && memCount >= NTASI_T8152_RES_COUNT)
+        return TRUE;
+    /* Disambiguate 13-window T8142 from 4-window T8132 sharing 0x390600000ULL. */
+    if (first == NTASI_T8142_ASC_PHYS_BASE && memCount >= NTASI_T8142_RES_COUNT)
+        return TRUE;
+    return FALSE;
 }
 
 static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board)
@@ -4198,7 +4223,9 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
     st->HandoffValid = TRUE;
     if (st->Prof.Board == NtasiAopBoardJ813 &&
         st->Handoff.ext_amp_count == NTASI_T8142_J815_AMP_COUNT) {
-        st->Prof.Amps = ntasi_t8142_j815_amps;
+        st->Prof.Amps = (st->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
+                            ? ntasi_t8142_j704_amps
+                            : ntasi_t8142_j815_amps;
         st->Prof.AmpCount = NTASI_T8142_J815_AMP_COUNT;
         st->Prof.SpkrSlots = NTASI_T8142_J815_SPKR_SLOTS;
         st->Prof.SpkrFrameBytes = NTASI_T8142_J815_SPKR_FRAME_BYTES;

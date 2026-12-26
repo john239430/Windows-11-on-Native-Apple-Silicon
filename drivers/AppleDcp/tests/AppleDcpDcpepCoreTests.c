@@ -691,8 +691,10 @@ static void test_j414s_swap_payload(void)
           "J414s 60 Hz leaves timestamps clear");
     check(!asi_dcpep_j414s_uses_timestamps(3024, 1964, 121),
           "J414s non-fixed rate cannot enable timestamps");
-    check(!asi_dcpep_j414s_uses_timestamps(3456, 2234, 120),
-          "non-J414s geometry leaves timestamps clear");
+    check(asi_dcpep_j414s_uses_timestamps(3456, 2234, 120),
+          "16-inch ProMotion 120 Hz timestamp policy");
+    check(!asi_dcpep_j414s_uses_timestamps(2560, 1664, 120),
+          "non-ProMotion Air geometry leaves timestamps clear");
 
     check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
           "V13_5 A408 pack");

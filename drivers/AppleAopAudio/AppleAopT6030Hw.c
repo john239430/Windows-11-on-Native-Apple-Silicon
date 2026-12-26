@@ -1884,6 +1884,8 @@ NTSTATUS AppleAopT6030SensorPollReports(PNTASI_AOP_T6030_STATE State,
 BOOLEAN AppleAopT6030DetectResources(WDFCMRESLIST ResourcesTranslated)
 {
     ULONG count, i;
+    ULONG memCount = 0u;
+    ULONGLONG first = 0ULL;
 
     if (ResourcesTranslated == NULL)
         return FALSE;
@@ -1897,9 +1899,21 @@ BOOLEAN AppleAopT6030DetectResources(WDFCMRESLIST ResourcesTranslated)
             continue;
         if (desc->Type != CmResourceTypeMemory && desc->Type != CmResourceTypeMemoryLarge)
             continue;
-        (VOID)RtlCmDecodeMemIoResource(desc, &startVal);
-        return (startVal == NTASI_T6030_ASC_PHYS_BASE) ? TRUE : FALSE;
+        if (memCount == 0u) {
+            (VOID)RtlCmDecodeMemIoResource(desc, &startVal);
+            first = startVal;
+        }
+        memCount++;
     }
+    if (first == NTASI_T6030_ASC_PHYS_BASE ||
+        first == NTASI_T6031_ASC_PHYS_BASE ||
+        first == NTASI_T604X_AOP_ASC_PHYS_BASE)
+        return TRUE;
+    /* T8132 shares ASC base 0x390600000ULL with 13-window T8142: accept only
+     * the 4-window unlocked DART-AOP + ADMAC resource contract here. */
+    if (first == NTASI_T8132_AOP_ASC_PHYS_BASE &&
+        memCount == NTASI_T6030_RES_COUNT)
+        return TRUE;
     return FALSE;
 }
 

@@ -1,74 +1,55 @@
-# M5 Pro J714s Windows bring-up
+# M5 Pro J714s Windows Bring-Up
 
-This explicit source profile preserves the J714s/T6050 Windows hardware work
-alongside the newer M2 implementations on `dev`. Its HAL, storage, power and
-input sources were developed on older branches with different transport ABIs;
-they must not replace the shared M2 drivers without integration and testing.
-The N1 drivers are new and live directly under `drivers/AppleCentauri*`.
-Consolidating the duplicated platform sources behind shared frontends remains
-follow-up work. The profile is not selected by the shared solution by default.
+The MacBook Pro 14-inch (M5 Pro, `j714s` / `T6050`, `Mac17,9`, Board-ID `0x08`)
+uses the canonical unified driver tree under [`drivers/`](../../../drivers/),
+built through [`tools/driver`](../../../tools/driver). The historical per-target
+driver fork under `targets/j714s/windows/drivers/` has been retired after
+porting its remaining T6050 deltas (AIC3 V2m MSI bank `[1824, 1856)` in
+`AppleAic` / `AicHal` and the `AppleSerial` WDF `PendingReadLock` cancel-race
+fix) into canonical `drivers/`.
+
+Machine metadata, CPU bin layout, NVMe/SART4 parameters, Mu firmware descriptor,
+and the target's full baseline driver manifest live in
+[`targets/j714s/target.json`](../target.json).
 
 ## Build
 
-Use clang-cl, clang, lld-link, llvm-readobj and the ARM64 WDK/SDK NuGet packages
-10.0.26100.6584 (KMDF 1.33, NetAdapterCx 2.5). Set `WDK_ROOT` and `SDK_ROOT`
-to their extracted `c` directories, then run:
+All baseline J714s drivers are built from canonical `drivers/` using
+[`tools/driver`](../../../tools/driver) against the pinned ARM64 WDK/SDK
+(`10.0.26100.6584`, KMDF `1.33`, NetAdapterCx `2.5`). Set
+`AURORA_ASAHI_WORKSPACE` (or `WDK_ROOT` and `SDK_ROOT`), then run:
 
 ```sh
 OUT_DIR=/path/to/output targets/j714s/windows/build.sh all
-# Or select Control, Wifi, Bluetooth, aic-halext, apple-mtp-hid-m5,
-# apple-serial, apple-nvme, apple-smc-m5, apple-smc-battery,
-# apple-kbd-backlight, apple-cpufreq-pep.
+# Or build a single canonical target:
+#   aic-hal, nvme, serial, smc-gpio, smc-battery, smc-buttons,
+#   kbd-backlight, mtp-hid, cpufreq-pep, centauri-wireless, centauri-platform
 ```
 
-These are unsigned builds. They do not install, sign, deploy or write a disk.
-The scripts create case aliases in the extracted Microsoft header directories;
-use writable dependency copies. `WINDOWS_DEPS_ROOT` optionally selects the
-NuGet parent directory layout used by individual build scripts. PEP is a
-kernel service built separately from the older AppleCpuFreq KMDF project.
-No proprietary firmware, Realtek package, signing key, Windows image or private
-network configuration is included. Realtek ARM64 Ethernet uses a separately
-obtained vendor package with the Mu/x1n1 USB host path.
+You can also invoke `python3 tools/driver build <target>` and
+`python3 tools/driver test all` directly from the repository root (see
+`python3 tools/driver list` for all supported build, package, verify, and host
+test targets).
 
-NVMe uses asynchronous requests in this profile, with the existing read-only
-validation default. The write path is present but internal-disk installation,
-write durability and sustained concurrency are not qualified by this release.
-Do not infer those results from a successful build.
+These builds are unsigned unless packaged with `tools/driver package <target>`.
+No proprietary firmware, signing keys, Windows images, or private network
+configurations are included in this repository.
 
-## Hardware status as of 2026-10-07
+## Canonical T6050 Support & Qualification Notes
 
-The associated stack is `aurora-silicon/x1n1:windows` and
-`aurora-silicon/mu:dev`. This is J714s under the SPTM hypervisor, not bare-metal
-Windows. Seventeen CPUs are exposed while CPU 17 remains the monitor. Full-RAM
-handoff code is included; memory stress and all-18-CPU operation are unfinished.
-
-- Native AIC/FIQ WinPE boot and keyboard/trackpad input reached working hardware
-  states; the user confirmed removal of input latency and mouse movement.
-- iBoot framebuffer BGRA8 switching occurs in x1n1 before the Mu/Windows handoff;
-  this is not a DCP Windows display driver.
-- USB installer boots and Realtek Ethernet have worked. General hotplug,
-  arbitrary-port coverage and current host Internet sharing are not fully tested.
-- ANS/NVMe reached a started disk. The code includes 16 KiB DMA handling and
-  asynchronous requests; the release does not qualify installation or writes.
-- SMC battery/AC telemetry and keyboard backlight have been exercised. The PEP
-  reached cluster requests 6/6/5 without errors on one boot; sustained DVFS,
-  thermal policy, fan control and suspend/resume remain incomplete.
-- N1 Wi-Fi scan, WPA2 association, DHCP, IPv4/IPv6 interface creation and a
-  DNS-based HTTP fetch passed in one boot. TX submitted/completed was 332/332
-  with zero failures; RX delivered 2377 with four drops and no latched fault.
-  The guest had a stale clock, so HTTPS was not tested. Native Windows WLAN UI,
-  reconnect, throughput, soak and safe DMA teardown are pending. Automatic
-  initialization subsequently passed two cold boots using `tools/internal/n1`;
-  association remains a separate private manual request.
-- Bluetooth standard local-radio discovery passed during Wi-Fi traffic.
-  Pairing, HID/audio profiles, SCO transport and suspend/resume are not qualified.
-
-`n1-qualification.json` is a redacted result summary with hashes of locally
-retained original receipts. The raw logs are not part of this repository.
-`import-source-sha256.json` records the source import before build-script path
-cleanup. `publication-builds.json` records the host-only ARM64 build artifacts;
-those fresh binaries have not been hardware-tested as a new combined release.
-
-The driver directories retain earlier documentation and failure matrices for
-provenance. This file and the current N1 hardware section take precedence over
-historical success claims or old platform instructions within that snapshot.
+- **Interrupts (`AicHal` / `AppleAic`):** Canonical AIC3 CSRT (`t6050` /
+  `t6050-j714s` profiles, `nr_irq = 3104`, 4 aliases) plus the T6050 PCIe V2m
+  MSI bank `[1824, 1856)` (`msi-address = 0xfffff000`).
+- **Storage (`AppleNvme`):** Canonical `ACPI\NTAS2004` ANS2 + SART4 driver.
+- **Input, Power & SMC (`AppleMtpHid`, `AppleSmc*`, `AppleKbdBacklight`, `AppleCpuFreqPep`):**
+  Canonical `ACPI\NTAS0050`–`NTAS0054` drivers and binned T6050
+  `AppleCpuFreqPep` DVFS support.
+- **USB-C / USB4 (`AppleTypeC`, `AppleUsb4`):** Canonical T6050 combo-PHY and
+  USB4 Gen4 (Thunderbolt 5, 80 Gbps) support.
+- **Wireless (`AppleCentauriBus`, `AppleCentauriWifi`, `AppleCentauriBluetooth`):**
+  Canonical N1 drivers under `drivers/AppleCentauri*`. Redacted N1 bring-up
+  receipt hashes from the initial J714s qualification run are retained in
+  [`n1-qualification.json`](n1-qualification.json).
+- **Display & GPU (`AppleAgxWddm`):** Canonical `ACPI\AURA6050` / `AURA6051` /
+  `AURA6052` and generic `ACPI\AURAAGX0` bindings share the consolidated
+  `[AppleAgxWddm_Unified_Device]` INF section with live-ADT profile selection.

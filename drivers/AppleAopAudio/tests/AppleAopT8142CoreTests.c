@@ -77,7 +77,7 @@ static void test_handoff_extension(void)
     assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) ==
            NTASI_AOP_ERR_MISMATCH);
     make_j813_handoff(&h);
-    h.ext_board_id = 0x22u;
+    h.ext_board_id = 0x99u;
     assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) ==
            NTASI_AOP_ERR_MISMATCH);
     make_j813_handoff(&h);
@@ -86,6 +86,13 @@ static void test_handoff_extension(void)
            NTASI_AOP_ERR_UNSUPPORTED);
     make_j813_handoff(&h);
     h.ext_board_id = J815_AUDIO_BOARD_ID;
+    h.ext_amp_count = NTASI_T8142_J815_AMP_COUNT;
+    assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) == NTASI_AOP_OK);
+    h.ext_amp_count = NTASI_T8142_AMP_COUNT;
+    assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) ==
+           NTASI_AOP_ERR_UNSUPPORTED);
+    make_j813_handoff(&h);
+    h.ext_board_id = J704_AUDIO_BOARD_ID;
     h.ext_amp_count = NTASI_T8142_J815_AMP_COUNT;
     assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) == NTASI_AOP_OK);
     h.ext_amp_count = NTASI_T8142_AMP_COUNT;

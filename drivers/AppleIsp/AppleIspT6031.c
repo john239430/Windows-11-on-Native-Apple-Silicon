@@ -193,6 +193,31 @@ static BOOLEAN AppleIspT6031Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
 }
 
 
+static BOOLEAN AppleIspT6034Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
+{
+    if (!AppleIspT6031Detect(Translated))
+        return FALSE;
+#if defined(_M_ARM64) || defined(__aarch64__)
+    {
+        PHYSICAL_ADDRESS adtPa;
+        uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+        uint64_t pa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+        const uint8_t *probe;
+        uint32_t chipId = 0u;
+
+        adtPa.QuadPart = (LONGLONG)pa;
+        probe = (const uint8_t *)MmMapIoSpaceEx(adtPa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+        if (probe != NULL) {
+            chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+            MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+        }
+        return (chipId == 0x6034u) ? TRUE : FALSE;
+    }
+#else
+    return FALSE;
+#endif
+}
+
 static NTSTATUS AppleIspT6031MapResources(_Inout_ PNTASI_ISP_DEVICE Device,
                                    _In_opt_ PCM_RESOURCE_LIST Translated)
 {
@@ -1369,6 +1394,37 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031 = {
     .HasCapMeta              = FALSE,
     .DeferFramesUntilStart   = FALSE,
     .Detect                  = AppleIspT6031Detect,
+    .MapResources            = AppleIspT6031MapResources,
+    .UnmapResources          = AppleIspT6031UnmapResources,
+    .IsrAck                  = AppleIspT6031IsrAck,
+    .WdtKick                 = NULL,
+    .DartMapRange            = T6031DartMapRange,
+    .DartUnmapRange          = T6031DartUnmapRange,
+    .DartFlushSid0           = T6031DartFlushSid0,
+    .DartCaptureErrors       = T6031DartCaptureErrors,
+    .Bring                   = AppleIspT6031Bring,
+    .Teardown                = AppleIspT6031Teardown,
+    .ConfigureCapture        = AppleIspT6031ConfigureCapture,
+};
+
+const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6034 = {
+    .Name                    = "T6034",
+    .ChipId                  = 0x6034u,
+    .DefaultPlatformId       = NTASI_ISP_T6031_PLATFORM_ID,
+    .FwIovaMask              = ~0ULL,
+    .CoprocStatusOff         = T6031_COPROC_STATUS,
+    .MboxIrqIntOff           = T6031_MBOX_IRQ_INT,
+    .Mbox2DoorbellOff        = T6031_MBOX2_DOORBELL,
+    .Mbox2AckOff             = T6031_MBOX2_ACK,
+    .MetaPoolType            = T6031_POOL_META,
+    .CapMetaPoolType         = 0u,
+    .RenderedPoolType        = T6031_POOL_RENDERED_SCL1,
+    .MetaStride              = NTASI_ISP_T6031_META_STRIDE,
+    .CapMetaBuffers          = 0u,
+    .CapMetaStride           = 0u,
+    .HasCapMeta              = FALSE,
+    .DeferFramesUntilStart   = FALSE,
+    .Detect                  = AppleIspT6034Detect,
     .MapResources            = AppleIspT6031MapResources,
     .UnmapResources          = AppleIspT6031UnmapResources,
     .IsrAck                  = AppleIspT6031IsrAck,

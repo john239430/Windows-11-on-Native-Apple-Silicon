@@ -168,8 +168,11 @@ int main(void)
     assert(AppleAdtMapBytesForChip(0x8142u) >= 0x7c290u);
     verify_magsafe_hpm5_discovery();
     assert(AppleAdtMapBytesForChip(0x8103u) == APPLE_ADT_MAP_BYTES_M1);
+    assert(AppleAdtMapBytesForChip(0x8132u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6040u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6041u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8142u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8142u) > 0x7C290u);
     assert(AppleAdtMapBytesForChip(0x6050u) == APPLE_ADT_MAP_BYTES_T6050);
-    puts("ADT map size selection: 4/4 cases passed");
+    puts("ADT map size selection: 7/7 cases passed");
 }

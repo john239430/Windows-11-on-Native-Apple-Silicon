@@ -498,7 +498,9 @@ int asi_dcpep_swap_start_v13_5_response_parse(
 bool asi_dcpep_j414s_uses_timestamps(uint32_t width, uint32_t height,
                                        uint32_t refresh_hz)
 {
-    return width == 3024u && height == 1964u && refresh_hz == 120u;
+    return refresh_hz == 120u &&
+           ((width == 3024u && height == 1964u) ||
+            (width == 3456u && height == 2234u));
 }
 
 int asi_dcpep_swap_rec_set_timestamps(

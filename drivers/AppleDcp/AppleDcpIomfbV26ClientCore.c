@@ -1503,6 +1503,59 @@ const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031 = {
     .panel_off_only = 1u,
 };
 
+/* T8132 (Apple M4: J713/J715/J604) verified from Linux sleep.c & t8132-pmgr.dtsi:
+ * PMGR_PS base 0x380700000 (ps_disp_sys=+0x240, ps_disp_fe=+0x248, ps_disp_cpu=+0x10000),
+ * PMGR_PWRGATE base 0x380724000 (ret_ff=+0x104c, ret_mem=+0x1070).
+ * panel_off_only=1 until live Windows S2R power-down is validated on M4 hardware. */
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8132 = {
+    .disp_cpu = 0x10000u,
+    .disp_fe = 0x248u,
+    .disp_sys = 0x240u,
+    .ret_ff = 0x104cu,
+    .ret_mem = 0x1070u,
+    .dcp_streams = (UINT32_C(1) << 23) | (UINT32_C(1) << 24),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 16),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
+};
+
+/* T6040 (Apple M4 Pro: J614s/J616s) verified from t6040-pmgr.dtsi & live J616s ADT:
+ * PMGR_PS base 0x502280000 (ps_disp_sys=+0x258, ps_disp_fe=+0x368, ps_disp_cpu=+0x10000).
+ * Retention offsets (ret_ff/ret_mem) are unmeasured and left 0 (guarded before MMIO). */
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6040 = {
+    .disp_cpu = 0x10000u,
+    .disp_fe = 0x368u,
+    .disp_sys = 0x258u,
+    .ret_ff = 0u,
+    .ret_mem = 0u,
+    .dcp_streams = (UINT32_C(1) << 23),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 16),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
+};
+
+/* T6041 (Apple M4 Max: J614c/J616c): identical display PMGR block/offsets to T6040. */
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6041 = {
+    .disp_cpu = 0x10000u,
+    .disp_fe = 0x368u,
+    .disp_sys = 0x258u,
+    .ret_ff = 0u,
+    .ret_mem = 0u,
+    .dcp_streams = (UINT32_C(1) << 23),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 16),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
+};
+
 int asi_dcp_h17g_client_s2r_power(struct asi_dcp_h17g_client *client,
                                   bool on, bool named_calls, bool oob)
 {

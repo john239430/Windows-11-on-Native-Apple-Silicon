@@ -28,6 +28,8 @@
 /* BCM4388 offset within BAR0; see hci_bcm4377.c bcm4377_hw_variants[BCM4388]. */
 #define APPLE_BCM_BT_4388_OTP_OFFSET      0x415cu
 
+/* Default fallback board-type when live ADT brcm,board-type / module-instance
+ * and manifest machine.board_type are absent. */
 #define APPLE_BCM_BT_BOARD_TYPE           "apple,tokara"
 
 typedef struct _APPLE_BCM_BT_OTP_INFO {
@@ -55,13 +57,22 @@ int AppleBcmBtTranslateVendorToken(const char *Vendor, char *Out,
 
 /*
  * Builds the primary and fallback firmware/PTB basenames for a given
- * stepping/vendor pair, matching hci_bcm4377.c's bcm4377_request_blob()
- * naming exactly:
- *   brcm/brcmbt4388<stepping>-apple,tokara-<vendor>.<suffix>
- *   brcm/brcmbt4388<stepping>-apple,tokara.<suffix>
+ * board-type/stepping/vendor tuple, matching hci_bcm4377.c's
+ * bcm4377_request_blob() naming exactly:
+ *   brcm/brcmbt4388<stepping>-<board_type>-<vendor>.<suffix>
+ *   brcm/brcmbt4388<stepping>-<board_type>.<suffix>
+ * If BoardType is NULL or empty, falls back to APPLE_BCM_BT_BOARD_TYPE.
  * Suffix is "bin" or "ptb". Returns 1 on success, 0 if any input is too long
  * to fit the fixed-size output buffers.
  */
+int AppleBcmBtBuildFirmwareNamesForBoard(const char *BoardType,
+                                         const char *Stepping,
+                                         const char *VendorToken,
+                                         const char *Suffix, char *PrimaryOut,
+                                         size_t PrimaryOutSize,
+                                         char *FallbackOut,
+                                         size_t FallbackOutSize);
+
 int AppleBcmBtBuildFirmwareNames(const char *Stepping, const char *VendorToken,
                                  const char *Suffix, char *PrimaryOut,
                                  size_t PrimaryOutSize, char *FallbackOut,

@@ -30,6 +30,18 @@ enum asi_dcp_board_id {
     ASI_DCP_BOARD_J313 = 3,
     ASI_DCP_BOARD_J514S = 4,
     ASI_DCP_BOARD_J804 = 5,
+    ASI_DCP_BOARD_J713 = 6,
+    ASI_DCP_BOARD_J715 = 7,
+    ASI_DCP_BOARD_J604 = 8,
+    ASI_DCP_BOARD_J614S = 9,
+    ASI_DCP_BOARD_J616S = 10,
+    ASI_DCP_BOARD_J614C = 11,
+    ASI_DCP_BOARD_J616C = 12,
+    ASI_DCP_BOARD_J516S = 13,
+    ASI_DCP_BOARD_J514C = 14,
+    ASI_DCP_BOARD_J514M = 15,
+    ASI_DCP_BOARD_J516M = 16,
+    ASI_DCP_BOARD_J704 = 17,
 };
 
 enum asi_dcp_proto_kind {
@@ -226,6 +238,19 @@ enum asi_direct_role {
 #define ASI_J815_ARENA_BASE UINT64_C(0x10010000000)
 #define ASI_J815_ARENA_LENGTH UINT64_C(0x10000000)
 
+/* J704 (MacBook Pro 14", T8142 / Apple M5): shares T8142 display MMIO windows
+ * with J813/J815, uses the higher arena slots like J815, and drives a 14"
+ * 3024x1964 XDR ProMotion 120 Hz panel (1000 nits SDR / 1600 nits peak). */
+#define ASI_J704_PANEL_WIDTH 3024u
+#define ASI_J704_PANEL_HEIGHT 1964u
+#define ASI_J704_PANEL_STRIDE 12096u
+#define ASI_J704_PANEL_WIDTH_MM 302u
+#define ASI_J704_PANEL_HEIGHT_MM 196u
+#define ASI_J704_PANEL_MAX_NITS 1000u
+#define ASI_J704_PANEL_PEAK_NITS 1600u
+#define ASI_J704_EDR_CEILING_X1000 16000u
+#define ASI_J704_PREFERRED_REFRESH_HZ 120u
+
 /* J804 (MacBook Pro 14", T8152 / Apple M6, macOS 27.2) internal display
  * windows (live 27.2 ADT t8152-j804.txt, GPUF.asl indices 9..15).
  * Gen3 DART (dart,gen3) with external 128-bit TLBI aperture (routed via EL2
@@ -264,6 +289,118 @@ enum asi_direct_role {
 #define ASI_J804_PREFERRED_REFRESH_HZ 120u
 #define ASI_J804_DISP_TLBI_HVC_CALL UINT64_C(0x445350544c420001) /* "DSPTLB\0\1" */
 #define ASI_J804_DISP_TLBI_HVC_ACK  UINT64_C(0x445350544c420002) /* "DSPTLB\0\2" */
+
+/* T8132 (Apple M4: J713 MBA 13", J715 MBA 15", J604 MBP 14") internal display
+ * windows (live 27.2 t8132-j713.txt ADT & Linux t8132-dcp.dtsi). */
+#define ASI_T8132_DISP_0_BASE UINT64_C(0x308000000)
+#define ASI_T8132_DISP_0_LENGTH UINT64_C(0xc20000)
+#define ASI_T8132_DISP_1_BASE UINT64_C(0x30a240000)
+#define ASI_T8132_DISP_1_LENGTH UINT64_C(0x10000)
+#define ASI_T8132_DISP0_DART_BASE UINT64_C(0x30a300000)
+#define ASI_T8132_DISP0_DART_LENGTH UINT64_C(0xc000)
+#define ASI_T8132_DCP_DART_BASE UINT64_C(0x30a340000)
+#define ASI_T8132_DCP_DART_LENGTH UINT64_C(0x20000)
+#define ASI_T8132_DISP_2_BASE UINT64_C(0x30a3a8000)
+#define ASI_T8132_DISP_2_LENGTH UINT64_C(0x4000)
+#define ASI_T8132_DISP_3_BASE UINT64_C(0x30a800000)
+#define ASI_T8132_DISP_3_LENGTH UINT64_C(0x800000)
+#define ASI_T8132_DISP_4_BASE UINT64_C(0x382800000)
+#define ASI_T8132_DISP_4_LENGTH UINT64_C(0xbc000)
+#define ASI_T8132_ASC_OFFSET UINT32_C(0x600000)
+#define ASI_T8132_MAILBOX_OFFSET UINT32_C(0x608000)
+#define ASI_T8132_SCANOUT_SID 0u
+#define ASI_T8132_PIODMA_SID 16u
+#define ASI_T8132_DCP_SID 23u
+#define ASI_T8132_DVA_BASE UINT64_C(0x10000000000)
+#define ASI_T8132_ARENA_BASE UINT64_C(0x10010000000)
+#define ASI_T8132_ARENA_LENGTH UINT64_C(0x10000000)
+#define ASI_T8132_CLOCK0_HZ UINT64_C(24000000)
+#define ASI_T8132_PRIMARY_SLOT 2u
+#define ASI_T8132_CURSOR_SLOT 3u
+
+#define ASI_J713_PANEL_WIDTH 2560u
+#define ASI_J713_PANEL_HEIGHT 1664u
+#define ASI_J713_PANEL_STRIDE 10240u
+#define ASI_J713_PANEL_WIDTH_MM 290u
+#define ASI_J713_PANEL_HEIGHT_MM 188u
+#define ASI_J713_PANEL_MAX_NITS 500u
+#define ASI_J713_PANEL_PEAK_NITS 500u
+#define ASI_J713_EDR_CEILING_X1000 1000u
+#define ASI_J713_PREFERRED_REFRESH_HZ 60u
+
+#define ASI_J715_PANEL_WIDTH 2880u
+#define ASI_J715_PANEL_HEIGHT 1864u
+#define ASI_J715_PANEL_STRIDE 11520u
+#define ASI_J715_PANEL_WIDTH_MM 327u
+#define ASI_J715_PANEL_HEIGHT_MM 211u
+#define ASI_J715_PANEL_MAX_NITS 500u
+#define ASI_J715_PANEL_PEAK_NITS 500u
+#define ASI_J715_EDR_CEILING_X1000 1000u
+#define ASI_J715_PREFERRED_REFRESH_HZ 60u
+
+#define ASI_J604_PANEL_WIDTH 3024u
+#define ASI_J604_PANEL_HEIGHT 1964u
+#define ASI_J604_PANEL_STRIDE 12096u
+#define ASI_J604_PANEL_WIDTH_MM 302u
+#define ASI_J604_PANEL_HEIGHT_MM 196u
+#define ASI_J604_PANEL_MAX_NITS 1000u
+#define ASI_J604_PANEL_PEAK_NITS 1600u
+#define ASI_J604_EDR_CEILING_X1000 16000u
+#define ASI_J604_PREFERRED_REFRESH_HZ 120u
+
+/* T6040 / T6041 (Apple M4 Pro / M4 Max: J614s, J616s, J614c, J616c) internal
+ * display windows (live 26.6.2 t6040-j616s.txt & t6041-j616c.txt ADTs, Linux
+ * t604x.dtsi). _CRS disp-0 is clamped to 0x2240000 by Mu AuraGenericGpuDevice
+ * to stay disjoint from disp-1 (0x402240000); D411 physical metadata carries
+ * the full ADT reg[0] span 0x4000000. */
+#define ASI_T604X_DISP_0_BASE UINT64_C(0x400000000)
+#define ASI_T604X_DISP_0_LENGTH UINT64_C(0x2240000)
+#define ASI_T604X_DISP_0_D411_LENGTH UINT64_C(0x4000000)
+#define ASI_T604X_DISP_1_BASE UINT64_C(0x402240000)
+#define ASI_T604X_DISP_1_LENGTH UINT64_C(0x10000)
+#define ASI_T604X_DISP0_DART_BASE UINT64_C(0x402300000)
+#define ASI_T604X_DISP0_DART_LENGTH UINT64_C(0xc000)
+#define ASI_T604X_DCP_DART_BASE UINT64_C(0x402340000)
+#define ASI_T604X_DCP_DART_LENGTH UINT64_C(0x20000)
+#define ASI_T604X_DISP_2_BASE UINT64_C(0x4023a8000)
+#define ASI_T604X_DISP_2_LENGTH UINT64_C(0x4000)
+#define ASI_T604X_DISP_3_BASE UINT64_C(0x402800000)
+#define ASI_T604X_DISP_3_LENGTH UINT64_C(0x800000)
+#define ASI_T604X_DISP_4_BASE UINT64_C(0x504800000)
+#define ASI_T604X_DISP_4_LENGTH UINT64_C(0xbc000)
+#define ASI_T604X_ASC_OFFSET UINT32_C(0x600000)
+#define ASI_T604X_MAILBOX_OFFSET UINT32_C(0x608000)
+#define ASI_T604X_SCANOUT_SID 0u
+#define ASI_T604X_PIODMA_SID 16u
+#define ASI_T604X_DCP_SID 23u
+#define ASI_T604X_DVA_BASE UINT64_C(0x10000000000)
+#define ASI_T604X_ARENA_BASE UINT64_C(0x10010000000)
+#define ASI_T604X_ARENA_LENGTH UINT64_C(0x10000000)
+#define ASI_T604X_BW_SCRATCH_BASE UINT64_C(0x504820000)
+#define ASI_T604X_CLOCK0_HZ UINT64_C(712000000)
+#define ASI_T604X_PRIMARY_SLOT 2u
+#define ASI_T604X_CURSOR_SLOT 3u
+
+#define ASI_J614_PANEL_WIDTH 3024u
+#define ASI_J614_PANEL_HEIGHT 1964u
+#define ASI_J614_PANEL_STRIDE 12096u
+#define ASI_J614_PANEL_WIDTH_MM 302u
+#define ASI_J614_PANEL_HEIGHT_MM 196u
+#define ASI_J614_PANEL_MAX_NITS 600u
+#define ASI_J614_PANEL_PEAK_NITS 1600u
+#define ASI_J614_EDR_CEILING_X1000 16000u
+#define ASI_J614_PREFERRED_REFRESH_HZ 120u
+
+#define ASI_J616_PANEL_WIDTH 3456u
+#define ASI_J616_PANEL_HEIGHT 2234u
+#define ASI_J616_PANEL_STRIDE 13824u
+#define ASI_J616S_PANEL_WIDTH_MM 345u
+#define ASI_J616C_PANEL_WIDTH_MM 346u
+#define ASI_J616_PANEL_HEIGHT_MM 223u
+#define ASI_J616_PANEL_MAX_NITS 600u
+#define ASI_J616_PANEL_PEAK_NITS 1600u
+#define ASI_J616_EDR_CEILING_X1000 16000u
+#define ASI_J616_PREFERRED_REFRESH_HZ 120u
 #define ASI_DIRECT_ROOT_SLOT_SPAN UINT64_C(0x2000000)
 #define ASI_DIRECT_ROOT_ENTRIES 2048u
 
@@ -350,8 +487,23 @@ extern const struct asi_dcp_board_config asi_dcp_board_j516c;
 extern const struct asi_dcp_board_config asi_dcp_board_j514s;
 extern const struct asi_dcp_board_config asi_dcp_board_j313;
 extern const struct asi_dcp_board_config asi_dcp_board_j804;
+extern const struct asi_dcp_board_config asi_dcp_board_j713;
+extern const struct asi_dcp_board_config asi_dcp_board_j715;
+extern const struct asi_dcp_board_config asi_dcp_board_j604;
+extern const struct asi_dcp_board_config asi_dcp_board_j614s;
+extern const struct asi_dcp_board_config asi_dcp_board_j616s;
+extern const struct asi_dcp_board_config asi_dcp_board_j614c;
+extern const struct asi_dcp_board_config asi_dcp_board_j616c;
+extern const struct asi_dcp_board_config asi_dcp_board_j516s;
+extern const struct asi_dcp_board_config asi_dcp_board_j514c;
+extern const struct asi_dcp_board_config asi_dcp_board_j514m;
+extern const struct asi_dcp_board_config asi_dcp_board_j516m;
+extern const struct asi_dcp_board_config asi_dcp_board_j704;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
+const struct asi_dcp_board_config *asi_dcp_board_lookup_by_target_type(
+    const char *target_type,
+    const struct asi_dcp_board_config *window_family);
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     const struct asi_direct_range *memory, size_t memory_count);
 const struct asi_dcp_board_config *asi_dcp_board_refine_from_fb_length(

@@ -1053,6 +1053,48 @@ static void test_pmgr_new_soc_layouts(void)
           "M5 sequence touches only APCIE_ST and ANS");
 
     {
+        const struct ntasi_ans_pmgr_soc_layout *t8132 =
+            ntasi_ans_pmgr_soc_for_asc_and_chip(NTASI_ANS_T8132_ASC_BASE,
+                                                0x8132u);
+        const struct ntasi_ans_pmgr_soc_layout *t8142_chip =
+            ntasi_ans_pmgr_soc_for_asc_and_chip(NTASI_ANS_T8142_ASC_BASE,
+                                                0x8142u);
+        const struct ntasi_ans_pmgr_soc_layout *t8132_crs;
+
+        check(t8132 != NULL && t8142_chip == t8142 && t8132 != t8142,
+              "chip ID disambiguates T8132 and T8142 sharing ASC base 0x481600000");
+        check(t8132->block_base == UINT64_C(0x380700000) &&
+                  t8132->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] == 0x538u &&
+                  t8132->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] == 0x540u &&
+                  t8132->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] == 0x548u &&
+                  t8132->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] ==
+                      NTASI_ANS_PMGR_POLICY_ABSENT,
+              "T8132 PMGR layout matches live ADT / t8132-pmgr.dtsi");
+        for (index = 0; index < NTASI_ANS_PMGR_DOMAIN_COUNT; ++index)
+            addresses[index] =
+                t8132->policy[index] == NTASI_ANS_PMGR_POLICY_ABSENT
+                    ? 0
+                    : t8132->block_base + t8132->offset[index];
+        check(ntasi_ans_pmgr_validate_layout(
+                  addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t8132, &failed) ==
+                  NTASI_ANS_PMGR_LAYOUT_OK,
+              "T8132 PMGR addresses validate");
+        t8132_crs = ntasi_ans_pmgr_soc_for_crs(
+            NTASI_ANS_T8132_ASC_BASE, addresses, NTASI_ANS_PMGR_DOMAIN_COUNT);
+        check(t8132_crs == t8132,
+              "CRS PMGR addresses disambiguate T8132 from T8142");
+        init_sequence_model(&model,
+                            NTASI_ANS_PMGR_ACTUAL_ACTIVE |
+                                NTASI_ANS_PMGR_TARGET_ACTIVE,
+                            -1);
+        check(ntasi_ans_pmgr_power_on_sequence(
+                  &sequence_ops, &sequence_seq_ops, t8132, &model, 4,
+                  &failed) == NTASI_ANS_PMGR_POWER_OK &&
+                  model.touch_count == 3,
+              "T8132 sequence touches APCIE_ST, ANS, and APCIE_SYS_ST");
+    }
+
+    {
         const struct ntasi_ans_pmgr_soc_layout *t8122 =
             ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T8122_ASC_BASE);
 

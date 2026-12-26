@@ -33,6 +33,23 @@ extern "C" {
 #define MESA_J804_FLAG_DART_MAPPED      (1U << 3)
 #define MESA_J804_FLAG_XART_FOUND       (1U << 4)
 #define MESA_J804_FLAG_XART_WRITE_OK    (1U << 5)
+#define MESA_J804_FLAG_XART_NATIVE_WINDOW (1U << 6)
+#define MESA_J804_FLAG_SENSOR_R3        (1U << 7)
+#define MESA_J804_FLAG_SPI_MODE2        (1U << 8)
+#define MESA_J804_FLAG_COLD_BOOT        (1U << 9)
+#define MESA_J804_FLAG_SEPOS13          (1U << 10)
+
+#define MESA_J804_SEPFW_DVA             0x1000000ULL
+
+/*
+ * Native xART write window (aura hv_sep_j804.c, struct j804_mesa_xart_window): published at
+ * this offset of the read-only handoff region when Windows' AppleNvme owns the SSD. The guest
+ * writes the .gl store itself through its disk stack, only inside this window; EL2 never
+ * writes the SSD and only keeps its copy coherent (WRITE_BLOCK after ARM_NATIVE_MAGIC).
+ */
+#define MESA_J804_XART_WINDOW_OFFSET    0xFC00U
+#define MESA_J804_XART_WINDOW_MAGIC     0x314E495754524158ULL /* "XARTWIN1" */
+#define MESA_J804_XART_WINDOW_VERSION   1U
 
 #define MESA_J804_HVC_CALL              0x4A38584152540000ULL /* "J8XART\0\0" */
 #define MESA_J804_HVC_ACK               0x4A3858414F4B0000ULL /* "J8XAOK\0\0" */
@@ -42,11 +59,13 @@ extern "C" {
 #define MESA_J804_HVC_OP_WRITE_BLOCK    2ULL
 #define MESA_J804_HVC_OP_ARM_WRITES     3ULL
 #define MESA_J804_HVC_ARM_MAGIC         0x57494E5841525431ULL /* "WINXART1" */
+#define MESA_J804_HVC_ARM_NATIVE_MAGIC  0x57494E5841525432ULL /* "WINXART2" */
 
 #define MESA_J804_HVC_INFO_DISCOVERED   (1ULL << 0)
 #define MESA_J804_HVC_INFO_WRITE_OK     (1ULL << 1)
 #define MESA_J804_HVC_INFO_WRITES_ARMED (1ULL << 2)
 #define MESA_J804_HVC_INFO_SHMEM_SENT   (1ULL << 3)
+#define MESA_J804_HVC_INFO_NATIVE_WINDOW (1ULL << 4)
 
 #define MESA_J804_EXPECTED_RES_COUNT    5U
 #define MESA_J804_MIN_ARENA_SIZE        0x400000ULL /* 4 MiB */
@@ -54,7 +73,9 @@ extern "C" {
 #define MESA_J804_DEFAULT_SPI_CLK_HZ    24000000U
 #define MESA_J804_SENSOR_SPI_HZ         8000000U
 #define MESA_J804_SENSOR_CS_NS          20U
+#define MESA_J804_SENSOR_ID_R3          0x3352U
 #define MESA_J804_SENSOR_ID_V3          0x3356U
+#define MESA_J804_BOARD_NAME_MAX        16U
 
 typedef struct mesa_j804_handoff {
     uint64_t magic;
@@ -87,12 +108,27 @@ typedef struct mesa_j804_handoff {
     uint32_t board_tag; /* 4 lowercase ASCII bytes from EL2 ADT target-type (e.g. "j815"), 0 = j804 */
 } mesa_j804_handoff_t;
 
+typedef struct mesa_j804_xart_window {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t block_size;     /* 4096: one xART block is one disk LBA */
+    uint64_t first_lba;      /* disk LBA of .gl block 0 */
+    uint32_t blocks;         /* 1536 */
+    uint32_t reserved0;
+    uint8_t  disk_guid[16];  /* GPT header DiskGUID of the SSD */
+    uint64_t disk_blocks;    /* namespace size in LBAs */
+    uint8_t  part_guid[16];  /* unique GUID of the iBoot System Container partition */
+    uint64_t part_first_lba; /* its GPT range; the window lies inside it */
+    uint64_t part_last_lba;
+} mesa_j804_xart_window_t;
+
 /* ------------------------------------------------------------------ */
 /* 4 MiB SEP DMA arena layout (16 KiB aligned slices)                  */
 /* ------------------------------------------------------------------ */
 
 #define MESA_J804_ARENA_SHMEM_OFF       0x000000U
-#define MESA_J804_ARENA_SHMEM_SIZE      0x040000U /* 256 KiB */
+#define MESA_J804_ARENA_SHMEM_SIZE      0x040000U /* 256 KiB (warm attach / CINP) */
+#define MESA_J804_ARENA_SHMEM_SIZE_SEPOS13 0x030000U /* 192 KiB (cold boot / CNIP) */
 
 #define MESA_J804_ARENA_XARM_IN_OFF     0x040000U
 #define MESA_J804_ARENA_XARM_IN_SIZE    0x008000U /* 32 KiB */
@@ -144,6 +180,14 @@ typedef struct mesa_j804_handoff {
 
 #define MESA_SEP_DISCOVER_DESCRIPTOR    0x00U
 #define MESA_SEP_DISCOVER_CONFIG        0x01U
+
+/* Cold-boot SEP endpoint (EP_BOOT 0xFF) & EP_SHMEM (0xFE) message types */
+#define MESA_SEP_BOOT_MSG_TZ0           0x05U
+#define MESA_SEP_BOOT_MSG_IMG4          0x06U
+#define MESA_SEP_SHMEM_MSG_SET          0x18U
+#define MESA_SEP_BOOT_MSG_TZ0_ACK1      0x69U
+#define MESA_SEP_BOOT_MSG_IMG4_ACK      0x6AU
+#define MESA_SEP_BOOT_MSG_TZ0_ACK2      0xD2U
 
 /* Post-office mailbox alias registers (Window 0) */
 #define MESA_J804_MBOX_RX_LO            0x00U
@@ -302,7 +346,9 @@ typedef struct mesa_j804_xarm_reply {
 #define MESA_SBIO_OP_SENSOR_NONCE       0x81U
 #define MESA_SBIO_OP_SENSOR_ROOT_KEY    0x86U
 
+#define MESA_SBIO_INIT_COMM_SEPOS13     1U
 #define MESA_SBIO_INIT_COMM_NONCE_V3    6U
+#define MESA_SBIO_CALIB_SOURCE_R3       3U
 #define MESA_SBIO_CALIB_SOURCE_V3       6U
 #define MESA_SBIO_SESSION_MODE_V3       1U
 #define MESA_SBIO_PATCH_SUBTYPE_V3      2U
@@ -367,6 +413,12 @@ typedef struct mesa_j804_identity_v1 {
 #define MESA_SKS_HEADER_WIRE            0x54U
 #define MESA_SKS_CLIENT_ID              0x57494E444F575331ULL /* "WINDOWS1" */
 #define MESA_SKS_DESIGNATE_VARIANT_V5   1U
+#define MESA_SKS_DESIGNATE_VARIANT_13   0U
+#define MESA_SKS_CREATE_VARIANT_13      2U
+#define MESA_SKS_CREATE_BAG_TYPE_13     0x400000U
+#define MESA_SKS_SET_ENV_LEN            (12U + 0x400U)
+#define MESA_SKS_SET_ENV_FALSE          4U
+#define MESA_SKS_CPX_ENC_MODE_DEFAULT   2U
 #define MESA_SKS_VERIFY_VARIANT         1U
 #define MESA_SKS_VERIFY_PASSWORD_FLAG   0x200ULL
 
@@ -377,7 +429,10 @@ typedef struct mesa_j804_identity_v1 {
 #define MESA_SKS_OP_UNLOAD_KEYBAG       0x05U
 #define MESA_SKS_OP_COPY_UUID           0x06U
 #define MESA_SKS_OP_DESIGNATE_KEYBAG    0x0DU
+#define MESA_SKS_OP_DEVICE_STATE_TRANS  0x18U
 #define MESA_SKS_OP_VERIFY_SECRET       0x21U
+#define MESA_SKS_OP_SET_ENV             0x2AU
+#define MESA_SKS_OP_GET_CAPABILITIES    0x4DU
 
 typedef struct mesa_j804_sks_reply {
     uint8_t  selector;
@@ -503,15 +558,38 @@ void     mesa_sha256_two(const uint8_t *a, size_t alen,
                          const uint8_t *b, size_t blen,
                          uint8_t out[32]);
 
-/* Handoff & warm-attach shmem */
+/* Handoff & shmem (warm-attach CINP / cold-boot CNIP) */
 int mesa_j804_validate_handoff(const mesa_j804_handoff_t *h, size_t region_size);
+/* The window is self-consistent and names exactly the handoff's .gl store. */
+int mesa_j804_validate_xart_window(const mesa_j804_xart_window_t *w, uint32_t gl_blocks);
+int mesa_j804_handoff_spi_mode2(uint32_t flags);
+int mesa_j804_handoff_shmem_cnip(uint32_t flags);
+size_t mesa_j804_handoff_shmem_size(uint32_t flags);
+uint32_t mesa_j804_handoff_default_xart_guard(uint32_t flags);
+void mesa_j804_format_board_tag(uint32_t board_tag, char out_name[5]);
+int mesa_j804_format_fw_filename(uint32_t board_tag, const char *kind,
+                                 char *out, size_t out_cap);
+int mesa_j804_format_fw_filename_for_board(const char *board_override,
+                                           uint32_t board_tag,
+                                           const char *kind,
+                                           char *out, size_t out_cap);
+int mesa_j804_parse_dsd_board(const uint8_t *args, size_t args_len,
+                              uint32_t arg_count,
+                              char *out, size_t out_cap);
 int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
                           const uint8_t *lpol, size_t lpol_len,
                           const uint8_t *ibot, size_t ibot_len);
+int mesa_j804_build_shmem_ex(uint8_t *buf, size_t capacity,
+                             const uint8_t *lpol, size_t lpol_len,
+                             const uint8_t *ibot, size_t ibot_len,
+                             int use_cnip);
 
 /* Mailbox codecs */
 mesa_j804_msg_fields_t mesa_j804_msg_decode(mesa_j804_msg_t msg);
 int mesa_j804_encode_shmem_reg(uint64_t dva, size_t size, mesa_j804_msg_t *out);
+mesa_j804_msg_t mesa_j804_encode_boot_tz0(void);
+int mesa_j804_encode_boot_img4(uint64_t sepfw_dva, mesa_j804_msg_t *out);
+int mesa_j804_encode_boot_set_shmem(uint64_t shmem_dva, mesa_j804_msg_t *out);
 mesa_j804_msg_t mesa_j804_encode_control(uint8_t tag, uint8_t ty,
                                          uint8_t param, uint32_t data);
 int mesa_j804_encode_ool_in_size(uint8_t tag, uint8_t ep, uint32_t len,

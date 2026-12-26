@@ -67,23 +67,52 @@ static VOID T8142SetfileFixup(_Inout_updates_bytes_(Len) uint8_t *Buf, _In_ ULON
 
 /*
  * IMX958 module tuning (setfile) from the user's own macOS installation (not
- * redistributed in source control). Search order prefers J815's 2226_02 tuning
- * before the 2224_01 fallback:
- *   1. C:\Windows\System32\drivers\aurora-firmware\apple\isp_2226_02XX.dat
- *   2. C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat
- *   3. C:\Windows\System32\drivers\apple\isp_2224_01XX.dat
- *   4. C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin
+ * redistributed in source control). Search order prefers the active board's
+ * native setfile (determined from live ADT target-type) before falling back:
+ *   - j813: isp_2224_01XX.dat -> isp_2226_02XX.dat
+ *   - j815: isp_2226_02XX.dat -> isp_2224_01XX.dat
+ *   - j704: isp_2226_01XX.dat -> isp_2226_02XX.dat -> isp_2224_01XX.dat
  *
  * Raw 2224 files (magic 0x22240106 BE) receive the idempotent clean-room H17
  * lens-shading stride fixup in-driver before CH_SET_FILE_LOAD; 2226 files are
  * already in H17 form and pass through unchanged.
  */
-static const PCWSTR g_T8142Imx958SetfilePaths[4] = {
+static const PCWSTR g_T8142J813SetfilePaths[5] = {
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2224_01XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2226_02XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2226_01XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\apple\\isp_2224_01XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\apple-isp-imx958-setfile.bin",
+};
+
+static const PCWSTR g_T8142J815SetfilePaths[5] = {
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2226_02XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2224_01XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2226_01XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\apple\\isp_2224_01XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\apple-isp-imx958-setfile.bin",
+};
+
+static const PCWSTR g_T8142J704SetfilePaths[5] = {
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2226_01XX.dat",
     L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2226_02XX.dat",
     L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2224_01XX.dat",
     L"\\SystemRoot\\System32\\drivers\\apple\\isp_2224_01XX.dat",
     L"\\SystemRoot\\System32\\drivers\\apple-isp-imx958-setfile.bin",
 };
+
+static BOOLEAN T8142TargetStartsWith(_In_z_ const char *Target, _In_z_ const char *Prefix)
+{
+    ULONG i = 0u;
+    if (Target == NULL || Prefix == NULL)
+        return FALSE;
+    while (Prefix[i] != '\0') {
+        if (Target[i] != Prefix[i])
+            return FALSE;
+        ++i;
+    }
+    return TRUE;
+}
 
 /*
  * Image circle of the J813/J815 ultra-wide lens, per mille of the binned input
@@ -1137,7 +1166,16 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
         Device->DataSurface.Virtual &&
         Device->DataSurface.Size >= NTASI_ISP_SETFILE_MIN_SIZE) {
         ULONG setfileSize = 0u;
-        st = AppleIspDirectReadSetfileFromDisk(Device, g_T8142Imx958SetfilePaths, RTL_NUMBER_OF(g_T8142Imx958SetfilePaths), T8142SetfileValidate, T8142SetfileFixup, &setfileSize);
+        const PCWSTR *setfilePaths = g_T8142J813SetfilePaths;
+        ULONG setfilePathCount = RTL_NUMBER_OF(g_T8142J813SetfilePaths);
+        if (T8142TargetStartsWith(Device->Direct.Adt.TargetType, "j704")) {
+            setfilePaths = g_T8142J704SetfilePaths;
+            setfilePathCount = RTL_NUMBER_OF(g_T8142J704SetfilePaths);
+        } else if (T8142TargetStartsWith(Device->Direct.Adt.TargetType, "j815")) {
+            setfilePaths = g_T8142J815SetfilePaths;
+            setfilePathCount = RTL_NUMBER_OF(g_T8142J815SetfilePaths);
+        }
+        st = AppleIspDirectReadSetfileFromDisk(Device, setfilePaths, setfilePathCount, T8142SetfileValidate, T8142SetfileFixup, &setfileSize);
         if (NT_SUCCESS(st) && setfileSize >= NTASI_ISP_SETFILE_MIN_SIZE) {
             /* Load the section chain, not the page padding after it (as Linux). */
             uint32_t chainEnd = ntasi_isp_setfile_chain_end(

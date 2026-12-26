@@ -145,4 +145,11 @@ HRESULT MesaBioReadIndex(HANDLE Device, mesa_bio_index_enum_rsp_t *Records);
 /* Map a core status to the WinBio HRESULT the framework expects to see. */
 HRESULT MesaBioStatusToHresult(int Status);
 
+/* Bring-up trace; a no-op unless built with -DMESA_ADAPTER_TRACE. */
+#ifdef MESA_ADAPTER_TRACE
+void MesaTrace(const char *What, HRESULT Hr);
+#else
+#define MesaTrace(What, Hr) ((void)0)
+#endif
+
 #endif /* APPLE_MESA_BIO_ADAPTER_H */

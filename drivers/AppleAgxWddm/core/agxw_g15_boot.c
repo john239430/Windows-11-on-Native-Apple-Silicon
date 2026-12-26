@@ -289,6 +289,7 @@ static const struct g15_iomap_desc *g15_chip_iomaps(uint32_t chip_id, size_t *ou
         *out_count = sizeof(g16g_iomaps) / sizeof(g16g_iomaps[0]);
         return g16g_iomaps;
     case 0x6031u:
+    case 0x6034u:
     default:
         *out_count = sizeof(g15_iomaps) / sizeof(g15_iomaps[0]);
         return g15_iomaps;
@@ -479,6 +480,7 @@ const struct agxw_g15_chip_spec *agxw_g15_chip_lookup(uint32_t chip_id)
     {
     case 0u:
     case 0x6031u:
+    case 0x6034u:
         return &g15_spec_t6031;
     case 0x8122u:
         return &g15_spec_t8122;

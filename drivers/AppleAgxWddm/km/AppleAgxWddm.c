@@ -843,6 +843,7 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
         adapterString = L"Apple M3 Pro G15S";
         chipType = L"Apple M3 Pro G15S";
     } else if (Adapter->Identity.chip_id == 0x6031u ||
+               Adapter->Identity.chip_id == 0x6034u ||
                Adapter->Identity.gpu_generation == 15u) {
         adapterString = L"Apple M3 Max G15C";
         chipType = L"Apple M3 Max G15C";
@@ -1766,16 +1767,38 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
          * (J813: 3rd IRQ GSIV 779 -> AIC 779; J516c: 2nd IRQ GSIV 993 -> AIC 1032)
          * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
         if (AgxwHasDcpInterrupt(adapter)) {
-            const struct asi_dcp_board_config *dcpBoard =
-                AgxwIsJ804UnifiedOwner(adapter)
-                    ? &asi_dcp_board_j804
-                    : (AgxwIsJ313UnifiedOwner(adapter)
-                           ? &asi_dcp_board_j313
-                           : (AgxwIsJ514sUnifiedOwner(adapter)
-                                  ? &asi_dcp_board_j514s
-                                  : (AgxwIsJ516cUnifiedOwner(adapter)
-                                         ? &asi_dcp_board_j516c
-                                         : &asi_dcp_board_j813)));
+            const struct asi_dcp_board_config *dcpBoard = &asi_dcp_board_j813;
+            if (adapter->HardwareProfile != NULL) {
+                switch (adapter->HardwareProfile->id) {
+                case AGXW_PROFILE_J804:
+                    dcpBoard = &asi_dcp_board_j804;
+                    break;
+                case AGXW_PROFILE_J313:
+                    dcpBoard = &asi_dcp_board_j313;
+                    break;
+                case AGXW_PROFILE_J514S:
+                    dcpBoard = &asi_dcp_board_j514s;
+                    break;
+                case AGXW_PROFILE_J516C:
+                    dcpBoard = &asi_dcp_board_j516c;
+                    break;
+                case AGXW_PROFILE_T8132:
+                    dcpBoard = &asi_dcp_board_j713;
+                    break;
+                case AGXW_PROFILE_T6040:
+                    dcpBoard = &asi_dcp_board_j614s;
+                    break;
+                case AGXW_PROFILE_T6041:
+                    dcpBoard = &asi_dcp_board_j614c;
+                    break;
+                case AGXW_PROFILE_J704:
+                    dcpBoard = &asi_dcp_board_j704;
+                    break;
+                default:
+                    dcpBoard = &asi_dcp_board_j813;
+                    break;
+                }
+            }
             status = AppleDisplayDirectIrqPrepareEx(
                 dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {

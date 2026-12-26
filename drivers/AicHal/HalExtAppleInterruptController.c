@@ -3906,6 +3906,42 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         return TRUE;
     }
+    if (ntasi_aic2_is_t6000_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC2_T6000_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC2_T6000_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = Context->Layout.nr_irq;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
+        return TRUE;
+    }
+    if (ntasi_aic2_is_t8112_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC2_T8112_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC2_T8112_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = Context->Layout.nr_irq;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T8112_CARRIER_MAX;
+        }
+        return TRUE;
+    }
     if (ntasi_aic3_is_t6031_msi_profile(
             (uint32_t)Context->Firmware.generation,
             Context->Firmware.chip_id,
@@ -3960,6 +3996,42 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         return TRUE;
     }
+    if (ntasi_aic3_is_t8132_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC3_T8132_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC3_T8132_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = Context->Layout.nr_irq;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
+        return TRUE;
+    }
+    if (ntasi_aic3_is_t6040_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC3_T6040_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC3_T6040_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = Context->Layout.nr_irq;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
+        return TRUE;
+    }
     if (ntasi_aic3_is_t8152_msi_profile(
             (uint32_t)Context->Firmware.generation,
             Context->Firmware.chip_id,
@@ -3972,6 +4044,24 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         if (NrIrqOut != NULL) {
             *NrIrqOut = NTASI_AIC3_T8152_NR_IRQ;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
+        return TRUE;
+    }
+    if (ntasi_aic3_is_t6050_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC3_T6050_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC3_T6050_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = NTASI_AIC3_T6050_NR_IRQ;
         }
         if (CarrierMaxOut != NULL) {
             *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
@@ -4093,15 +4183,28 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
     gNtasiMsiProfileExpectedNrIrq =
         Context->Firmware.chip_id == UINT32_C(0x8103)
             ? NTASI_AIC1_T8103_NR_IRQ
-            : (Context->Firmware.chip_id == UINT32_C(0x6031)
-                   ? NTASI_AIC3_T6031_NR_IRQ
-                   : (Context->Firmware.chip_id == UINT32_C(0x6030)
-                          ? NTASI_AIC3_T6030_NR_IRQ
-                          : (Context->Firmware.chip_id == UINT32_C(0x8122)
-                                 ? NTASI_AIC3_T8122_NR_IRQ
-                                 : (Context->Firmware.chip_id == UINT32_C(0x8152)
-                                        ? NTASI_AIC3_T8152_NR_IRQ
-                                        : NTASI_AIC2_T6020_NR_IRQ))));
+            : (Context->Firmware.chip_id == UINT32_C(0x8112)
+                   ? NTASI_AIC2_T8112_NR_IRQ
+                   : ((Context->Firmware.chip_id == UINT32_C(0x6000) ||
+                       Context->Firmware.chip_id == UINT32_C(0x6001))
+                          ? NTASI_AIC2_T6000_NR_IRQ
+                          : ((Context->Firmware.chip_id == UINT32_C(0x6031) ||
+                              Context->Firmware.chip_id == UINT32_C(0x6034))
+                                 ? NTASI_AIC3_T6031_NR_IRQ
+                                 : (Context->Firmware.chip_id == UINT32_C(0x6030)
+                                        ? NTASI_AIC3_T6030_NR_IRQ
+                                        : (Context->Firmware.chip_id == UINT32_C(0x8122)
+                                               ? NTASI_AIC3_T8122_NR_IRQ
+                                               : (Context->Firmware.chip_id == UINT32_C(0x8132)
+                                                      ? NTASI_AIC3_T8132_NR_IRQ
+                                                      : ((Context->Firmware.chip_id == UINT32_C(0x6040) ||
+                                                          Context->Firmware.chip_id == UINT32_C(0x6041))
+                                                             ? NTASI_AIC3_T6040_NR_IRQ
+                                                             : (Context->Firmware.chip_id == UINT32_C(0x8152)
+                                                                    ? NTASI_AIC3_T8152_NR_IRQ
+                                                                    : (Context->Firmware.chip_id == UINT32_C(0x6050)
+                                                                           ? NTASI_AIC3_T6050_NR_IRQ
+                                                                           : NTASI_AIC2_T6020_NR_IRQ)))))))));
     gNtasiMsiProfileGeneration = (ULONG)Context->Firmware.generation;
     gNtasiMsiProfileChipId = (ULONG)Context->Firmware.chip_id;
     gNtasiMsiProfileNrIrq = (ULONG)Context->Layout.nr_irq;
@@ -4118,12 +4221,21 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
         (((ULONG)Context->Firmware.generation == 1 &&
           Context->Firmware.chip_id == UINT32_C(0x8103)) ||
          ((ULONG)Context->Firmware.generation == 2 &&
-          Context->Firmware.chip_id == UINT32_C(0x6020)) ||
+          (Context->Firmware.chip_id == UINT32_C(0x6000) ||
+           Context->Firmware.chip_id == UINT32_C(0x6001) ||
+           Context->Firmware.chip_id == UINT32_C(0x6020) ||
+           Context->Firmware.chip_id == UINT32_C(0x6021) ||
+           Context->Firmware.chip_id == UINT32_C(0x8112))) ||
          ((ULONG)Context->Firmware.generation == 3 &&
           (Context->Firmware.chip_id == UINT32_C(0x6031) ||
+           Context->Firmware.chip_id == UINT32_C(0x6034) ||
            Context->Firmware.chip_id == UINT32_C(0x6030) ||
            Context->Firmware.chip_id == UINT32_C(0x8122) ||
-           Context->Firmware.chip_id == UINT32_C(0x8152))))) {
+           Context->Firmware.chip_id == UINT32_C(0x8132) ||
+           Context->Firmware.chip_id == UINT32_C(0x6040) ||
+           Context->Firmware.chip_id == UINT32_C(0x6041) ||
+           Context->Firmware.chip_id == UINT32_C(0x8152) ||
+           Context->Firmware.chip_id == UINT32_C(0x6050))))) {
         gNtasiMsiProfileMismatchCount += 1;
         NTASI_MARK(NTASI_STEP_MSI_PROFILE_MISS);
     }

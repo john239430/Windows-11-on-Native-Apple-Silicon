@@ -24,7 +24,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Biometric
 ClassGuid   = {53D29EF7-377C-4D14-864B-EB3A85769359}
 Provider    = %ProviderName%
-DriverVer   = 08/08/2026,0.1.0.0
+DriverVer   = 12/24/2026,0.1.20.6
 CatalogFile = AppleMesaBio.cat
 PnpLockdown = 1
 
@@ -85,15 +85,21 @@ ErrorControl  = 1
 ServiceBinary = %13%\AppleMesaBio.sys
 AddReg        = AppleMesaBio_Service_AddReg
 
-; Stage 1 safe default: strictly read-only xART (XartWrites = 0).
-; Set XartWrites = 1 only when guarded Stage 2 writes are explicitly desired.
+; Guarded xART writes are on by default: fingerprint enrolment and catacomb
+; persistence need them. When XartGuardLevel is absent (or 0xFFFFFFFF), the
+; driver selects the platform default: 1 on warm-attach M2-M6 boards (keeping
+; every record another OS created read-only) and 0 on M1 cold-boot SEP
+; (matching Aurora Linux profile.rs). XartWrites is the master switch (1 here,
+; never clobbered; 0 makes the store read-only), and XartReadOnly = 1 also
+; forces read-only. On a boot where Windows owns the SSD, writes go only to
+; the window aura publishes and are read back before aura's copy follows.
 [AppleMesaBio_Service_AddReg]
-HKR, Parameters, "XartWrites",     0x00010001, 0
-HKR, Parameters, "XartGuardLevel", 0x00010001, 1
+HKR, Parameters, "XartWrites",     0x00010003, 1
 
-; The "database" is the enclave; nothing is stored on disk. AutoCreate/AutoName
-; are 0 and InitialSize is 0 for exactly that reason — an advanced sensor owns
-; its own storage and WbioSrvc must not try to create a file for it.
+; The "database" is the enclave: templates never leave it. The driver keeps
+; its own enclave state under %SystemRoot%\ServiceState\AppleMesaBio (see
+; README.md). AutoCreate/AutoName are 0 and InitialSize is 0 because an
+; advanced sensor owns its own storage and WbioSrvc must not create a file.
 [AppleMesaBio_Database_AddReg]
 HKLM, %DatabaseKey%, "BiometricType",    0x00010001, 0x00000008
 HKLM, %DatabaseKey%, "Attributes",       0x00010001, 0x00000001

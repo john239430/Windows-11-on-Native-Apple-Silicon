@@ -15,7 +15,7 @@
 #define AURORA_DCP_AV_AUDIO_CALLBACK_NAME   L"\\Callback\\AuroraDcpAvAudioV1"
 #define AURORA_DCP_AV_AUDIO_MAGIC           UINT32_C(0x44504155) /* 'DPAU' */
 #define AURORA_DCP_EXT_VERSION              1u
-#define AURORA_DCP_EXT_MAX_PORTS            2u
+#define AURORA_DCP_EXT_MAX_PORTS            4u
 
 /* ---- AV Audio Bridge (\Callback\AuroraDcpAvAudioV1) ---- */
 
@@ -31,7 +31,7 @@ typedef struct _AURORA_DCP_AV_AUDIO_CALLBACK_MSG {
     uint32_t Magic;
     uint32_t Version;
     uint32_t Kind;          /* AURORA_DCP_AV_AUDIO_MSG_KIND */
-    uint32_t PortIndex;     /* 0 or 1 */
+    uint32_t PortIndex;     /* 0..3 */
     uint32_t Connected;     /* non-zero when plugged */
     uint32_t MaxChannels;   /* 2..8 */
     uint32_t RateMask;      /* CTA-861 rate mask */

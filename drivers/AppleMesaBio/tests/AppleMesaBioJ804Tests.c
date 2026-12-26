@@ -466,6 +466,28 @@ static void test_xart_stage1_readonly_and_stage2_guard(void)
         CHECK(disk.arm_calls == 0U && disk.write_calls == 0U);
     }
 
+    /* Guard level 0 (M1 cold-boot SEP): read-only still refuses, writable allows pre-existing */
+    disk.writes_armed = 0;
+    disk.arm_calls    = 0U;
+    disk.write_calls  = 0U;
+    CHECK(mesa_xart_store_open(store, &io, MESA_XART_STORE_BLOCKS, 0, 0U,
+                               win_os_uuid) == MESA_BIO_OK);
+    {
+        mesa_xart_key_t mk = { 4U, { 0 } };
+        memcpy(mk.uuid, macos_uuid, 16U);
+        CHECK(mesa_xart_store_write(store, &mk, win_sess_val, sizeof(win_sess_val)) != MESA_BIO_OK);
+        CHECK(disk.arm_calls == 0U && disk.write_calls == 0U);
+    }
+    CHECK(mesa_xart_store_open(store, &io, MESA_XART_STORE_BLOCKS, 1, 0U,
+                               win_os_uuid) == MESA_BIO_OK);
+    CHECK(store->guard.level == 0U);
+    {
+        mesa_xart_key_t mk = { 4U, { 0 } };
+        memcpy(mk.uuid, macos_uuid, 16U);
+        CHECK(mesa_xart_store_write(store, &mk, win_sess_val, sizeof(win_sess_val)) == MESA_BIO_OK);
+        CHECK(disk.arm_calls == 1U && disk.write_calls == MESA_XART_SLOT_BLOCKS + 1U);
+    }
+
     free(disk.image);
     free(store);
 }
@@ -657,9 +679,288 @@ static void test_sbio_sks_scrd_and_sensor(void)
     }
 }
 
+static void test_xart_window_bounds(void)
+{
+    mesa_j804_xart_window_t w;
+
+    memset(&w, 0, sizeof(w));
+    w.magic         = MESA_J804_XART_WINDOW_MAGIC;
+    w.version       = MESA_J804_XART_WINDOW_VERSION;
+    w.block_size    = 4096U;
+    w.blocks        = MESA_J804_EXPECTED_XART_BLOCKS; /* 1536 */
+    w.part_first_lba = 6ULL;
+    w.first_lba     = 6ULL;
+    w.part_last_lba = 6ULL + (uint64_t)(MESA_J804_EXPECTED_XART_BLOCKS - 1U); /* 1541 (exact end) */
+    w.disk_blocks   = w.part_last_lba + 1ULL;
+    memset(w.disk_guid, 0x11, sizeof(w.disk_guid));
+    memset(w.part_guid, 0x22, sizeof(w.part_guid));
+
+    /* Exact fit at end of partition is accepted */
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) == MESA_BIO_OK);
+
+    /* One block short of exact end is rejected */
+    w.part_last_lba = 6ULL + (uint64_t)(MESA_J804_EXPECTED_XART_BLOCKS - 2U);
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    /* Undersized partition (part_last_lba < 1535) must not wrap unsigned subtraction */
+    w.part_first_lba = 6ULL;
+    w.first_lba      = 6ULL;
+    w.part_last_lba  = 100ULL;
+    w.disk_blocks    = 1000ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    /* LBA < 2 (protective MBR / GPT header) is rejected */
+    w.part_first_lba = 1ULL;
+    w.first_lba      = 1ULL;
+    w.part_last_lba  = 2000ULL;
+    w.disk_blocks    = 3000ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+    w.part_first_lba = 0ULL;
+    w.first_lba      = 0ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    /* first_lba past part_last_lba and part_last_lba >= disk_blocks are rejected */
+    w.part_first_lba = 6ULL;
+    w.part_last_lba  = 2000ULL;
+    w.first_lba      = 2001ULL;
+    w.disk_blocks    = 3000ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    w.first_lba      = 6ULL;
+    w.disk_blocks    = w.part_last_lba;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+}
+
+static void test_universal_m1_m6_flags_and_board_tag(void)
+{
+    uint8_t shmem_13[MESA_J804_ARENA_SHMEM_SIZE_SEPOS13];
+    uint8_t lpol[128];
+    uint8_t ibot[256];
+    uint8_t big_lpol[0x14000U];
+    uint8_t big_ibot[0x14000U];
+    mesa_j804_msg_t msg;
+    mesa_j804_msg_fields_t f;
+    char board[5];
+    char fname[64];
+
+    /* 1. FLAG_SPI_MODE2 matrix: V3=Mode2, R3=Mode1, R3+SPI_MODE2=Mode2 */
+    CHECK(mesa_j804_handoff_spi_mode2(0U) == 1);
+    CHECK(mesa_j804_handoff_spi_mode2(MESA_J804_FLAG_SPI_MODE2) == 1);
+    CHECK(mesa_j804_handoff_spi_mode2(MESA_J804_FLAG_SENSOR_R3) == 0);
+    CHECK(mesa_j804_handoff_spi_mode2(MESA_J804_FLAG_SENSOR_R3 | MESA_J804_FLAG_SPI_MODE2) == 1);
+    CHECK(mesa_j804_handoff_spi_mode2(MESA_J804_FLAG_SENSOR_R3 | MESA_J804_FLAG_COLD_BOOT |
+                                      MESA_J804_FLAG_SEPOS13) == 0); /* T8103 J313 */
+    CHECK(mesa_j804_handoff_spi_mode2(MESA_J804_FLAG_SENSOR_R3 | MESA_J804_FLAG_SPI_MODE2 |
+                                      MESA_J804_FLAG_COLD_BOOT | MESA_J804_FLAG_SEPOS13) == 1); /* T6000/J293 */
+
+    /* 2. FLAG_COLD_BOOT & FLAG_SEPOS13 shmem geometry & xart_guard defaults */
+    {
+        uint32_t m1_flags = MESA_J804_FLAG_SENSOR_R3 | MESA_J804_FLAG_COLD_BOOT |
+                            MESA_J804_FLAG_SEPOS13;
+        uint32_t t6020_sepos13_flags = MESA_J804_FLAG_SENSOR_R3 | MESA_J804_FLAG_SPI_MODE2 |
+                                       MESA_J804_FLAG_SEPOS13;
+        uint32_t v5_flags = MESA_J804_FLAG_SENSOR_R3;
+
+        CHECK(mesa_j804_handoff_shmem_cnip(m1_flags) == 1);
+        CHECK(mesa_j804_handoff_shmem_size(m1_flags) == 0x30000U);
+        CHECK(mesa_j804_handoff_default_xart_guard(m1_flags) == 0U);
+
+        /* Pre-26.3 M2 Pro/Max warm-attach Sepos13 keeps CINP / 0x40000 / guard 1 (Linux profile.rs) */
+        CHECK(mesa_j804_handoff_shmem_cnip(t6020_sepos13_flags) == 0);
+        CHECK(mesa_j804_handoff_shmem_size(t6020_sepos13_flags) == 0x40000U);
+        CHECK(mesa_j804_handoff_default_xart_guard(t6020_sepos13_flags) == 1U);
+
+        CHECK(mesa_j804_handoff_shmem_cnip(v5_flags) == 0);
+        CHECK(mesa_j804_handoff_shmem_size(v5_flags) == 0x40000U);
+        CHECK(mesa_j804_handoff_default_xart_guard(v5_flags) == 1U);
+    }
+
+    /* 3. Sepos13 CNIP shmem builder & 0x30000 capacity bound */
+    memset(lpol, 0xC1, sizeof(lpol));
+    memset(ibot, 0xD2, sizeof(ibot));
+    CHECK(mesa_j804_build_shmem_ex(shmem_13, sizeof(shmem_13), lpol, sizeof(lpol),
+                                   ibot, sizeof(ibot), 1) == MESA_BIO_OK);
+    CHECK(memcmp(shmem_13 + 0U, "CNIP", 4U) == 0);
+    CHECK(mesa_le32_read(shmem_13 + 4U) == 0x8000U);
+    CHECK(mesa_le64_read(shmem_13 + 8U) == 0x4000ULL);
+    CHECK(memcmp(shmem_13 + 16U, "OPLA", 4U) == 0);
+    CHECK(mesa_le32_read(shmem_13 + 20U) == 0x4000U);
+    CHECK(mesa_le64_read(shmem_13 + 24U) == 0xC000ULL);
+    CHECK(memcmp(shmem_13 + 32U, "IPIS", 4U) == 0);
+    CHECK(mesa_le32_read(shmem_13 + 36U) == 0x4000U);
+    CHECK(mesa_le64_read(shmem_13 + 40U) == 0x10000ULL);
+    CHECK(memcmp(shmem_13 + 48U, "llun", 4U) == 0);
+    CHECK(mesa_le32_read(shmem_13 + 0x4000U) == 1U);
+    CHECK(shmem_13[0x4004U] == 0U);
+    CHECK(mesa_le32_read(shmem_13 + 0xC000U) == sizeof(lpol));
+    CHECK(memcmp(shmem_13 + 0xC004U, lpol, sizeof(lpol)) == 0);
+    CHECK(mesa_le32_read(shmem_13 + 0x10000U) == sizeof(ibot));
+    CHECK(memcmp(shmem_13 + 0x10004U, ibot, sizeof(ibot)) == 0);
+
+    /* Reject manifests that overflow 0x30000 (0xC000 + 0x18000 + 0x18000 = 0x3C000 > 0x30000) */
+    memset(big_lpol, 0x55, sizeof(big_lpol));
+    memset(big_ibot, 0x66, sizeof(big_ibot));
+    CHECK(mesa_j804_build_shmem_ex(shmem_13, sizeof(shmem_13),
+                                   big_lpol, sizeof(big_lpol),
+                                   big_ibot, sizeof(big_ibot), 1) == MESA_BIO_ENOSPC);
+
+    /* 4. Cold-boot SEP mailbox messages (Linux proto.rs / sep.rs) */
+    msg = mesa_j804_encode_boot_tz0();
+    CHECK(msg.msg0 == 0x00000000000500FFULL && msg.msg1 == 0ULL);
+
+    CHECK(mesa_j804_encode_boot_img4(MESA_J804_SEPFW_DVA, &msg) == MESA_BIO_OK);
+    CHECK(msg.msg0 == 0x00001000000600FFULL && msg.msg1 == 0ULL);
+    CHECK(mesa_j804_encode_boot_img4(0ULL, &msg) != MESA_BIO_OK);
+    CHECK(mesa_j804_encode_boot_img4(MESA_J804_SEPFW_DVA + 1ULL, &msg) != MESA_BIO_OK);
+
+    CHECK(mesa_j804_encode_boot_set_shmem(0x10000004000ULL, &msg) == MESA_BIO_OK);
+    f = mesa_j804_msg_decode(msg);
+    CHECK(f.ep == MESA_SEP_EP_SHMEM && f.ty == MESA_SEP_SHMEM_MSG_SET &&
+          f.data_lo == 0x10000004U && msg.msg1 == 0ULL);
+    CHECK(mesa_j804_encode_boot_set_shmem(0ULL, &msg) != MESA_BIO_OK);
+    CHECK(mesa_j804_encode_boot_set_shmem(0x10000004800ULL, &msg) != MESA_BIO_OK);
+
+    /* 5. SKS IPC header V2 (negotiated via GET_CAPABILITIES on Sepos13) */
+    {
+        uint8_t body[16];
+        size_t bpos = 0U;
+        uint8_t img_v1[128], img_v2[128];
+        size_t len_v1 = 0U, len_v2 = 0U;
+        const uint8_t *parsed = NULL;
+        size_t parsed_len = 0U;
+
+        CHECK(mesa_j804_sks_body_put_u32(body, sizeof(body), &bpos, 0U) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_u64(body, sizeof(body), &bpos, 1ULL) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_blob(body, sizeof(body), &bpos, NULL, 0U) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_build_request(1U, 42ULL, body, bpos, img_v1, sizeof(img_v1), &len_v1) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_build_request(2U, 42ULL, body, bpos, img_v2, sizeof(img_v2), &len_v2) == MESA_BIO_OK);
+        CHECK(len_v1 == len_v2 && len_v2 == MESA_SKS_HEADER_WIRE + bpos);
+        CHECK(mesa_le32_read(img_v2 + 4U + 0x10U) == 2U);
+        CHECK(memcmp(img_v1 + 4U, img_v2 + 4U, 16U) != 0);
+        CHECK(mesa_j804_sks_parse_response(img_v2, len_v2, &parsed, &parsed_len) == MESA_BIO_OK);
+        CHECK(parsed_len == bpos && memcmp(parsed, body, bpos) == 0);
+    }
+
+    /* 6. xART guard level 0 (M1 cold-boot SEP) allows pre-existing session rewrites when writable */
+    {
+        mesa_xart_key_t k = { 4U, { 0xAA } };
+        CHECK(mesa_xart_guard_decide(0U, &k, 1, 0) == MESA_XART_VERDICT_ALLOW);
+        CHECK(mesa_xart_guard_decide(1U, &k, 1, 0) == MESA_XART_VERDICT_REFUSE);
+    }
+
+    /* 7. board_tag "j516" (0x3631356A) -> mesacal-j516.bin (+ fallback for 0 / bad tags) */
+    mesa_j804_format_board_tag(0x3631356AU, board);
+    CHECK(strcmp(board, "j516") == 0);
+    CHECK(mesa_j804_format_fw_filename(0x3631356AU, "mesacal", fname, sizeof(fname)) == MESA_BIO_OK);
+    CHECK(strcmp(fname, "mesacal-j516.bin") == 0);
+    CHECK(mesa_j804_format_fw_filename(0x3631356AU, "msrk", fname, sizeof(fname)) == MESA_BIO_OK);
+    CHECK(strcmp(fname, "msrk-j516.bin") == 0);
+
+    CHECK(mesa_j804_format_fw_filename(0U, "mesacal", fname, sizeof(fname)) == MESA_BIO_OK);
+    CHECK(strcmp(fname, "mesacal-j804.bin") == 0);
+    CHECK(mesa_j804_format_fw_filename(0x2F2E2E2FU, "mesacal", fname, sizeof(fname)) == MESA_BIO_OK);
+    CHECK(strcmp(fname, "mesacal-j804.bin") == 0);
+    CHECK(mesa_j804_format_fw_filename(0x3631354AU, "mesacal", fname, sizeof(fname)) == MESA_BIO_OK);
+    CHECK(strcmp(fname, "mesacal-j804.bin") == 0);
+
+    /* 8. ACPI _DSD "ntasp,board" parsing & 5-char board filename priority (e.g. j516c -> mesacal-j516c.bin) */
+    {
+        static const uint8_t kDsdUuid[16] = {
+            0x14U, 0xD8U, 0xFFU, 0xDAU, 0xBAU, 0x6EU, 0x8CU, 0x4DU,
+            0x8AU, 0x91U, 0xBCU, 0x9BU, 0xBFU, 0x4AU, 0xA3U, 0x01U
+        };
+        uint8_t dsd_buf[512];
+        size_t pos = 0U;
+        char dsd_board[MESA_J804_BOARD_NAME_MAX + 1U];
+
+        /* Helper lambda via local block: append ACPI_METHOD_ARGUMENT */
+        #define APPEND_ARG(buf_, pos_, type_, data_, len_) do {                  \
+            size_t dl_ = (size_t)(len_);                                         \
+            size_t pl_ = (dl_ < 4U) ? 4U : dl_;                                  \
+            mesa_le16_write((buf_) + (pos_), (uint16_t)(type_));                 \
+            mesa_le16_write((buf_) + (pos_) + 2U, (uint16_t)dl_);                \
+            memset((buf_) + (pos_) + 4U, 0, pl_);                                \
+            if (dl_ > 0U) memcpy((buf_) + (pos_) + 4U, (data_), dl_);            \
+            (pos_) += 4U + pl_;                                                  \
+        } while (0)
+
+        /* Build valid _DSD: { UUID, Package { { "ntasp,soc", "t6031" }, { "ntasp,board", "J516c" } } } */
+        {
+            uint8_t pair1[64], pair2[64], inner[160];
+            size_t p1 = 0U, p2 = 0U, in = 0U;
+
+            APPEND_ARG(pair1, p1, 1U, "ntasp,soc", 10U);
+            APPEND_ARG(pair1, p1, 1U, "t6031", 6U);
+            APPEND_ARG(pair2, p2, 1U, "ntasp,board", 12U);
+            APPEND_ARG(pair2, p2, 1U, "J516c", 6U);
+            APPEND_ARG(inner, in, 3U, pair1, p1);
+            APPEND_ARG(inner, in, 3U, pair2, p2);
+            pos = 0U;
+            APPEND_ARG(dsd_buf, pos, 2U, kDsdUuid, 16U);
+            APPEND_ARG(dsd_buf, pos, 3U, inner, in);
+
+            CHECK(mesa_j804_parse_dsd_board(dsd_buf, pos, 2U, dsd_board, sizeof(dsd_board)) == MESA_BIO_OK);
+            CHECK(strcmp(dsd_board, "j516c") == 0);
+
+            /* Full 5-char board name takes priority over 4-char board_tag "j516" */
+            CHECK(mesa_j804_format_fw_filename_for_board(dsd_board, 0x3631356AU, "mesacal",
+                                                         fname, sizeof(fname)) == MESA_BIO_OK);
+            CHECK(strcmp(fname, "mesacal-j516c.bin") == 0);
+            CHECK(mesa_j804_format_fw_filename_for_board(dsd_board, 0x3631356AU, "msrk",
+                                                         fname, sizeof(fname)) == MESA_BIO_OK);
+            CHECK(strcmp(fname, "msrk-j516c.bin") == 0);
+
+            /* Empty/NULL _DSD override falls back to 4-char board_tag */
+            CHECK(mesa_j804_format_fw_filename_for_board(NULL, 0x3631356AU, "mesacal",
+                                                         fname, sizeof(fname)) == MESA_BIO_OK);
+            CHECK(strcmp(fname, "mesacal-j516.bin") == 0);
+            CHECK(mesa_j804_format_fw_filename_for_board("", 0x3631356AU, "mesacal",
+                                                         fname, sizeof(fname)) == MESA_BIO_OK);
+            CHECK(strcmp(fname, "mesacal-j516.bin") == 0);
+
+            /* Truncated buffer fails closed */
+            CHECK(mesa_j804_parse_dsd_board(dsd_buf, pos - 1U, 2U, dsd_board, sizeof(dsd_board)) == MESA_BIO_EINVAL);
+        }
+
+        /* Path traversal in _DSD "ntasp,board" is rejected */
+        {
+            uint8_t pair[64], inner[96];
+            size_t p1 = 0U, in = 0U;
+
+            APPEND_ARG(pair, p1, 1U, "ntasp,board", 12U);
+            APPEND_ARG(pair, p1, 1U, "../j516c", 9U);
+            APPEND_ARG(inner, in, 3U, pair, p1);
+            pos = 0U;
+            APPEND_ARG(dsd_buf, pos, 2U, kDsdUuid, 16U);
+            APPEND_ARG(dsd_buf, pos, 3U, inner, in);
+            CHECK(mesa_j804_parse_dsd_board(dsd_buf, pos, 2U, dsd_board, sizeof(dsd_board)) == MESA_BIO_EINVAL);
+            CHECK(mesa_j804_format_fw_filename_for_board("../j516c", 0x3631356AU, "mesacal",
+                                                         fname, sizeof(fname)) == MESA_BIO_EINVAL);
+        }
+
+        /* Missing "ntasp,board" returns ENOENT (so caller falls back to board_tag) */
+        {
+            uint8_t pair[64], inner[96];
+            size_t p1 = 0U, in = 0U;
+
+            APPEND_ARG(pair, p1, 1U, "ntasp,soc", 10U);
+            APPEND_ARG(pair, p1, 1U, "t6031", 6U);
+            APPEND_ARG(inner, in, 3U, pair, p1);
+            pos = 0U;
+            APPEND_ARG(dsd_buf, pos, 2U, kDsdUuid, 16U);
+            APPEND_ARG(dsd_buf, pos, 3U, inner, in);
+            CHECK(mesa_j804_parse_dsd_board(dsd_buf, pos, 2U, dsd_board, sizeof(dsd_board)) == MESA_BIO_ENOENT);
+        }
+
+        #undef APPEND_ARG
+    }
+}
+
 int main(void)
 {
     test_handoff_and_shmem();
+    test_xart_window_bounds();
+    test_universal_m1_m6_flags_and_board_tag();
     test_checksums_and_sha256();
     test_xart_stage1_readonly_and_stage2_guard();
     test_sbio_sks_scrd_and_sensor();

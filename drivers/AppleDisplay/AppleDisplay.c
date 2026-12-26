@@ -519,7 +519,7 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
         !asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
                                      Info->Pitch)
 #if APPLE_DISPLAY_DIRECT_SESSION
-        /* J813 / J815 / J516c / J313 gate 6: board native framebuffer. */
+        /* Direct DCP owner: board native framebuffer. */
         && !(AppleDisplayDirectOwnerActive() &&
              (asi_disp_fb_is_j813_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
@@ -528,7 +528,11 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
               asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
                                           Info->Pitch) ||
               asi_disp_fb_is_j313_native(Info->Width, Info->Height,
-                                         Info->Pitch)))
+                                         Info->Pitch) ||
+              (AppleDisplayDirectOwnerBoard() != NULL &&
+               Info->Width == AppleDisplayDirectOwnerBoard()->panel_width &&
+               Info->Height == AppleDisplayDirectOwnerBoard()->panel_height &&
+               Info->Pitch == AppleDisplayDirectOwnerBoard()->panel_stride)))
 #endif
     ) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -2508,20 +2512,19 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
 
     /* The firmware EDID remains byte-exact at 60 Hz.  WDDM publishes the
      * driver-origin 120 Hz mode only after IOMFB first_client_open succeeds
-     * (J414s Rtkit) or after the J516c DCP 27.2 ProMotion owner switched the
+     * (J414s Rtkit) or after a ProMotion-capable direct DCP owner switched the
      * panel to 120 Hz via A500/A463. */
     {
-        BOOLEAN J516cOwner = FALSE;
+        BOOLEAN DirectProMotionOwner = FALSE;
 #if APPLE_DISPLAY_DIRECT_SESSION
         const struct asi_dcp_board_config *OwnerBoardPre =
             AppleDisplayDirectOwnerBoard();
         if (OwnerBoardPre != NULL &&
-            (OwnerBoardPre->board_id == ASI_DCP_BOARD_J516C ||
-             OwnerBoardPre->board_id == ASI_DCP_BOARD_J514S)) {
-            J516cOwner = TRUE;
+            OwnerBoardPre->preferred_refresh_hz >= 120u) {
+            DirectProMotionOwner = TRUE;
         }
 #endif
-        if (J516cOwner) {
+        if (DirectProMotionOwner) {
 #if APPLE_DISPLAY_DIRECT_SESSION
             RefreshHz = Fixed120Enabled ? AppleDisplayDirectOwnerRefreshHz() : 60u;
 #else
@@ -2566,12 +2569,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         const struct asi_dcp_board_config *OwnerBoard =
             AppleDisplayDirectOwnerBoard();
         if (OwnerBoard != NULL &&
-            (OwnerBoard->board_id == ASI_DCP_BOARD_J516C ||
-             OwnerBoard->board_id == ASI_DCP_BOARD_J514S)) {
-            PanelWidthMm = OwnerBoard->panel_width_mm;
-            PanelHeightMm = OwnerBoard->panel_height_mm;
-        } else if (OwnerBoard != NULL &&
-                   OwnerBoard->board_id == ASI_DCP_BOARD_J313) {
+            OwnerBoard->panel_width_mm != 0u &&
+            OwnerBoard->panel_height_mm != 0u) {
             PanelWidthMm = OwnerBoard->panel_width_mm;
             PanelHeightMm = OwnerBoard->panel_height_mm;
         } else if (asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
@@ -2586,10 +2585,9 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             PanelHeightMm = ASI_DISP_J313_HEIGHT_MM;
         }
         /* Preserve APPLE_DISPLAY_DEVICE / AGXW_ADAPTER crash-snapshot layout by
-         * keeping the J516c/J514s 256-byte HDR/P3 EDID alongside the 128-byte base. */
+         * keeping the 256-byte HDR/P3 EDID alongside the 128-byte base on all
+         * XDR mini-LED panels (panel_peak_nits > panel_max_nits). */
         if (OwnerBoard != NULL &&
-            (OwnerBoard->board_id == ASI_DCP_BOARD_J516C ||
-             OwnerBoard->board_id == ASI_DCP_BOARD_J514S) &&
             OwnerBoard->panel_peak_nits > OwnerBoard->panel_max_nits) {
             EdidRc = asi_disp_edid_build_hdr_p3(
                 Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
@@ -2623,57 +2621,96 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                        ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE
                        : Status;
         }
-        if (
+        {
+            int TimingRc;
 #if APPLE_DISPLAY_DIRECT_SESSION
-            /* J813 / J815 / J516c / J514s / J313 gate 6: the raster of its own geometry. */
-            ((OwnerBoard != NULL &&
-              OwnerBoard->board_id == ASI_DCP_BOARD_J516C)
-                 ? asi_disp_timing_j516c_fixed(RefreshHz, &Device->NativeTiming)
-                 : (OwnerBoard != NULL &&
-                    OwnerBoard->board_id == ASI_DCP_BOARD_J514S)
-                       ? asi_disp_timing_j414s_fixed(RefreshHz,
-                                                     &Device->NativeTiming)
-                 : ((OwnerBoard != NULL &&
-                     OwnerBoard->board_id == ASI_DCP_BOARD_J313) ||
-                    (AppleDisplayDirectOwnerActive() &&
-                     asi_disp_fb_is_j313_native(Device->PostDisplayInfo.Width,
-                                                Device->PostDisplayInfo.Height,
-                                                Device->PostDisplayInfo.Pitch)))
-                       ? asi_disp_timing_j313_fixed(RefreshHz,
-                                                    &Device->NativeTiming)
-                 : (AppleDisplayDirectOwnerActive() &&
-                    asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
-                                               Device->PostDisplayInfo.Height,
-                                               Device->PostDisplayInfo.Pitch))
-                       ? asi_disp_timing_j815_fixed(RefreshHz,
-                                                    &Device->NativeTiming)
-                 : AppleDisplayDirectOwnerActive()
-                       ? asi_disp_timing_j813_fixed(RefreshHz,
-                                                    &Device->NativeTiming)
-                 : Panel16
-                       ? asi_disp_timing_j516c_fixed(RefreshHz,
-                                                     &Device->NativeTiming)
-                       : asi_disp_timing_j414s_fixed(RefreshHz,
-                                                     &Device->NativeTiming)) !=
-                ASI_DISP_OK ||
+            /* Select native raster timing from the active board's geometry
+             * (or framebuffer geometry if no OwnerBoard is registered), so all
+             * 13"/14"/15"/16" siblings receive their exact native timing. */
+            if (OwnerBoard != NULL) {
+                if (OwnerBoard->panel_width == 3456u &&
+                    OwnerBoard->panel_height == 2234u) {
+                    TimingRc = asi_disp_timing_j516c_fixed(
+                        RefreshHz, &Device->NativeTiming);
+                } else if (OwnerBoard->panel_width == 3024u &&
+                           OwnerBoard->panel_height == 1964u) {
+                    TimingRc = asi_disp_timing_j414s_fixed(
+                        RefreshHz, &Device->NativeTiming);
+                } else if (OwnerBoard->panel_width == 2880u &&
+                           OwnerBoard->panel_height == 1864u) {
+                    TimingRc = asi_disp_timing_j815_fixed(
+                        RefreshHz, &Device->NativeTiming);
+                } else if (OwnerBoard->panel_width == 2560u &&
+                           OwnerBoard->panel_height == 1600u) {
+                    TimingRc = asi_disp_timing_j313_fixed(
+                        RefreshHz, &Device->NativeTiming);
+                } else if (OwnerBoard->panel_width == 2560u &&
+                           OwnerBoard->panel_height == 1664u) {
+                    TimingRc = asi_disp_timing_j813_fixed(
+                        RefreshHz, &Device->NativeTiming);
+                } else {
+                    TimingRc = asi_disp_timing_mu_rb(
+                        OwnerBoard->panel_width, OwnerBoard->panel_height,
+                        RefreshHz, &Device->NativeTiming);
+                }
+            } else if (AppleDisplayDirectOwnerActive() &&
+                       asi_disp_fb_is_j516c_native(
+                           Device->PostDisplayInfo.Width,
+                           Device->PostDisplayInfo.Height,
+                           Device->PostDisplayInfo.Pitch)) {
+                TimingRc = asi_disp_timing_j516c_fixed(
+                    RefreshHz, &Device->NativeTiming);
+            } else if (AppleDisplayDirectOwnerActive() &&
+                       asi_disp_fb_is_j414s_native(
+                           Device->PostDisplayInfo.Width,
+                           Device->PostDisplayInfo.Height,
+                           Device->PostDisplayInfo.Pitch)) {
+                TimingRc = asi_disp_timing_j414s_fixed(
+                    RefreshHz, &Device->NativeTiming);
+            } else if (AppleDisplayDirectOwnerActive() &&
+                       asi_disp_fb_is_j313_native(
+                           Device->PostDisplayInfo.Width,
+                           Device->PostDisplayInfo.Height,
+                           Device->PostDisplayInfo.Pitch)) {
+                TimingRc = asi_disp_timing_j313_fixed(
+                    RefreshHz, &Device->NativeTiming);
+            } else if (AppleDisplayDirectOwnerActive() &&
+                       asi_disp_fb_is_j815_native(
+                           Device->PostDisplayInfo.Width,
+                           Device->PostDisplayInfo.Height,
+                           Device->PostDisplayInfo.Pitch)) {
+                TimingRc = asi_disp_timing_j815_fixed(
+                    RefreshHz, &Device->NativeTiming);
+            } else if (AppleDisplayDirectOwnerActive()) {
+                TimingRc = asi_disp_timing_j813_fixed(
+                    RefreshHz, &Device->NativeTiming);
+            } else {
+                TimingRc = Panel16
+                               ? asi_disp_timing_j516c_fixed(
+                                     RefreshHz, &Device->NativeTiming)
+                               : asi_disp_timing_j414s_fixed(
+                                     RefreshHz, &Device->NativeTiming);
+            }
 #else
-            (Panel16 ? asi_disp_timing_j516c_fixed(RefreshHz,
-                                                   &Device->NativeTiming)
-                     : asi_disp_timing_j414s_fixed(RefreshHz,
-                                                   &Device->NativeTiming)) !=
-                ASI_DISP_OK ||
+            TimingRc = Panel16
+                           ? asi_disp_timing_j516c_fixed(
+                                 RefreshHz, &Device->NativeTiming)
+                           : asi_disp_timing_j414s_fixed(
+                                 RefreshHz, &Device->NativeTiming);
 #endif
-            asi_disp_fixed_refresh_period_100ns(
-                RefreshHz, &Device->ActiveVsyncPeriod100ns) != ASI_DISP_OK) {
-            AppleDisplayPublishStartTelemetry(
-                Device, APPLE_DISPLAY_START_STAGE_TIMING,
-                STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE, TRUE);
-            Status = AppleDisplayCleanupStartTakeover(Device);
-            if (NT_SUCCESS(Status))
-                AppleDisplayUnmapFrameBuffer(Device);
-            return NT_SUCCESS(Status)
-                       ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE
-                       : Status;
+            if (TimingRc != ASI_DISP_OK ||
+                asi_disp_fixed_refresh_period_100ns(
+                    RefreshHz, &Device->ActiveVsyncPeriod100ns) != ASI_DISP_OK) {
+                AppleDisplayPublishStartTelemetry(
+                    Device, APPLE_DISPLAY_START_STAGE_TIMING,
+                    STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE, TRUE);
+                Status = AppleDisplayCleanupStartTakeover(Device);
+                if (NT_SUCCESS(Status))
+                    AppleDisplayUnmapFrameBuffer(Device);
+                return NT_SUCCESS(Status)
+                           ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE
+                           : Status;
+            }
         }
     }
     Device->ActiveRefreshMilliHz = RefreshHz * 1000u;

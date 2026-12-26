@@ -583,6 +583,26 @@ static void test_power_scripts_capacity_and_args(void)
           NTASI_TAS2764_ERR_CAPACITY);
 }
 
+static void test_m4_board_inventories(void)
+{
+    size_t count = 0;
+    const struct ntasi_tas2764_amp_desc *amps;
+
+    amps = ntasi_tas2764_amps_for_board("j713", &count);
+    check(amps == ntasi_tas2764_j713_amps && count == 4u);
+    amps = ntasi_tas2764_amps_for_board("j715", &count);
+    check(amps == ntasi_tas2764_j715_amps && count == 6u);
+    amps = ntasi_tas2764_amps_for_board("j604", &count);
+    check(amps == ntasi_tas2764_j604_amps && count == 6u);
+    amps = ntasi_tas2764_amps_for_board("j616s", &count);
+    check(amps == ntasi_tas2764_j614_j616_amps && count == 6u);
+    amps = ntasi_tas2764_amps_for_board("j616c", &count);
+    check(amps == ntasi_tas2764_j614_j616_amps && count == 6u);
+    amps = ntasi_tas2764_amps_for_board("j773g", &count);
+    check(amps == ntasi_tas2764_j773_amps && count == 1u);
+    check(ntasi_tas2764_amps_for_board("unknown", &count) == NULL);
+}
+
 int main(void)
 {
     test_dvc_clamp();
@@ -603,6 +623,7 @@ int main(void)
     test_power_scripts_clamp_a_hostile_request();
     test_power_scripts_capacity_and_args();
     test_j414s_inventory();
+    test_m4_board_inventories();
     test_quirks_exclude_the_disabled_two();
     test_bop_presets();
     test_fault_and_temp_decode();

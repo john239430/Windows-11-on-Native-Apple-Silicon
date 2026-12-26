@@ -23,7 +23,8 @@ int ntasi_t8142_handoff_validate(const struct j804_audio_handoff *h,
         return NTASI_AOP_ERR_MISMATCH;
     if (h->ext_board_id == J813_AUDIO_BOARD_ID)
         expected_amps = NTASI_T8142_AMP_COUNT;
-    else if (h->ext_board_id == J815_AUDIO_BOARD_ID)
+    else if (h->ext_board_id == J815_AUDIO_BOARD_ID ||
+             h->ext_board_id == J704_AUDIO_BOARD_ID)
         expected_amps = NTASI_T8142_J815_AMP_COUNT;
     else
         return NTASI_AOP_ERR_MISMATCH;
@@ -209,6 +210,15 @@ const struct ntasi_tas2764_amp_desc ntasi_t8142_j815_amps[NTASI_T8142_J815_AMP_C
     { "Right Woofer 2", 0x3Du, 3u, 5u, 22u, 20u, NTASI_TAS2764_WOOFER,  0u },
 };
 
+const struct ntasi_tas2764_amp_desc ntasi_t8142_j704_amps[NTASI_T8142_J815_AMP_COUNT] = {
+    { "Left Woofer 1",  0x38u, 3u, 0u,  2u,  0u, NTASI_TAS2764_WOOFER,  0u },
+    { "Right Woofer 1", 0x3Bu, 3u, 1u,  6u,  4u, NTASI_TAS2764_WOOFER,  0u },
+    { "Left Woofer 2",  0x39u, 3u, 2u, 10u,  8u, NTASI_TAS2764_WOOFER,  0u },
+    { "Right Woofer 2", 0x3Cu, 3u, 3u, 14u, 12u, NTASI_TAS2764_WOOFER,  0u },
+    { "Left Tweeter",   0x3Au, 3u, 4u, 18u, 16u, NTASI_TAS2764_TWEETER, 0u },
+    { "Right Tweeter",  0x3Du, 3u, 5u, 22u, 20u, NTASI_TAS2764_TWEETER, 0u },
+};
+
 static const uint8_t t8142_no_tx_zd[8] = { 0u };
 
 int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *params,
@@ -223,7 +233,9 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
     if (params == NULL || out == NULL || out_count == NULL)
         return NTASI_TAS2764_ERR_ARGUMENT;
     if (params->amp_count == NTASI_T8142_J815_AMP_COUNT) {
-        table = ntasi_t8142_j815_amps;
+        table = (params->board_id == J704_AUDIO_BOARD_ID)
+                    ? ntasi_t8142_j704_amps
+                    : ntasi_t8142_j815_amps;
         limit = NTASI_T8142_J815_AMP_COUNT;
     } else if (params->amp_count == 0u || params->amp_count == NTASI_T8142_AMP_COUNT) {
         table = ntasi_t8142_j813_amps;

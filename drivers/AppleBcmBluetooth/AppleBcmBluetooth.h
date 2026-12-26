@@ -212,6 +212,7 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     APPLE_BCM_BT_MANIFEST Manifest;
     BOOLEAN ManifestResolved;
     BOOLEAN FirmwareVerified;
+    CHAR BoardType[APPLE_BCM_BT_MANIFEST_BOARD_MAX];
     UCHAR BdAddr[6];
     BOOLEAN BdAddrIsPlaceholder;
 

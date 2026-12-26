@@ -97,6 +97,9 @@ typedef struct _APPLE_MESA_BIO_CONTEXT {
     WDFQUEUE   WakeQueue;       /* manual; holds pended NOTIFY_WAKE requests  */
     WDFTIMER   Timer;           /* passive-level; backend tick + watchdog    */
     WDFWAITLOCK Lock;           /* guards Index/Enroll/Backend state         */
+    WDFWORKITEM ReattachWorkItem; /* passive-level async S4 cold re-attach   */
+    KEVENT      ReattachDone;     /* signaled when no S4 re-attach is active */
+    volatile LONG ReattachPending;
 
     mesa_bio_backend_t *Backend;
     mesa_bio_stub_t     Stub;
@@ -128,6 +131,7 @@ EVT_WDF_DEVICE_D0_ENTRY             AppleMesaBioEvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT              AppleMesaBioEvtD0Exit;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL  AppleMesaBioEvtIoDeviceControl;
 EVT_WDF_TIMER                       AppleMesaBioEvtTimer;
+EVT_WDF_WORKITEM                    AppleMesaBioEvtReattachWorkItem;
 
 /* MESA_BIO_MAX_SID_BYTES is the widest identity the index stores; the flat
  * identity the adapters pass down must not outgrow it. */

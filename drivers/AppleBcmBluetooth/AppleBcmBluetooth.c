@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleBcmBluetooth.h"
 #include "AppleBcmBtHfpAcx.h"
+#include "../../common/adt/AppleAdtCore.h"
 
+#if defined(_M_ARM64) || defined(__aarch64__)
+#include <intrin.h>
+#endif
 #include <string.h>
 
 #define BT_LOG(_level, _format, ...)                                      \
@@ -33,6 +37,57 @@ static const GUID AppleBcmBtGuidBusInterfaceStandard = {
     0x496b8280, 0x6f25, 0x11d0,
     { 0xbe, 0xaf, 0x08, 0x00, 0x2b, 0xe2, 0x09, 0x2f }
 };
+
+static BOOLEAN
+AppleBcmBtReadLiveAdtBoardType(CHAR *BoardTypeOut, SIZE_T BoardTypeOutSize)
+{
+    if (BoardTypeOut == NULL || BoardTypeOutSize == 0)
+        return FALSE;
+    BoardTypeOut[0] = '\0';
+#if defined(_M_ARM64) || defined(__aarch64__)
+    {
+        PHYSICAL_ADDRESS adtPhys;
+        uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+        uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+        const uint8_t *probe;
+        const uint8_t *full;
+        uint32_t chipId;
+        uint32_t mapBytes;
+        APPLE_ADT_WIRELESS_IDENTITY id;
+        int found;
+
+        adtPhys.QuadPart = (LONGLONG)adtPa;
+        probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
+                                                PAGE_READONLY);
+        if (probe == NULL)
+            return FALSE;
+        chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+        MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+        if (chipId == 0u)
+            return FALSE;
+
+        mapBytes = AppleAdtMapBytesForChip(chipId);
+        full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+        if (full == NULL)
+            return FALSE;
+        found = AppleAdtQueryWirelessIdentity(full, mapBytes, &id);
+        MmUnmapIoSpace((PVOID)full, mapBytes);
+        if (!found || !id.BoardValid)
+            return FALSE;
+
+        {
+            size_t len = strlen(id.BoardType);
+            if (len >= BoardTypeOutSize)
+                len = BoardTypeOutSize - 1u;
+            RtlCopyMemory(BoardTypeOut, id.BoardType, len);
+            BoardTypeOut[len] = '\0';
+            return len > 0u;
+        }
+    }
+#else
+    return FALSE;
+#endif
+}
 
 static NTSTATUS AppleBcmBtPrepareHardwareSynthetic(
     PAPPLE_BCM_BT_DEVICE_CONTEXT Context, WDFCMRESLIST ResourcesRaw,
@@ -3397,8 +3452,26 @@ AppleBcmBtResolveFirmwareManifest(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     Context->ManifestResolved = TRUE;
-    BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-          "manifest.json parsed and OTP provenance verified\n");
+    if (!AppleBcmBtReadLiveAdtBoardType(Context->BoardType,
+                                        sizeof(Context->BoardType))) {
+        if (Context->Manifest.BoardType[0] != '\0') {
+            size_t btLen = strlen(Context->Manifest.BoardType);
+            if (btLen >= sizeof(Context->BoardType))
+                btLen = sizeof(Context->BoardType) - 1u;
+            RtlCopyMemory(Context->BoardType, Context->Manifest.BoardType,
+                          btLen);
+            Context->BoardType[btLen] = '\0';
+        } else {
+            size_t defLen = sizeof(APPLE_BCM_BT_BOARD_TYPE) - 1u;
+            if (defLen >= sizeof(Context->BoardType))
+                defLen = sizeof(Context->BoardType) - 1u;
+            RtlCopyMemory(Context->BoardType, APPLE_BCM_BT_BOARD_TYPE, defLen);
+            Context->BoardType[defLen] = '\0';
+        }
+    }
+    BT_LOG(DPFLTR_INFO_LEVEL,
+          "manifest.json parsed and OTP provenance verified (board=%hs)\n",
+          Context->BoardType);
 
     status = STATUS_SUCCESS;
     for (role = 0; role < RTL_NUMBER_OF(kRoles); role++) {

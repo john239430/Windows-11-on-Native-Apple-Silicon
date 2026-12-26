@@ -768,7 +768,8 @@ static NTSTATUS DpSioBootCoproc(PDP_AUDIO_DEVICE Dev)
         return Status;
     }
 
-    InitialLayout = (Sio->Adt.ChipId == 0x6030u)
+    InitialLayout = (Sio->Adt.ChipId == 0x6030u || Sio->Adt.ChipId == 0x6031u ||
+                     Sio->Adt.ChipId == 0x6032u)
                         ? NTASI_SIO_LAYOUT_T6030_V10
                         : NTASI_SIO_LAYOUT_V9;
     Status = DpSioStageAndMapTables(Sio, InitialLayout, IovaBase);
@@ -913,12 +914,6 @@ VOID DpSioPublishTelemetry(PDP_AUDIO_DEVICE Dev)
         { L"SioReports",     Sio->Reports },
         { L"SioDartError",   Sio->DartError },
         { L"SioCpuStatus",   Sio->CpuStatus },
-        { L"Port0SioChan",   Dev->Ports[0].SioChan },
-        { L"Port0SioCfg",    Dev->Ports[0].SioConfigured ? 1u : 0u },
-        { L"Port0SioCfgSt",  Dev->Ports[0].SioCfgStatus },
-        { L"Port1SioChan",   Dev->Ports[1].SioChan },
-        { L"Port1SioCfg",    Dev->Ports[1].SioConfigured ? 1u : 0u },
-        { L"Port1SioCfgSt",  Dev->Ports[1].SioCfgStatus },
     };
     WDFKEY Key = NULL;
     ULONG i;
@@ -932,6 +927,17 @@ VOID DpSioPublishTelemetry(PDP_AUDIO_DEVICE Dev)
         UNICODE_STRING Name;
         RtlInitUnicodeString(&Name, Values[i].Name);
         (VOID)WdfRegistryAssignULong(Key, &Name, Values[i].Value);
+    }
+    for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
+        DECLARE_UNICODE_STRING_SIZE(Name, 32);
+        if (!Dev->Ports[i].Present && i >= 2u)
+            continue;
+        if (NT_SUCCESS(RtlUnicodeStringPrintf(&Name, L"Port%uSioChan", i)))
+            (VOID)WdfRegistryAssignULong(Key, &Name, Dev->Ports[i].SioChan);
+        if (NT_SUCCESS(RtlUnicodeStringPrintf(&Name, L"Port%uSioCfg", i)))
+            (VOID)WdfRegistryAssignULong(Key, &Name, Dev->Ports[i].SioConfigured ? 1u : 0u);
+        if (NT_SUCCESS(RtlUnicodeStringPrintf(&Name, L"Port%uSioCfgSt", i)))
+            (VOID)WdfRegistryAssignULong(Key, &Name, Dev->Ports[i].SioCfgStatus);
     }
     WdfRegistryClose(Key);
 }
@@ -1107,8 +1113,7 @@ VOID DpSioD0Exit(PDP_AUDIO_DEVICE Dev)
 NTSTATUS DpSioMapPortRing(PDP_AUDIO_PORT Port)
 {
     PDP_AUDIO_SIO Sio = &Port->Device->Sio;
-    UINT64 RingIova = (Port->PortIndex == 0u) ? DP_AUDIO_SIO_PORT0_RING_IOVA
-                                              : DP_AUDIO_SIO_PORT1_RING_IOVA;
+    UINT64 RingIova = DP_AUDIO_SIO_PORT_RING_IOVA(Port->PortIndex);
     NTSTATUS Status;
 
     if (!Sio->Initialized || Sio->L0Table.Va == NULL || !Port->Ring.Mapped)

@@ -77,6 +77,7 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
      * /arm-io/dp2hdmi-gpio0 (APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER). */
     BOOLEAN Dp2HdmiValid;
     BOOLEAN Dp2HdmiPwrIs64;
+    UINT64  AllowedPinMask;
     UINT32  Dp2HdmiPwrKey;
     UINT32  Dp2HdmiPwrLo;
     UINT32  Dp2HdmiPwrHi;

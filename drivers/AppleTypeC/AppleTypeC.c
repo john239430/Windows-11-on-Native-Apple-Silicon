@@ -303,6 +303,8 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
  * otherwise (Usb2HostVbusForce). */
 #define USB2PHY_SIG_VBUS            0x0Fu
 #define USB2PHY_SIG_HOST            (7u << 12)
+/* Linux drivers/phy/apple/atc.c:558: T8132 relocates USB2PHY_SIG_HOST to bits [6:4]. */
+#define USB2PHY_SIG_HOST_T8132      (7u << 4)
 #define USB2PHY_MISCTUNE            0x1Cu
 #define USB2PHY_MISCTUNE_CLK_GATES  ((1u << 29) | (1u << 30))
 
@@ -491,6 +493,76 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8152 = {
     .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0x0Cu },
 };
 
+static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8132 = {
+    .ChipId              = 0x8132u,
+    .Name                = "T8132 (Apple M4)",
+    .SpmiStatusOff       = SPMI_GEN3_STATUS,
+    .SpmiCmdOff          = SPMI_GEN3_CMD,
+    .SpmiReplyOff        = SPMI_GEN3_REPLY,
+    .SpmiRxEmptyMask     = SPMI_GEN3_STATUS_RX_EMPTY,
+    .SpmiTxEmptyMask     = SPMI_GEN3_STATUS_TX_EMPTY,
+    /* Default 1 SPMI bus for 2-port Air (J713/J715); ApplyLiveAdtOverlayTypec
+     * updates SpmiBusCount and HpmBus/HpmUsid for 3/4-port boards (J604/J773g). */
+    .SpmiBusCount        = 1u,
+    .PipeMuxClkMask      = PIPE_MUX_CLK_MASK_T8122,
+    .PipeMuxClkShift     = PIPE_MUX_CLK_SHIFT_T8122,
+    .PipeMuxDataMask     = PIPE_MUX_DATA_MASK_T8122,
+    .PipeMuxReadbackMask = 0x3Fu,
+    .PipeMuxUsb3Expected = 0x08u,
+    .PipeMuxUsb4Expected = 0x11u,
+    .ClearBootHold       = FALSE,
+    .ParkPipeUnlocked    = TRUE,
+    .WakeAndRcalAllModes = FALSE,
+    .HasLioaAperture     = FALSE,
+    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    .Usb2HostSigMask     = USB2PHY_SIG_HOST_T8132,
+    .PowerOffUsb2WhenIdle = TRUE,
+    .SupportsDpAltMode   = TRUE,
+    .DpXbarKind          = AppleTypeCDpXbarT6030,
+    .DpXbarOffset        = ATC_T8142_DPXBAR_OFFSET,
+    /* Linux apple-display-crossbar.c & t8132-j713-j715.dtsi: dcpext0=2, dcpext1=4. */
+    .DpXbarState         = { 2u,    4u,    2u,    4u    },
+    .HpmBus              = { 0u,    0u,    0u,    0u    },
+    .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0xFFu },
+};
+
+/*
+ * T6040 / T6041 (Apple M4 Pro / M4 Max).
+ * PIPEHANDLER MUX_CTRL has NO bit 6: writing M5's 0x42 reads back 0x02 on live
+ * J616s hardware (aura/src/usb.c:449-455). Using the T8122/M4 mux bit fields
+ * (CLK bits [5:3], DATA bits [2:0], readback mask 0x3F) programs DUMMY=0x22,
+ * USB3=0x08, USB4=0x11 cleanly inside bits [5:0].
+ */
+static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6040 = {
+    .ChipId              = 0x6040u,
+    .Name                = "T6040/T6041 (Apple M4 Pro/Max)",
+    .SpmiStatusOff       = SPMI_GEN3_STATUS,
+    .SpmiCmdOff          = SPMI_GEN3_CMD,
+    .SpmiReplyOff        = SPMI_GEN3_REPLY,
+    .SpmiRxEmptyMask     = SPMI_GEN3_STATUS_RX_EMPTY,
+    .SpmiTxEmptyMask     = SPMI_GEN3_STATUS_TX_EMPTY,
+    .SpmiBusCount        = 2u,
+    .PipeMuxClkMask      = PIPE_MUX_CLK_MASK_T8122,
+    .PipeMuxClkShift     = PIPE_MUX_CLK_SHIFT_T8122,
+    .PipeMuxDataMask     = PIPE_MUX_DATA_MASK_T8122,
+    .PipeMuxReadbackMask = 0x3Fu,
+    .PipeMuxUsb3Expected = 0x08u,
+    .PipeMuxUsb4Expected = 0x11u,
+    .ClearBootHold       = FALSE,
+    .ParkPipeUnlocked    = TRUE,
+    .WakeAndRcalAllModes = FALSE,
+    .HasLioaAperture     = FALSE,
+    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    .Usb2HostSigMask     = USB2PHY_SIG_HOST,
+    .SupportsDpAltMode   = TRUE,
+    .DpXbarKind          = AppleTypeCDpXbarT6030,
+    .DpXbarOffset        = ATC_T8142_DPXBAR_OFFSET,
+    /* Linux t6041-j616c-usbc.dtsi: apple,typec-mux-indices = <2 2 2>. */
+    .DpXbarState         = { 2u,    2u,    2u,    0u    },
+    .HpmBus              = { 0u,    0u,    0u,    0u    },
+    .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
+};
+
 static const APPLE_TYPEC_SOC_PROFILE *
 AppleTypeCSelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
@@ -501,15 +573,17 @@ AppleTypeCSelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
         return &kTypecProfileT6050;
     case 0x8122u:
         return &kTypecProfileT8122;
+    case 0x8132u:
+        return &kTypecProfileT8132;
+    case 0x6040u:
+    case 0x6041u:
+        return &kTypecProfileT6040;
     case 0x8152u:
         return &kTypecProfileT8152;
     case 0x6030u:
         return &kTypecProfileT6030;
     case 0x6031u:
     case 0x6034u:
-    case 0x8132u:
-    case 0x6040u:
-    case 0x6041u:
         return &kTypecProfileT6031;
     default:
         if (HwDesc != NULL && HwDesc->Version == AURA_USBC_HW_DESC_VERSION) {
@@ -586,6 +660,16 @@ ApplyLiveAdtOverlayTypec(APPLE_TYPEC_SOC_PROFILE *Prof, BOOLEAN OverlayUsbPorts)
                 if ((topo.HpmValidMask & (1u << p)) != 0u) {
                     Prof->HpmBus[p]  = topo.HpmBus[p];
                     Prof->HpmUsid[p] = topo.HpmUsid[p];
+                }
+            }
+            if (Prof->ChipId == 0x8142u) {
+                /* 3-port/4-port T8142 (J704 MBP 14" M5): populate DP crossbar
+                 * states for ports 2/3 when present in live ADT. */
+                if ((topo.PortMask & (1u << 2)) != 0u && Prof->DpXbarState[2] == 0u) {
+                    Prof->DpXbarState[2] = ((topo.DcpExtMask & (1u << 2)) != 0u) ? 6u : 2u;
+                }
+                if ((topo.PortMask & (1u << 3)) != 0u && Prof->DpXbarState[3] == 0u) {
+                    Prof->DpXbarState[3] = ((topo.DcpExtMask & (1u << 3)) != 0u) ? 8u : 4u;
                 }
             }
         }
@@ -1962,10 +2046,13 @@ static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC
     uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
     uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
     uint32_t vbusForce = Ctx->Profile->Usb2HostVbusForce;
+    uint32_t hostSig = (Ctx->Profile->Usb2HostSigMask != 0u)
+                           ? Ctx->Profile->Usb2HostSigMask
+                           : USB2PHY_SIG_HOST;
     /* A profile that forces all four VBUS bits accepts any host-mode port as before; one that
      * leaves some clear also needs those bits clear, or the port is reprogrammed. */
     BOOLEAN vbusOk = (vbusForce == USB2PHY_SIG_VBUS) || ((sig & USB2PHY_SIG_VBUS) == vbusForce);
-    if (usbctl == USB2PHY_USBCTL_RUN && (sig & USB2PHY_SIG_HOST) == USB2PHY_SIG_HOST && vbusOk) {
+    if (usbctl == USB2PHY_USBCTL_RUN && (sig & hostSig) == hostSig && vbusOk) {
         return;
     }
 
@@ -1974,8 +2061,8 @@ static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC
     ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_USB2_HOST, (uint16_t)Port->PortIndex,
                         Port->Usb2Phy, Port->Usb2PhyLen);
     RegMask32(Port->Usb2Phy, USB2PHY_SIG,
-              USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS,
-              USB2PHY_SIG_HOST | vbusForce);
+              hostSig | USB2PHY_SIG_VBUS,
+              hostSig | vbusForce);
     DelayUs(10);
     RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
     DelayUs(10);
@@ -2120,10 +2207,13 @@ static NTSTATUS AtcPhyConfigureModeT6050(
         uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
         uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
         uint32_t vbusForce = Ctx->Profile->Usb2HostVbusForce;
-        uint32_t wantSig = USB2PHY_SIG_HOST | vbusForce;
+        uint32_t hostSig = (Ctx->Profile->Usb2HostSigMask != 0u)
+                               ? Ctx->Profile->Usb2HostSigMask
+                               : USB2PHY_SIG_HOST;
+        uint32_t wantSig = hostSig | vbusForce;
         if (!Port->T6050Usb2Active ||
             usbctl != USB2PHY_USBCTL_RUN ||
-            (sig & (USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS)) != wantSig) {
+            (sig & (hostSig | USB2PHY_SIG_VBUS)) != wantSig) {
             RegClear32(Port->Usb2Phy, USB2PHY_SIG, USB2PHY_SIG_VBUS & ~vbusForce);
             uint32_t usb2Err = T6050RunSteps(Port, &plat, apple_t6050_usb2_host,
                                              (unsigned int)ARRAYSIZE(apple_t6050_usb2_host),
@@ -2134,7 +2224,7 @@ static NTSTATUS AtcPhyConfigureModeT6050(
                           Port->PortIndex, usb2Err);
             }
             RegMask32(Port->Usb2Phy, USB2PHY_SIG,
-                      USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS, wantSig);
+                      hostSig | USB2PHY_SIG_VBUS, wantSig);
             Port->T6050Usb2Active = TRUE;
         }
         if (prevMode == APPLE_TYPEC_MODE_OFF || Port->ReconfigCount == 0u) {

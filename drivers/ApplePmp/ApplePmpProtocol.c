@@ -61,7 +61,10 @@ static const struct apple_pmp_soc_profile g_soc_profiles[] = {
     /* M3 Max (T6031 / T6034) */
     { 0x6031u, "t6031", false, 42u, false, false, true,  true,  false, false, false, true,  true,  true,  true,  2u, 4u, 3u, false, APPLE_PMP_AGX_T6031_PTD_EDGE },
     { 0x6034u, "t6034", false, 42u, false, false, true,  true,  false, false, false, true,  true,  true,  true,  2u, 4u, 3u, false, APPLE_PMP_AGX_T6031_PTD_EDGE },
-    /* M4 (T8132) */
+    /* M4 (T8132): dma_bits=36 matches Linux HW_CFG_T8132 (dma_mask: None) and
+     * t8132.dtsi where pmp_dart omits apple,dma-range; apple_pmp_dart_init()
+     * still auto-upgrades to 4-level if live ADT vm-base >= 64 GiB or iBoot
+     * locked TCR.FOUR_LEVEL. */
     { 0x8132u, "t8132", false, 36u, false, true,  true,  true,  true,  false, true,  false, false, false, false, 0u, 0u, 2u, true,  APPLE_PMP_AGX_GENERIC_PTD },
     /* M4 Pro / Max (T6040 / T6041) */
     { 0x6040u, "t6040", false, 42u, true,  true,  false, false, true,  false, true,  false, false, false, false, 0u, 0u, 3u, false, APPLE_PMP_AGX_GENERIC_PTD },

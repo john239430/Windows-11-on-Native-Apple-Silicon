@@ -206,7 +206,8 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     if (C->Platform.Header.Size < RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, BarLength) ||
         C->Platform.Header.Version != CEN_PLATFORM_VERSION ||
         !((C->Platform.ChipId == 0x8142 && (C->Platform.BoardId == 813 || C->Platform.BoardId == 815)) ||
-          (C->Platform.ChipId == 0x8152 && C->Platform.BoardId == 804)) ||
+          (C->Platform.ChipId == 0x8152 && C->Platform.BoardId == 804) ||
+          (C->Platform.ChipId == 0x6050 && C->Platform.BoardId != 0)) ||
         C->Platform.FirmwareProfile != CEN_PROFILE_25G76 ||
         !C->Platform.Acquire || !C->Platform.Allocate || !C->Platform.Quiesce ||
         !C->Platform.Free || !C->Platform.Release || !C->Platform.Header.InterfaceDereference) {

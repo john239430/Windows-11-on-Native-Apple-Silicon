@@ -660,6 +660,16 @@ AppleBcmBtParseManifestEx(const char *Json, size_t Length,
         Manifest->OtpVendor[0] == '\0')
         return 0;
 
+    /* Optional machine.board_type (e.g. "apple,jura", "apple,texa"). */
+    keyEnd = AppleBcmBtFindKey(Json, Length, 0, "board_type");
+    if (keyEnd != (size_t)-1) {
+        if (!AppleBcmBtExtractStringValue(Json, Length, keyEnd,
+                                          Manifest->BoardType,
+                                          sizeof(Manifest->BoardType))) {
+            Manifest->BoardType[0] = '\0';
+        }
+    }
+
     for (role = 0; role < sizeof(kRoles) / sizeof(kRoles[0]); role++) {
         APPLE_BCM_BT_MANIFEST_ENTRY *entry =
             (APPLE_BCM_BT_MANIFEST_ENTRY *)(void *)((char *)Manifest +

@@ -2,7 +2,11 @@
 /* Exclusive ACPI N1 bus owner. Firmware requirements: ../AppleCentauriCommon/BUS.md. */
 #include "../AppleCentauriCommon/CentauriPlatformWdf.h"
 #include "../AppleCentauriCommon/CentauriPcieCore.h"
+#include "../../common/adt/AppleAdtCore.h"
 #include <bcrypt.h>
+#if defined(_M_ARM64) || defined(__aarch64__)
+#include <intrin.h>
+#endif
 
 static const GUID BusGuid={0x496b8280,0x6f25,0x11d0,{0xbe,0xaf,0x08,0,0x2b,0xe2,9,0x2f}};
 static const GUID PlatformGuid={0xcf29579d,0x3b50,0x4662,{0xa4,0xb1,0xc2,0x76,0x0c,0xe8,0x22,0x61}};
@@ -13,7 +17,8 @@ typedef struct _BUS_CONTEXT {
     CEN_PLATFORM_PROVIDER Provider; struct cen_pcie Pcie;
     PUCHAR Mapped[5],Bars[3]; SIZE_T BarLengths[3];
     PUCHAR Firmware; ULONG FirmwareLength; UCHAR FirmwareHash[32];
-    ULONG BoardId;
+    ULONG ChipId; ULONG BoardId;
+    CHAR TargetType[24];
     BOOLEAN InitialDrain,ColdAdmitted,Closing,ResourcesHeld;
     volatile LONG ConfigReferences;
     ULONG StopCount,StopTrail[12][2]; /* AppleCentauriBusStopV1: step, status */
@@ -205,12 +210,68 @@ static int Authenticate(void *Context,const void *Firmware,size_t Length) {
     if(alg)BCryptCloseAlgorithmProvider(alg,0);
     return NT_SUCCESS(status) && RtlCompareMemory(digest,b->FirmwareHash,32)==32?0:-1;
 }
+static VOID BusReadLiveAdtIdentity(BUS_CONTEXT *b,ULONG *AdtBoardIdOut) {
+    if(AdtBoardIdOut)*AdtBoardIdOut=0;
+    b->TargetType[0]='\0';
+#if defined(_M_ARM64) || defined(__aarch64__)
+    {
+        PHYSICAL_ADDRESS adtPhys;
+        uint64_t mmfr0=(uint64_t)_ReadStatusReg(ARM64_SYSREG(3,0,0,7,0));
+        uint64_t adtPa=AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+        const uint8_t *probe;const uint8_t *full;uint32_t chipId,mapBytes,boardId=0;
+        adtPhys.QuadPart=(LONGLONG)adtPa;
+        probe=(const uint8_t *)MmMapIoSpaceEx(adtPhys,APPLE_ADT_PROBE_BYTES,PAGE_READONLY);
+        if(!probe)return;
+        chipId=AppleAdtDetectChipId(probe,APPLE_ADT_PROBE_BYTES);
+        (void)AppleAdtQueryTargetType(probe,APPLE_ADT_PROBE_BYTES,b->TargetType,sizeof(b->TargetType),1u);
+        MmUnmapIoSpace((PVOID)probe,APPLE_ADT_PROBE_BYTES);
+        if(chipId!=0u && AdtBoardIdOut) {
+            mapBytes=AppleAdtMapBytesForChip(chipId);
+            full=(const uint8_t *)MmMapIoSpaceEx(adtPhys,mapBytes,PAGE_READONLY);
+            if(full) {
+                if(AppleAdtDetectBoardId(full,mapBytes,&boardId))*AdtBoardIdOut=boardId;
+                MmUnmapIoSpace((PVOID)full,mapBytes);
+            }
+        }
+    }
+#else
+    UNREFERENCED_PARAMETER(b);UNREFERENCED_PARAMETER(AdtBoardIdOut);
+#endif
+}
+static NTSTATUS TryLoadFirmwarePath(BUS_CONTEXT *b,PCWSTR PathStr,ULONG BoardId) {
+    UNICODE_STRING path;OBJECT_ATTRIBUTES attributes;HANDLE file=NULL;
+    IO_STATUS_BLOCK io;FILE_STANDARD_INFORMATION info;NTSTATUS status;
+    RtlInitUnicodeString(&path,PathStr);
+    InitializeObjectAttributes(&attributes,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+    status=ZwCreateFile(&file,FILE_READ_DATA|SYNCHRONIZE,&attributes,&io,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
+        FILE_OPEN,FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT,NULL,0);
+    if(!NT_SUCCESS(status))return status;
+    status=ZwQueryInformationFile(file,&io,&info,sizeof(info),FileStandardInformation);
+    if(NT_SUCCESS(status) && (info.EndOfFile.QuadPart<0x30 || info.EndOfFile.QuadPart>64*1024*1024))status=STATUS_INVALID_IMAGE_FORMAT;
+    if(NT_SUCCESS(status)) {
+        b->FirmwareLength=(ULONG)info.EndOfFile.QuadPart;
+        b->Firmware=ExAllocatePool2(POOL_FLAG_NON_PAGED,b->FirmwareLength,CEN_TAG);
+        if(!b->Firmware)status=STATUS_INSUFFICIENT_RESOURCES;
+        else {
+            status=ZwReadFile(file,NULL,NULL,NULL,&io,b->Firmware,b->FirmwareLength,NULL,NULL);
+            if(NT_SUCCESS(status) && io.Information!=b->FirmwareLength)status=STATUS_END_OF_FILE;
+        }
+    }
+    ZwClose(file);
+    if(NT_SUCCESS(status) && Authenticate(b,b->Firmware,b->FirmwareLength)==0) {
+        b->BoardId=BoardId;
+        return STATUS_SUCCESS;
+    }
+    if(NT_SUCCESS(status))status=STATUS_INVALID_IMAGE_HASH;
+    if(b->Firmware){ExFreePoolWithTag(b->Firmware,CEN_TAG);b->Firmware=NULL;}
+    b->FirmwareLength=0;
+    return status;
+}
 static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
     DECLARE_CONST_UNICODE_STRING(name,L"FirmwareSha256");
     /* Each FTAB is board-specific; authenticate inside the candidate loop so a
-     * universal multi-board Windows image carrying both j815-ftab.bin and
-     * j813-ftab.bin falls through on hash mismatch instead of failing closed on
-     * the first file that happens to exist. */
+     * universal multi-board Windows image carrying multiple *-ftab.bin files
+     * tries the live ADT target-type first and falls through on hash mismatch. */
     typedef struct { PCWSTR Path; ULONG BoardId; } FTAB_PATH;
     static const FTAB_PATH j813Paths[3]={
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j815-ftab.bin",0x26},
@@ -222,46 +283,46 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
         {L"\\SystemRoot\\System32\\drivers\\j804-ftab-ticket.bin",0x22},
         {L"\\SystemRoot\\System32\\drivers\\j804-ftab.bin",0x22},
     };
-    const FTAB_PATH *paths=b->Pcie.t8152?j804Paths:j813Paths;
-    ULONG pathCount=b->Pcie.t8152?RTL_NUMBER_OF(j804Paths):RTL_NUMBER_OF(j813Paths);
-    WDFKEY key;ULONG length=0,type=0,i;
+    static const FTAB_PATH t6050Paths[8]={
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j714s-ftab.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j716s-ftab.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j714c-ftab.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j716c-ftab.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\k114s-ftab.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\k116s-ftab.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\k114c-ftab.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\k116c-ftab.bin",0x22},
+    };
+    const FTAB_PATH *paths=(b->ChipId==0x6050u)?t6050Paths:(b->Pcie.t8152?j804Paths:j813Paths);
+    ULONG pathCount=(b->ChipId==0x6050u)?RTL_NUMBER_OF(t6050Paths):(b->Pcie.t8152?RTL_NUMBER_OF(j804Paths):RTL_NUMBER_OF(j813Paths));
+    WDFKEY key;ULONG length=0,type=0,i,adtBoardId=0;
     NTSTATUS status,lastStatus=STATUS_OBJECT_NAME_NOT_FOUND;
-    b->BoardId=b->Pcie.t8152?0x22:0x24;
+    b->BoardId=(b->ChipId==0x6050u || b->Pcie.t8152)?0x22:0x24;
+    BusReadLiveAdtIdentity(b,&adtBoardId);
     status=WdfDeviceOpenRegistryKey(b->Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ,WDF_NO_OBJECT_ATTRIBUTES,&key);
     if(!NT_SUCCESS(status))return status;
     status=WdfRegistryQueryValue(key,&name,sizeof(b->FirmwareHash),b->FirmwareHash,&length,&type);WdfRegistryClose(key);
     if(!NT_SUCCESS(status) || type!=REG_BINARY || length!=32)return STATUS_INVALID_IMAGE_HASH;
+    if(b->TargetType[0]!='\0') {
+        static const WCHAR kPrefix[]=L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\";
+        static const WCHAR kSuffix[]=L"-ftab.bin";
+        WCHAR dynPath[160];size_t pos=0,k;
+        ULONG dynBoardId=adtBoardId?adtBoardId:b->BoardId;
+        if(b->ChipId==0x8142u && dynBoardId!=0x24u && dynBoardId!=0x26u)
+            dynBoardId=(b->TargetType[0]=='j' && b->TargetType[1]=='8' && b->TargetType[2]=='1' && b->TargetType[3]=='5')?0x26u:0x24u;
+        for(k=0;kPrefix[k]!=L'\0' && pos+1<RTL_NUMBER_OF(dynPath);k++)dynPath[pos++]=kPrefix[k];
+        for(k=0;b->TargetType[k]!='\0' && pos+1<RTL_NUMBER_OF(dynPath);k++)dynPath[pos++]=(WCHAR)(unsigned char)b->TargetType[k];
+        for(k=0;kSuffix[k]!=L'\0' && pos+1<RTL_NUMBER_OF(dynPath);k++)dynPath[pos++]=kSuffix[k];
+        dynPath[pos]=L'\0';
+        status=TryLoadFirmwarePath(b,dynPath,dynBoardId);
+        if(NT_SUCCESS(status))return STATUS_SUCCESS;
+        if(status!=STATUS_OBJECT_NAME_NOT_FOUND)lastStatus=status;
+    }
     for(i=0;i<pathCount;i++) {
-        UNICODE_STRING path;OBJECT_ATTRIBUTES attributes;HANDLE file=NULL;
-        IO_STATUS_BLOCK io;FILE_STANDARD_INFORMATION info;
-        RtlInitUnicodeString(&path,paths[i].Path);
-        InitializeObjectAttributes(&attributes,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
-        status=ZwCreateFile(&file,FILE_READ_DATA|SYNCHRONIZE,&attributes,&io,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
-            FILE_OPEN,FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT,NULL,0);
-        if(!NT_SUCCESS(status)) {
-            if(lastStatus==STATUS_OBJECT_NAME_NOT_FOUND)lastStatus=status;
-            continue;
-        }
-        status=ZwQueryInformationFile(file,&io,&info,sizeof(info),FileStandardInformation);
-        if(NT_SUCCESS(status) && (info.EndOfFile.QuadPart<0x30 || info.EndOfFile.QuadPart>64*1024*1024))status=STATUS_INVALID_IMAGE_FORMAT;
-        if(NT_SUCCESS(status)) {
-            b->FirmwareLength=(ULONG)info.EndOfFile.QuadPart;
-            b->Firmware=ExAllocatePool2(POOL_FLAG_NON_PAGED,b->FirmwareLength,CEN_TAG);
-            if(!b->Firmware)status=STATUS_INSUFFICIENT_RESOURCES;
-            else {
-                status=ZwReadFile(file,NULL,NULL,NULL,&io,b->Firmware,b->FirmwareLength,NULL,NULL);
-                if(NT_SUCCESS(status) && io.Information!=b->FirmwareLength)status=STATUS_END_OF_FILE;
-            }
-        }
-        ZwClose(file);
-        if(NT_SUCCESS(status) && Authenticate(b,b->Firmware,b->FirmwareLength)==0) {
-            b->BoardId=paths[i].BoardId;
-            return STATUS_SUCCESS;
-        }
-        if(NT_SUCCESS(status))status=STATUS_INVALID_IMAGE_HASH;
-        if(b->Firmware){ExFreePoolWithTag(b->Firmware,CEN_TAG);b->Firmware=NULL;}
-        b->FirmwareLength=0;
-        lastStatus=status;
+        ULONG candidateBoardId=(b->ChipId==0x6050u && adtBoardId!=0u)?adtBoardId:paths[i].BoardId;
+        status=TryLoadFirmwarePath(b,paths[i].Path,candidateBoardId);
+        if(NT_SUCCESS(status))return STATUS_SUCCESS;
+        if(status!=STATUS_OBJECT_NAME_NOT_FOUND || lastStatus==STATUS_OBJECT_NAME_NOT_FOUND)lastStatus=status;
     }
     return lastStatus;
 }
@@ -486,8 +547,9 @@ NTSTATUS BusQueryRemove(WDFDEVICE Device){BusMark(BusContext(Device),0x02,STATUS
 VOID BusSurpriseRemoval(WDFDEVICE Device){BusMark(BusContext(Device),0x03,STATUS_SUCCESS);}
 NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     static const UINT64 j804Bases[6]={0x1cb0000000,0x388000000,0x388028000,0x38f010000,0x31a00000c,0xb80000000};
-    BUS_CONTEXT *b=BusContext(Device);ULONG i,j,count,seenJ813=0,seenJ804=0,memCount=0,phase;NTSTATUS status;
-    BOOLEAN isJ804;const UINT64 *bases;
+    UINT64 t6050Bases[6]={0x1cb0000000,0x410000000,0x410028000,0x417010000,0,0xb80000000};
+    BUS_CONTEXT *b=BusContext(Device);ULONG i,j,count,seenJ813=0,seenJ804=0,seenT6050=0,memCount=0,phase;NTSTATUS status;
+    BOOLEAN isJ804,isT6050;const UINT64 *bases;
     struct cen_pcie_io io={b,ReadPcie,WritePcie,DelayUs,NowUs,Relink};
     struct cen_host host={b,Allocate,Free,ReadCore,WriteCore,Barrier,DelayMs,Quiet,PrepareRadio,Cycle,Authenticate};
     struct cen_config config={0x8142,0x24,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000,0};
@@ -499,6 +561,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     if(count<6 || count>24 || WdfCmResourceListGetCount(Raw)!=count)return STATUS_DEVICE_CONFIGURATION_ERROR;
     for(i=0;i<count;i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR raw=WdfCmResourceListGetDescriptor(Raw,i),r=WdfCmResourceListGetDescriptor(Translated,i);
+        UINT64 start;
         BOOLEAN matched=FALSE;
         if(!raw || !r || raw->Type!=r->Type)return STATUS_DEVICE_CONFIGURATION_ERROR;
         /* ACPI private metadata is opaque, not another owned address range. */
@@ -509,21 +572,36 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
            raw->ShareDisposition!=CmResourceShareDeviceExclusive ||
            r->ShareDisposition!=CmResourceShareDeviceExclusive)return STATUS_DEVICE_CONFIGURATION_ERROR;
         memCount++;
-        for(j=0;j<6;j++)if((UINT64)r->u.Memory.Start.QuadPart==Bases[j] && r->u.Memory.Length==Sizes[j]) {
+        start=(UINT64)r->u.Memory.Start.QuadPart;
+        for(j=0;j<6;j++)if(start==Bases[j] && r->u.Memory.Length==Sizes[j]) {
             if(seenJ813&(1u<<j))return STATUS_DEVICE_CONFIGURATION_ERROR;
             seenJ813|=1u<<j;matched=TRUE;break;
         }
-        for(j=0;j<6;j++)if((UINT64)r->u.Memory.Start.QuadPart==j804Bases[j] && r->u.Memory.Length==Sizes[j]) {
+        for(j=0;j<6;j++)if(start==j804Bases[j] && r->u.Memory.Length==Sizes[j]) {
             if(seenJ804&(1u<<j))return STATUS_DEVICE_CONFIGURATION_ERROR;
             seenJ804|=1u<<j;matched=TRUE;break;
         }
+        for(j=0;j<6;j++) {
+            BOOLEAN t6050Match=(j==4)
+                ? (r->u.Memory.Length==Sizes[4] && (start&3u)==0u &&
+                   start>=0x29c000000ULL && start<0x29c044000ULL)
+                : (start==t6050Bases[j] && r->u.Memory.Length==Sizes[j]);
+            if(t6050Match) {
+                if(seenT6050&(1u<<j))return STATUS_DEVICE_CONFIGURATION_ERROR;
+                if(j==4)t6050Bases[4]=start;
+                seenT6050|=1u<<j;matched=TRUE;break;
+            }
+        }
         if(!matched)return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    if(memCount!=6 || (seenJ813!=0x3f && seenJ804!=0x3f))return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if(memCount!=6 || (seenJ813!=0x3f && seenJ804!=0x3f && seenT6050!=0x3f))return STATUS_DEVICE_CONFIGURATION_ERROR;
     isJ804=(seenJ804==0x3f);
-    bases=isJ804?j804Bases:Bases;
+    isT6050=(seenT6050==0x3f);
+    bases=isT6050?t6050Bases:(isJ804?j804Bases:Bases);
     b->Pcie.t8152=isJ804?1u:0u;
+    b->ChipId=isT6050?0x6050u:(isJ804?0x8152u:0x8142u);
     if(isJ804){config.chip=0x8152;config.board=0x22;}
+    else if(isT6050){config.chip=0x6050;config.board=0x22;}
     status=LoadFirmware(b);if(!NT_SUCCESS(status)){Unmap(b);return status;}
     config.board=b->BoardId;
     config.fw_rev=FirmwareRevision(b->Firmware,b->FirmwareLength);

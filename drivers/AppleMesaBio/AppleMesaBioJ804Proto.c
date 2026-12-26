@@ -325,6 +325,28 @@ static int is_all_zero_16(const uint8_t b[16])
     return acc == 0U;
 }
 
+int mesa_j804_validate_xart_window(const mesa_j804_xart_window_t *w, uint32_t gl_blocks)
+{
+    if (w == NULL || w->magic != MESA_J804_XART_WINDOW_MAGIC ||
+        w->version != MESA_J804_XART_WINDOW_VERSION ||
+        w->block_size != 4096U ||
+        w->blocks != MESA_J804_EXPECTED_XART_BLOCKS || w->blocks != gl_blocks ||
+        is_all_zero_16(w->disk_guid) || is_all_zero_16(w->part_guid))
+        return MESA_BIO_EINVAL;
+    /*
+     * LBA 0 is the protective MBR and LBA 1 the GPT header. On this 4 KiB-sector SSD the
+     * partition array ends at LBA 5 and the iSC starts at LBA 6, so the 512-byte-sector "34" is
+     * no bound here.
+     */
+    if (w->part_first_lba < 2ULL || w->part_last_lba < w->part_first_lba ||
+        w->part_last_lba >= w->disk_blocks ||
+        w->first_lba < w->part_first_lba ||
+        w->first_lba > w->part_last_lba ||
+        w->part_last_lba - w->first_lba < (uint64_t)(w->blocks - 1U))
+        return MESA_BIO_EINVAL;
+    return MESA_BIO_OK;
+}
+
 int mesa_j804_validate_handoff(const mesa_j804_handoff_t *h, size_t region_size)
 {
     uint32_t required_flags;
@@ -370,6 +392,256 @@ int mesa_j804_validate_handoff(const mesa_j804_handoff_t *h, size_t region_size)
     return MESA_BIO_OK;
 }
 
+int mesa_j804_handoff_spi_mode2(uint32_t flags)
+{
+    int is_r3 = (flags & MESA_J804_FLAG_SENSOR_R3) != 0U;
+    int force_mode2 = (flags & MESA_J804_FLAG_SPI_MODE2) != 0U;
+
+    return (!is_r3 || force_mode2) ? 1 : 0;
+}
+
+int mesa_j804_handoff_shmem_cnip(uint32_t flags)
+{
+    return ((flags & MESA_J804_FLAG_COLD_BOOT) != 0U) ? 1 : 0;
+}
+
+size_t mesa_j804_handoff_shmem_size(uint32_t flags)
+{
+    return ((flags & MESA_J804_FLAG_COLD_BOOT) != 0U)
+               ? (size_t)MESA_J804_ARENA_SHMEM_SIZE_SEPOS13
+               : (size_t)MESA_J804_ARENA_SHMEM_SIZE;
+}
+
+uint32_t mesa_j804_handoff_default_xart_guard(uint32_t flags)
+{
+    return ((flags & MESA_J804_FLAG_COLD_BOOT) != 0U) ? 0U : 1U;
+}
+
+void mesa_j804_format_board_tag(uint32_t board_tag, char out_name[5])
+{
+    size_t i;
+
+    out_name[0] = 'j';
+    out_name[1] = '8';
+    out_name[2] = '0';
+    out_name[3] = '4';
+    out_name[4] = '\0';
+    if (board_tag == 0U)
+        return;
+    for (i = 0U; i < 4U; i++) {
+        unsigned char c = (unsigned char)((board_tag >> (8U * i)) & 0xFFU);
+        if (!((c >= (unsigned char)'a' && c <= (unsigned char)'z') ||
+              (c >= (unsigned char)'0' && c <= (unsigned char)'9')))
+            return;
+    }
+    for (i = 0U; i < 4U; i++)
+        out_name[i] = (char)((board_tag >> (8U * i)) & 0xFFU);
+}
+
+int mesa_j804_format_fw_filename(uint32_t board_tag, const char *kind,
+                                 char *out, size_t out_cap)
+{
+    char board[5];
+    size_t klen;
+    size_t need;
+
+    if (kind == NULL || out == NULL || kind[0] == '\0')
+        return MESA_BIO_EINVAL;
+
+    klen = strlen(kind);
+    /* "<kind>-<4-char-board>.bin\0" */
+    if (klen > 64U)
+        return MESA_BIO_EINVAL;
+    need = klen + 1U + 4U + 4U + 1U;
+    if (out_cap < need)
+        return MESA_BIO_ENOSPC;
+
+    mesa_j804_format_board_tag(board_tag, board);
+    memcpy(out, kind, klen);
+    out[klen] = '-';
+    memcpy(out + klen + 1U, board, 4U);
+    memcpy(out + klen + 5U, ".bin", 5U);
+    return MESA_BIO_OK;
+}
+
+static int is_valid_lower_board_name(const char *name, size_t *len_out)
+{
+    size_t i;
+
+    if (name == NULL || name[0] == '\0')
+        return 0;
+    for (i = 0U; name[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (i >= MESA_J804_BOARD_NAME_MAX)
+            return 0;
+        if (!((c >= (unsigned char)'a' && c <= (unsigned char)'z') ||
+              (c >= (unsigned char)'0' && c <= (unsigned char)'9')))
+            return 0;
+    }
+    *len_out = i;
+    return 1;
+}
+
+int mesa_j804_format_fw_filename_for_board(const char *board_override,
+                                           uint32_t board_tag,
+                                           const char *kind,
+                                           char *out, size_t out_cap)
+{
+    size_t klen, blen, need;
+
+    if (kind == NULL || out == NULL || kind[0] == '\0')
+        return MESA_BIO_EINVAL;
+
+    if (board_override == NULL || board_override[0] == '\0')
+        return mesa_j804_format_fw_filename(board_tag, kind, out, out_cap);
+
+    klen = strlen(kind);
+    if (klen > 64U || !is_valid_lower_board_name(board_override, &blen))
+        return MESA_BIO_EINVAL;
+
+    need = klen + 1U + blen + 4U + 1U;
+    if (out_cap < need)
+        return MESA_BIO_ENOSPC;
+
+    memcpy(out, kind, klen);
+    out[klen] = '-';
+    memcpy(out + klen + 1U, board_override, blen);
+    memcpy(out + klen + 1U + blen, ".bin", 5U);
+    return MESA_BIO_OK;
+}
+
+/*
+ * Parse ACPI _DSD output buffer arguments (ACPI_METHOD_ARGUMENT wire format:
+ * uint16 Type, uint16 DataLength, uint8 Data[max(4, DataLength)]) for the
+ * standard Device Properties UUID (daffd814-6eba-4d8c-8a91-bc9bbf4aa301) and
+ * string property "ntasp,board". Returns lowercase ASCII [a-z0-9]{1..16}.
+ */
+typedef struct mesa_acpi_arg_view {
+    uint16_t       type;
+    const uint8_t *data;
+    size_t         data_len;
+    size_t         total_len;
+} mesa_acpi_arg_view_t;
+
+#define MESA_ACPI_ARG_STRING   1U
+#define MESA_ACPI_ARG_BUFFER   2U
+#define MESA_ACPI_ARG_PACKAGE  3U
+
+static int mesa_acpi_next_arg(const uint8_t *buf, size_t len, mesa_acpi_arg_view_t *out)
+{
+    size_t payload;
+    size_t total;
+
+    if (buf == NULL || out == NULL || len < 8U)
+        return 0;
+    out->type = mesa_le16_read(buf);
+    out->data_len = (size_t)mesa_le16_read(buf + 2U);
+    payload = (out->data_len < 4U) ? 4U : out->data_len;
+    if (payload > (size_t)-1 - 4U)
+        return 0;
+    total = 4U + payload;
+    if (total > len)
+        return 0;
+    out->data = buf + 4U;
+    out->total_len = total;
+    return 1;
+}
+
+int mesa_j804_parse_dsd_board(const uint8_t *args, size_t args_len,
+                              uint32_t arg_count,
+                              char *out, size_t out_cap)
+{
+    static const uint8_t kDsdUuid[16] = {
+        0x14U, 0xD8U, 0xFFU, 0xDAU, 0xBAU, 0x6EU, 0x8CU, 0x4DU,
+        0x8AU, 0x91U, 0xBCU, 0x9BU, 0xBFU, 0x4AU, 0xA3U, 0x01U
+    };
+    static const char kBoardKey[] = "ntasp,board";
+    size_t off = 0U;
+    uint32_t idx;
+    int found = 0;
+
+    if (args == NULL || out == NULL || out_cap < 2U)
+        return MESA_BIO_EINVAL;
+    out[0] = '\0';
+    if (arg_count < 2U || (arg_count & 1U) != 0U)
+        return MESA_BIO_EINVAL;
+
+    for (idx = 0U; idx < arg_count; idx += 2U) {
+        mesa_acpi_arg_view_t uuid_arg;
+        mesa_acpi_arg_view_t pkg_arg;
+
+        if (!mesa_acpi_next_arg(args + off, args_len - off, &uuid_arg))
+            return MESA_BIO_EINVAL;
+        off += uuid_arg.total_len;
+        if (!mesa_acpi_next_arg(args + off, args_len - off, &pkg_arg))
+            return MESA_BIO_EINVAL;
+        off += pkg_arg.total_len;
+
+        if (uuid_arg.type != MESA_ACPI_ARG_BUFFER ||
+            uuid_arg.data_len != sizeof(kDsdUuid) ||
+            memcmp(uuid_arg.data, kDsdUuid, sizeof(kDsdUuid)) != 0)
+            continue;
+
+        if (pkg_arg.type != MESA_ACPI_ARG_PACKAGE)
+            return MESA_BIO_EINVAL;
+
+        {
+            size_t poff = 0U;
+            while (poff < pkg_arg.data_len) {
+                mesa_acpi_arg_view_t entry, key, val;
+
+                if (!mesa_acpi_next_arg(pkg_arg.data + poff, pkg_arg.data_len - poff, &entry) ||
+                    entry.type != MESA_ACPI_ARG_PACKAGE)
+                    return MESA_BIO_EINVAL;
+                poff += entry.total_len;
+
+                if (!mesa_acpi_next_arg(entry.data, entry.data_len, &key))
+                    return MESA_BIO_EINVAL;
+                if (!mesa_acpi_next_arg(entry.data + key.total_len,
+                                        entry.data_len - key.total_len, &val))
+                    return MESA_BIO_EINVAL;
+                if (key.total_len + val.total_len != entry.data_len)
+                    return MESA_BIO_EINVAL;
+
+                if (key.type != MESA_ACPI_ARG_STRING ||
+                    key.data_len != sizeof(kBoardKey) ||
+                    memcmp(key.data, kBoardKey, sizeof(kBoardKey)) != 0)
+                    continue;
+
+                if (found)
+                    return MESA_BIO_EINVAL;
+                if (val.type != MESA_ACPI_ARG_STRING || val.data_len < 2U ||
+                    val.data[val.data_len - 1U] != 0U)
+                    return MESA_BIO_EINVAL;
+
+                {
+                    size_t slen = val.data_len - 1U;
+                    size_t i;
+
+                    if (slen == 0U || slen > MESA_J804_BOARD_NAME_MAX || slen + 1U > out_cap)
+                        return MESA_BIO_EINVAL;
+                    for (i = 0U; i < slen; i++) {
+                        unsigned char c = val.data[i];
+                        if (c >= (unsigned char)'A' && c <= (unsigned char)'Z')
+                            c = (unsigned char)(c - (unsigned char)'A' + (unsigned char)'a');
+                        if (!((c >= (unsigned char)'a' && c <= (unsigned char)'z') ||
+                              (c >= (unsigned char)'0' && c <= (unsigned char)'9')))
+                            return MESA_BIO_EINVAL;
+                        out[i] = (char)c;
+                    }
+                    out[slen] = '\0';
+                    found = 1;
+                }
+            }
+        }
+    }
+
+    if (off != args_len)
+        return MESA_BIO_EINVAL;
+
+    return found ? MESA_BIO_OK : MESA_BIO_ENOENT;
+}
+
 static size_t align_up_sz(size_t v, size_t align)
 {
     return (v + align - 1U) & ~(align - 1U);
@@ -385,13 +657,15 @@ static void write_shmem_entry(uint8_t *buf, size_t idx, const char fourcc[4],
     mesa_le64_write(e + 8U, (uint64_t)offset);
 }
 
-int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
-                          const uint8_t *lpol, size_t lpol_len,
-                          const uint8_t *ibot, size_t ibot_len)
+int mesa_j804_build_shmem_ex(uint8_t *buf, size_t capacity,
+                             const uint8_t *lpol, size_t lpol_len,
+                             const uint8_t *ibot, size_t ibot_len,
+                             int use_cnip)
 {
     static const size_t kPayloadBase = 0x4000U;
     static const size_t kPayloadAlign = 0x4000U;
     static const size_t kCinpMinSize = 0x8000U;
+    const char *first_fourcc = use_cnip ? "CNIP" : "CINP";
     size_t cinp_off, cinp_size;
     size_t opla_off, opla_size;
     size_t ipis_off, ipis_size;
@@ -437,12 +711,20 @@ int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
     mesa_le32_write(buf + ipis_off, (uint32_t)ibot_len);
     memcpy(buf + ipis_off + 4U, ibot, ibot_len);
 
-    write_shmem_entry(buf, 0U, "CINP", cinp_size, cinp_off);
+    write_shmem_entry(buf, 0U, first_fourcc, cinp_size, cinp_off);
     write_shmem_entry(buf, 1U, "OPLA", opla_size, opla_off);
     write_shmem_entry(buf, 2U, "IPIS", ipis_size, ipis_off);
     write_shmem_entry(buf, 3U, "llun", 0U, 0U);
 
     return MESA_BIO_OK;
+}
+
+int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
+                          const uint8_t *lpol, size_t lpol_len,
+                          const uint8_t *ibot, size_t ibot_len)
+{
+    return mesa_j804_build_shmem_ex(buf, capacity, lpol, lpol_len,
+                                    ibot, ibot_len, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -485,6 +767,52 @@ int mesa_j804_encode_shmem_reg(uint64_t dva, size_t size, mesa_j804_msg_t *out)
 
     out->msg0 = (uint64_t)MESA_SEP_EP_SHMEM |
                 (size_pages << 16) |
+                (iova_pages << 32);
+    out->msg1 = 0ULL;
+    return MESA_BIO_OK;
+}
+
+mesa_j804_msg_t mesa_j804_encode_boot_tz0(void)
+{
+    mesa_j804_msg_t m;
+
+    m.msg0 = (uint64_t)MESA_SEP_EP_BOOT |
+             ((uint64_t)MESA_SEP_BOOT_MSG_TZ0 << 16);
+    m.msg1 = 0ULL;
+    return m;
+}
+
+int mesa_j804_encode_boot_img4(uint64_t sepfw_dva, mesa_j804_msg_t *out)
+{
+    const uint64_t unit = 1ULL << MESA_SEP_IOVA_SHIFT;
+    uint64_t iova_pages;
+
+    if (out == NULL || (sepfw_dva & (unit - 1ULL)) != 0ULL)
+        return MESA_BIO_EINVAL;
+    iova_pages = sepfw_dva >> MESA_SEP_IOVA_SHIFT;
+    if (iova_pages == 0ULL || iova_pages > 0xFFFFFFFFULL)
+        return MESA_BIO_EINVAL;
+
+    out->msg0 = (uint64_t)MESA_SEP_EP_BOOT |
+                ((uint64_t)MESA_SEP_BOOT_MSG_IMG4 << 16) |
+                (iova_pages << 32);
+    out->msg1 = 0ULL;
+    return MESA_BIO_OK;
+}
+
+int mesa_j804_encode_boot_set_shmem(uint64_t shmem_dva, mesa_j804_msg_t *out)
+{
+    const uint64_t unit = 1ULL << MESA_SEP_IOVA_SHIFT;
+    uint64_t iova_pages;
+
+    if (out == NULL || (shmem_dva & (unit - 1ULL)) != 0ULL)
+        return MESA_BIO_EINVAL;
+    iova_pages = shmem_dva >> MESA_SEP_IOVA_SHIFT;
+    if (iova_pages == 0ULL || iova_pages > 0xFFFFFFFFULL)
+        return MESA_BIO_EINVAL;
+
+    out->msg0 = (uint64_t)MESA_SEP_EP_SHMEM |
+                ((uint64_t)MESA_SEP_SHMEM_MSG_SET << 16) |
                 (iova_pages << 32);
     out->msg1 = 0ULL;
     return MESA_BIO_OK;

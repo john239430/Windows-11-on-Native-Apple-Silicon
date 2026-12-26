@@ -33,6 +33,21 @@ extern "C" {
 #define MESA_XART_GUARD_ENTRY_SIZE  32U
 #define MESA_XART_GUARD_MAX_OWNED   256U
 
+/*
+ * One-record rewrite window (port of Aurora Linux xart_guard.rs). Creating
+ * and first designating Windows' identity keybag makes the enclave rewrite one
+ * existing kind-4 session record that Windows did not create. Inside a window
+ * the guard lets that rewrite through after the record's previous value is
+ * saved by io.save_previous(); never a delete, never a root, at most one
+ * window per boot and MESA_XART_MAX_SETUP_REWRITES rewrites in all.
+ */
+#define MESA_XART_WINDOW_NONE           0U
+#define MESA_XART_WINDOW_POLICY_CHANGE  1U  /* first designate of an existing bag */
+#define MESA_XART_WINDOW_KEYBAG_CREATE  2U  /* CREATE_KEYBAG exchange             */
+#define MESA_XART_WINDOW_KEYBAG_SETUP   4U  /* COPY_KEYBAG + first activation     */
+#define MESA_XART_POLICY_KIND           4U
+#define MESA_XART_MAX_SETUP_REWRITES    3U
+
 typedef struct mesa_xart_key {
     uint8_t kind;      /* 1..2 root (uuid == 0), 3..4 session */
     uint8_t uuid[16];
@@ -64,6 +79,9 @@ typedef struct mesa_xart_io_ops {
     /* Optional persistence for Windows' AXGO owned-session-key list. */
     int (*load_owned_list)(void *ctx, uint8_t *buf, size_t cap, size_t *out_len);
     int (*append_owned_entry)(void *ctx, const uint8_t entry[MESA_XART_GUARD_ENTRY_SIZE]);
+    /* Durably saves an existing record's value before a window rewrite. */
+    int (*save_previous)(void *ctx, const mesa_xart_key_t *key,
+                         const uint8_t *value, size_t len, uint8_t why);
 } mesa_xart_io_ops_t;
 
 typedef struct mesa_xart_guard {
@@ -75,6 +93,13 @@ typedef struct mesa_xart_guard {
     mesa_xart_key_t owned[MESA_XART_GUARD_MAX_OWNED];
     uint32_t        refusals;
     uint32_t        adoptions;
+    /* One-record rewrite window (see MESA_XART_WINDOW_*) */
+    uint8_t         window;          /* window open now */
+    uint8_t         window_started;  /* this boot's window has been opened */
+    uint8_t         window_used;
+    uint32_t        setup_rewrites;
+    size_t          read_count;      /* existing records the enclave read */
+    mesa_xart_key_t read_keys[MESA_XART_SLOT_COUNT];
 } mesa_xart_guard_t;
 
 typedef struct mesa_xart_store {
@@ -109,6 +134,11 @@ void mesa_xart_guard_encode_entry(const mesa_xart_key_t *key,
                                   uint8_t out[MESA_XART_GUARD_ENTRY_SIZE]);
 int  mesa_xart_guard_decode_entry(const uint8_t entry[MESA_XART_GUARD_ENTRY_SIZE],
                                   mesa_xart_key_t *out);
+
+/* Rewrite window: open returns 1 only for this boot's first window. */
+int  mesa_xart_guard_window_open(mesa_xart_store_t *store, uint8_t why);
+void mesa_xart_guard_window_set(mesa_xart_store_t *store, uint8_t why);
+void mesa_xart_guard_window_close(mesa_xart_store_t *store);
 
 /* Store lifecycle & operations */
 int mesa_xart_store_open(mesa_xart_store_t *store,

@@ -802,6 +802,31 @@ static void test_s2r_sequence(void)
     CHECK(asi_dcp_s2r_layout_t6031.pmc_dcp == 0u && asi_dcp_s2r_layout_t6031.no_secure_port == 1u);
     CHECK(asi_dcp_s2r_layout_t6031.fe_first == 1u);
     CHECK(asi_dcp_s2r_layout_t6031.has_ps_wr_dis == 0u);
+
+    /* Verify M4 family (T8132 / T6040 / T6041) S2R power layouts against
+     * Linux sleep.c, t8132-pmgr.dtsi, and t6040-pmgr.dtsi. */
+    CHECK(asi_dcp_s2r_layout_t8132.disp_cpu == 0x10000u);
+    CHECK(asi_dcp_s2r_layout_t8132.disp_fe == 0x248u);
+    CHECK(asi_dcp_s2r_layout_t8132.disp_sys == 0x240u);
+    CHECK(asi_dcp_s2r_layout_t8132.ret_ff == 0x104cu);
+    CHECK(asi_dcp_s2r_layout_t8132.ret_mem == 0x1070u);
+    CHECK(asi_dcp_s2r_layout_t8132.dcp_streams == ((1u << 23) | (1u << 24)));
+    CHECK(asi_dcp_s2r_layout_t8132.disp_streams == ((1u << 0) | (1u << 16)));
+    CHECK(asi_dcp_s2r_layout_t8132.fe_first == 0u &&
+          asi_dcp_s2r_layout_t8132.has_ps_wr_dis == 0u &&
+          asi_dcp_s2r_layout_t8132.panel_off_only == 1u);
+
+    CHECK(asi_dcp_s2r_layout_t6040.disp_cpu == 0x10000u);
+    CHECK(asi_dcp_s2r_layout_t6040.disp_fe == 0x368u);
+    CHECK(asi_dcp_s2r_layout_t6040.disp_sys == 0x258u);
+    CHECK(asi_dcp_s2r_layout_t6040.ret_ff == 0u &&
+          asi_dcp_s2r_layout_t6040.ret_mem == 0u);
+    CHECK(asi_dcp_s2r_layout_t6040.dcp_streams == (1u << 23));
+    CHECK(asi_dcp_s2r_layout_t6040.disp_streams == ((1u << 0) | (1u << 16)));
+    CHECK(asi_dcp_s2r_layout_t6040.panel_off_only == 1u);
+
+    CHECK(memcmp(&asi_dcp_s2r_layout_t6040, &asi_dcp_s2r_layout_t6041,
+                 sizeof(asi_dcp_s2r_layout_t6040)) == 0);
 }
 
 int main(void)

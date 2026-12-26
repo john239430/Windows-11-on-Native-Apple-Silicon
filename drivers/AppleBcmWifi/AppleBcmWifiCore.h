@@ -1708,6 +1708,15 @@ struct apple_bcm_wifi_manifest {
         files[APPLE_BCM_WIFI_MANIFEST_ROLE_COUNT];
 };
 
+/* Optional live-ADT machine identity passed by the Windows driver so any
+ * Broadcom MacBook board whose live ADT target-type + brcm,board-type /
+ * module-instance matches the staged manifest is admitted dynamically. */
+struct apple_bcm_wifi_adt_identity {
+    char target[APPLE_BCM_WIFI_MANIFEST_FIELD];
+    char compatible[APPLE_BCM_WIFI_MANIFEST_FIELD];
+    char board_type[APPLE_BCM_WIFI_MANIFEST_FIELD];
+};
+
 /* Parses and validates Json[0..JsonLength) against the schema-2 contract
  * (identity fields, OTP field patterns, firmware_source.wifi_family
  * derivation, and per-role source_name conventions for the Wi-Fi roles).
@@ -1719,6 +1728,10 @@ struct apple_bcm_wifi_manifest {
 int AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
                               struct apple_bcm_wifi_manifest *Out,
                               char *Error, size_t ErrorSize);
+int AppleBcmWifiManifestParseForMachine(
+    const char *Json, size_t JsonLength,
+    const struct apple_bcm_wifi_adt_identity *LiveMachine,
+    struct apple_bcm_wifi_manifest *Out, char *Error, size_t ErrorSize);
 /* Convenience accessor mirroring the Python validator's role lookup. */
 const struct apple_bcm_wifi_manifest_file *AppleBcmWifiManifestGetFile(
     const struct apple_bcm_wifi_manifest *Manifest,

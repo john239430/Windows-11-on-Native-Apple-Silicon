@@ -13,6 +13,7 @@
 
 static const NTASI_ISP_DIRECT_BACKEND *const g_DirectBackends[] = {
     &g_AppleIspBackendT6030,
+    &g_AppleIspBackendT6034,
     &g_AppleIspBackendT6031,
     &g_AppleIspBackendT8142,
 };

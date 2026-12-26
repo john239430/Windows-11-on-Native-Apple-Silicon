@@ -31,7 +31,10 @@
     registry key (FirmwareSha256, REG_BINARY) required by AppleCentauriBus.sys.
 
 .PARAMETER CentauriModel
-    Apple model prefix for the N1 Centauri FTAB filename (default: j813).
+    Apple model prefix for the N1 Centauri FTAB filename. When omitted, the
+    script auto-detects the running machine's SMBIOS BaseBoardProduct (e.g.
+    J815AP -> j815, J714sAP -> j714s, J804AP -> j804) before falling back to a
+    single staged FTAB or j813.
 .PARAMETER KeepList
     File of extra relative paths or wildcards (one per line, # comments) under
     Destination that must survive a restage unchanged, even when the new
@@ -625,15 +628,40 @@ try {
         }
 
         if ($ProvisionCentauriHash) {
-            $centauriKey = "apple/centauri/$CentauriModel-ftab.bin"
-            if (-not $PSBoundParameters.ContainsKey('CentauriModel') -and -not $verifiedByName.ContainsKey($centauriKey)) {
-                $avail = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/centauri/*-ftab.bin' })
-                if ($avail.Count -eq 1) {
-                    $centauriKey = $avail[0].RelativePath
+            $resolvedModel = $CentauriModel
+            if (-not $PSBoundParameters.ContainsKey('CentauriModel')) {
+                $biosKey = 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'
+                $detectedModel = $null
+                if (Test-Path -LiteralPath $biosKey) {
+                    try {
+                        $boardProduct = (Get-ItemProperty -LiteralPath $biosKey -Name 'BaseBoardProduct' -ErrorAction Stop).BaseBoardProduct
+                        if (-not [string]::IsNullOrWhiteSpace($boardProduct)) {
+                            $candidate = $boardProduct.Trim().ToLowerInvariant()
+                            if ($candidate.EndsWith('ap') -and $candidate.Length -gt 2) {
+                                $candidate = $candidate.Substring(0, $candidate.Length - 2)
+                            }
+                            if ($candidate -cmatch '^[jk][0-9]+[a-z]*$') {
+                                $detectedModel = $candidate
+                            }
+                        }
+                    } catch {
+                        $detectedModel = $null
+                    }
+                }
+                if ($null -ne $detectedModel -and $verifiedByName.ContainsKey("apple/centauri/$detectedModel-ftab.bin")) {
+                    $resolvedModel = $detectedModel
+                } elseif (-not $verifiedByName.ContainsKey("apple/centauri/$resolvedModel-ftab.bin")) {
+                    $avail = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/centauri/*-ftab.bin' })
+                    if ($avail.Count -eq 1) {
+                        $centauriKey = $avail[0].RelativePath
+                    }
                 }
             }
+            if (-not (Get-Variable -Name 'centauriKey' -Scope Local -ErrorAction SilentlyContinue)) {
+                $centauriKey = "apple/centauri/$resolvedModel-ftab.bin"
+            }
             if ($centauriKey -cnotmatch '^apple/centauri/[jk][0-9]+[a-z]*-ftab\.bin$') {
-                throw "Invalid CentauriModel identifier: '$CentauriModel'"
+                throw "Invalid CentauriModel identifier: '$resolvedModel'"
             }
             if (-not $verifiedByName.ContainsKey($centauriKey)) {
                 throw "Cannot provision Centauri hash: '$centauriKey' is absent from staged vendorfw."

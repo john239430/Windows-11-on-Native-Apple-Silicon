@@ -97,6 +97,9 @@ typedef struct _APPLE_SERIAL_CONTEXT {
      * decides who is allowed to complete the request; PendingReadRequest/
      * Buffer/Length are the WDF-specific payload that decision acts on. */
     apple_serial_pending_read_t PendingReadState;
+    /* DISPATCH_LEVEL lock covering publication, cancel registration and
+     * unregistration. The interrupt lock only protects the UART/ring. */
+    WDFSPINLOCK PendingReadLock;
     WDFREQUEST PendingReadRequest;
     PUCHAR PendingReadBuffer;
     size_t PendingReadLength;

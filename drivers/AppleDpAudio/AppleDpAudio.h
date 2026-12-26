@@ -16,7 +16,7 @@
 #include "AppleDcpAvAudioCore.h"
 
 #define DP_AUDIO_POOL_TAG           'uApD' /* 'DpAu' */
-#define DP_AUDIO_MAX_PORTS          2u
+#define DP_AUDIO_MAX_PORTS          4u
 #define DP_AUDIO_ISOC_DART_SID      30u
 #define DP_AUDIO_DART_PAGE_SIZE     16384u /* 16 KiB Apple T8110 DART page */
 #define DP_AUDIO_DART_MAX_PA        0x3FFFFFFFFFFLL /* 42-bit output addresses */
@@ -28,15 +28,21 @@
  *   0x00140000 .. 0x001FFFFF : RTKit crashlog/syslog/ioreport/oslog buffers
  *   0x00200000 .. 0x003FFFFF : Port 0 (dcpext0 / dp-audio1) cyclic ring (up to 2 MiB)
  *   0x00400000 .. 0x005FFFFF : Port 1 (dcpext1 / dp-audio2) cyclic ring (up to 2 MiB)
+ *   0x00600000 .. 0x007FFFFF : Port 2 (dcpext2 / dp-audio3) cyclic ring (up to 2 MiB)
+ *   0x00800000 .. 0x009FFFFF : Port 3 (dcpext3 / dp-audio4) cyclic ring (up to 2 MiB)
  *   0x10000000000+           : Preloaded SIO firmware segment-ranges (__TEXT/__DATA)
  */
-#define DP_AUDIO_SIO_SHMEM_IOVA      UINT64_C(0x00100000)
-#define DP_AUDIO_SIO_RTKIT_IOVA_BASE UINT64_C(0x00140000)
-#define DP_AUDIO_SIO_PORT0_RING_IOVA UINT64_C(0x00200000)
-#define DP_AUDIO_SIO_PORT1_RING_IOVA UINT64_C(0x00400000)
-#define DP_AUDIO_SIO_MAX_PT_PAGES    16u
-#define DP_AUDIO_SIO_MAX_RTK_BUFS    8u
-#define DP_AUDIO_SIO_DESC_STRIDE     16u /* desc indices [0..15] port 0, [16..31] port 1 */
+#define DP_AUDIO_SIO_SHMEM_IOVA            UINT64_C(0x00100000)
+#define DP_AUDIO_SIO_RTKIT_IOVA_BASE       UINT64_C(0x00140000)
+#define DP_AUDIO_SIO_PORT_RING_IOVA_BASE   UINT64_C(0x00200000)
+#define DP_AUDIO_SIO_PORT_RING_IOVA_STRIDE UINT64_C(0x00200000)
+#define DP_AUDIO_SIO_PORT_RING_IOVA(idx) \
+    (DP_AUDIO_SIO_PORT_RING_IOVA_BASE + (UINT64)(idx) * DP_AUDIO_SIO_PORT_RING_IOVA_STRIDE)
+#define DP_AUDIO_SIO_MAX_PT_PAGES          16u
+#define DP_AUDIO_SIO_MAX_RTK_BUFS          8u
+#define DP_AUDIO_SIO_DESC_STRIDE           16u /* desc slices [0..15], [16..31], [32..47], [48..63] */
+
+C_ASSERT(DP_AUDIO_MAX_PORTS * DP_AUDIO_SIO_DESC_STRIDE <= NTASI_SIO_MAX_DESC_SLOTS);
 
 /* T8110 DART registers (16 KiB pages).
  * Matches Linux drivers/iommu/apple-dart.c and Glass AppleDartT8110DomainCore.h. */
@@ -188,7 +194,7 @@ struct _DP_AUDIO_DEVICE;
 
 typedef struct _DP_AUDIO_PORT {
     struct _DP_AUDIO_DEVICE *Device;
-    ULONG                    PortIndex; /* 0 = dcpext0 (dp-audio1), 1 = dcpext1 (dp-audio2) */
+    ULONG                    PortIndex; /* 0..3 = dcpext0..3 (dp-audio1..4) */
     BOOLEAN                  Present;
 
     /* ADMAC backend MMIO mappings (T8142: admac, isoc-dart, ced, ssw, pmgr) */
@@ -213,8 +219,8 @@ typedef struct _DP_AUDIO_PORT {
     BOOLEAN               HasTunables;
 
     /* SIO-DMA backend per-port state (guarded by Device->Sio.MboxLock + HwLock) */
-    ULONG            SioChan;          /* 0x66 or 0x68 */
-    ULONG            SioDescBase;      /* 0 for port 0, 16 for port 1 */
+    ULONG            SioChan;          /* e.g. 0x66, 0x68, 0x6A, 0x6C */
+    ULONG            SioDescBase;      /* PortIndex * DP_AUDIO_SIO_DESC_STRIDE */
     BOOLEAN          SioConfigured;
     BOOLEAN          SioRunning;
     BOOLEAN          SioTerminating;

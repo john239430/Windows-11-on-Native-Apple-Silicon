@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayDirectPlatform.h"
 #include "AppleDisplayDirectCore.h"
+#include "../../common/adt/AppleAdtCore.h"
+#if defined(_M_ARM64) || defined(__aarch64__)
+#include <intrin.h>
+#endif
 #if APPLE_DISPLAY_DIRECT_SESSION
 /* Only AppleDisplay.sys builds the session gates; AppleAgxWddm compiles this
  * file without them (tests/DIRECT-GATE-FAILURE-MODEL.md item 15). */
@@ -306,24 +310,128 @@ static const struct asi_dcp_board_config *J813MatchResources(
                : NULL;
 }
 
-/* J813 and J815 have identical display resources. Before POST ownership
- * the shared DART mapping can span more than one frame, and the panel
- * dimensions are unavailable. Mu's SmbiosInfoDxe publishes the first ADT
- * root compatible string as the SMBIOS Type 2 product. Only an exact match
- * can override the length heuristic on this path. */
-static BOOLEAN DirectFirmwareReportsJ813(VOID)
+/* Shared-window board families (T8142: J813/J815/J704; T6030: J514s/J516s;
+ * T6031/T6034: J514c/J516c/J514m/J516m; T8132: J713/J715/J604;
+ * T6040/T6041: J614s/J616s/J614c/J616c) have identical display MMIO windows.
+ * Resolve from live Aura EL2 ADT target-type FIRST, then SMBIOS Type 2
+ * BaseBoardProduct, before falling back to the framebuffer-length heuristic. */
+typedef struct _DIRECT_ADT_TARGET_QUERY {
+    char TargetType[32];
+    BOOLEAN Found;
+} DIRECT_ADT_TARGET_QUERY;
+
+static int DirectAdtTargetCallback(
+    const char *const *Path,
+    const uint32_t *PathLen,
+    uint32_t Depth,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize,
+    uint32_t PropRawSize,
+    void *UserCtx)
 {
-    static const WCHAR Compatible[] = L"J813AP";
+    DIRECT_ADT_TARGET_QUERY *Q = (DIRECT_ADT_TARGET_QUERY *)UserCtx;
+    uint32_t i;
+    uint32_t out = 0u;
+
+    (void)Path;
+    (void)PathLen;
+    (void)PropRawSize;
+    if (Depth == 0u && AppleAdtStrEq(PropName, 32u, "target-type") &&
+        PropSize > 0u) {
+        for (i = 0u; i < PropSize && out + 1u < sizeof(Q->TargetType); ++i) {
+            uint8_t ch = PropVal[i];
+            if (ch == 0u)
+                break;
+            Q->TargetType[out++] = (char)ch;
+        }
+        Q->TargetType[out] = '\0';
+        Q->Found = (out > 0u) ? TRUE : FALSE;
+        return 0;
+    }
+    return 1;
+}
+
+static const struct asi_dcp_board_config *DirectAdtLookupBoard(
+    _In_ const struct asi_dcp_board_config *Detected)
+{
+#if defined(_M_ARM64) || defined(__aarch64__)
+    PHYSICAL_ADDRESS AdtPhys;
+    uint64_t Mmfr0;
+    uint64_t AdtPa;
+    const uint8_t *Probe;
+    DIRECT_ADT_TARGET_QUERY Query;
+
+    if (Detected == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return NULL;
+
+    Mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    AdtPa = AppleAdtAuraEl2PaFromMmfr0(Mmfr0);
+    AdtPhys.QuadPart = (LONGLONG)AdtPa;
+    Probe = (const uint8_t *)MmMapIoSpaceEx(AdtPhys, APPLE_ADT_PROBE_BYTES,
+                                            PAGE_READONLY);
+    if (Probe == NULL)
+        return NULL;
+
+    RtlZeroMemory(&Query, sizeof(Query));
+    (VOID)AppleAdtWalkProps(Probe, APPLE_ADT_PROBE_BYTES,
+                            DirectAdtTargetCallback, &Query);
+    MmUnmapIoSpace((PVOID)Probe, APPLE_ADT_PROBE_BYTES);
+
+    if (!Query.Found)
+        return NULL;
+    return asi_dcp_board_lookup_by_target_type(Query.TargetType, Detected);
+#else
+    UNREFERENCED_PARAMETER(Detected);
+    return NULL;
+#endif
+}
+
+static const struct asi_dcp_board_config *DirectFirmwareLookupBoard(
+    _In_ const struct asi_dcp_board_config *Detected)
+{
+    static const struct {
+        const WCHAR *Product;
+        ULONG Bytes;
+        const struct asi_dcp_board_config *Board;
+    } kBoardMap[] = {
+        { L"J813AP",  sizeof(L"J813AP"),  &asi_dcp_board_j813  },
+        { L"J815AP",  sizeof(L"J815AP"),  &asi_dcp_board_j815  },
+        { L"J704AP",  sizeof(L"J704AP"),  &asi_dcp_board_j704  },
+        { L"J514sAP", sizeof(L"J514sAP"), &asi_dcp_board_j514s },
+        { L"J516sAP", sizeof(L"J516sAP"), &asi_dcp_board_j516s },
+        { L"J514cAP", sizeof(L"J514cAP"), &asi_dcp_board_j514c },
+        { L"J516cAP", sizeof(L"J516cAP"), &asi_dcp_board_j516c },
+        { L"J514mAP", sizeof(L"J514mAP"), &asi_dcp_board_j514m },
+        { L"J516mAP", sizeof(L"J516mAP"), &asi_dcp_board_j516m },
+        { L"J313AP",  sizeof(L"J313AP"),  &asi_dcp_board_j313  },
+        { L"J804AP",  sizeof(L"J804AP"),  &asi_dcp_board_j804  },
+        { L"J713AP",  sizeof(L"J713AP"),  &asi_dcp_board_j713  },
+        { L"J715AP",  sizeof(L"J715AP"),  &asi_dcp_board_j715  },
+        { L"J604AP",  sizeof(L"J604AP"),  &asi_dcp_board_j604  },
+        { L"J614sAP", sizeof(L"J614sAP"), &asi_dcp_board_j614s },
+        { L"J616sAP", sizeof(L"J616sAP"), &asi_dcp_board_j616s },
+        { L"J614cAP", sizeof(L"J614cAP"), &asi_dcp_board_j614c },
+        { L"J616cAP", sizeof(L"J616cAP"), &asi_dcp_board_j616c },
+    };
     UNICODE_STRING Path;
     UNICODE_STRING Name;
     union {
         KEY_VALUE_PARTIAL_INFORMATION Info;
-        UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(Compatible)];
+        UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 64];
     } Value;
     OBJECT_ATTRIBUTES Attributes;
     HANDLE Key;
     ULONG Bytes;
     NTSTATUS Status;
+    const struct asi_dcp_board_config *AdtExact;
+
+    if (Detected == NULL)
+        return NULL;
+
+    AdtExact = DirectAdtLookupBoard(Detected);
+    if (AdtExact != NULL)
+        return AdtExact;
 
     RtlInitUnicodeString(&Path,
                          L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\BIOS");
@@ -333,22 +441,29 @@ static BOOLEAN DirectFirmwareReportsJ813(VOID)
                                NULL, NULL);
     Status = ZwOpenKey(&Key, KEY_QUERY_VALUE, &Attributes);
     if (!NT_SUCCESS(Status))
-        return FALSE;
+        return NULL;
 
     Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation,
                              &Value, sizeof(Value), &Bytes);
     ZwClose(Key);
-    return NT_SUCCESS(Status) && Bytes <= sizeof(Value) &&
-           Bytes >= FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) +
-                        sizeof(Compatible) &&
-           Value.Info.Type == REG_SZ &&
-           Value.Info.DataLength == sizeof(Compatible) &&
-           RtlCompareMemory(Value.Info.Data, Compatible, sizeof(Compatible)) ==
-               sizeof(Compatible);
+    if (!NT_SUCCESS(Status) || Bytes > sizeof(Value) ||
+        Value.Info.Type != REG_SZ)
+        return NULL;
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kBoardMap); i++) {
+        if (Value.Info.DataLength == kBoardMap[i].Bytes &&
+            RtlCompareMemory(Value.Info.Data, kBoardMap[i].Product,
+                             kBoardMap[i].Bytes) == kBoardMap[i].Bytes &&
+            kBoardMap[i].Board->windows[ASI_DIRECT_DISP_0].start ==
+                Detected->windows[ASI_DIRECT_DISP_0].start) {
+            return kBoardMap[i].Board;
+        }
+    }
+    return NULL;
 }
 
-/* Map the windows read-only, collect, unmap. *Board may be refined from the
- * framebuffer length (J815 against J813). */
+/* Map the windows read-only, collect, unmap. *Board may be refined from
+ * SMBIOS BaseBoardProduct or framebuffer length. */
 static VOID J813ProbeCollect(_Inout_ const struct asi_dcp_board_config **BoardInOut,
                              _Inout_ struct asi_direct_probe_result *Result)
 {
@@ -383,14 +498,15 @@ static VOID J813ProbeCollect(_Inout_ const struct asi_dcp_board_config **BoardIn
         Io.unmap_table = J813UnmapTable;
         Io.os_ram_overlaps = J813OsRamOverlaps;
         (VOID)asi_direct_probe_collect_ex(Board, &Io, Result);
-        if (Result->fb_status == ASI_DIRECT_OK) {
-            const struct asi_dcp_board_config *Candidate =
-                asi_dcp_board_refine_from_fb_length(Board, Result->fb_length);
+        {
+            const struct asi_dcp_board_config *Exact =
+                DirectFirmwareLookupBoard(Board);
 
-            if (Board != &asi_dcp_board_j813 ||
-                Candidate != &asi_dcp_board_j815 ||
-                !DirectFirmwareReportsJ813()) {
-                Board = Candidate;
+            if (Exact != NULL) {
+                Board = Exact;
+            } else if (Result->fb_status == ASI_DIRECT_OK) {
+                Board = asi_dcp_board_refine_from_fb_length(Board,
+                                                            Result->fb_length);
             }
         }
     }
@@ -442,6 +558,14 @@ static NTSTATUS J813ProbeStartKnownInventory(
         return STATUS_SUCCESS;
     }
     *Handled = TRUE;
+
+    {
+        const struct asi_dcp_board_config *Exact =
+            DirectFirmwareLookupBoard(Board);
+        if (Exact != NULL) {
+            Board = Exact;
+        }
+    }
 
     Result = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Result),
                              J813_POOL_TAG);

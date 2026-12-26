@@ -538,17 +538,29 @@ AppleSmcGpioReadBoardDsd(
                                               Argument));
 
     status = evalStatus;
+    Context->AllowedPinMask = NTASI_SMCGPIO_ALLOWED_MASK;
     if (NT_SUCCESS(status) &&
         ntasi_agx_dsd_parse_named_u32(
             output->Argument, argumentsSize, output->Count,
             "ntasp,smc-gpio-pin-afe-reset", &pin) != NTASI_AGX_DSD_OK)
         status = STATUS_NOT_FOUND;
     if (NT_SUCCESS(status) &&
-        ntasi_smcgpio_mtp_reset_mask(pin, &mask) != NTASI_SMCGPIO_OK)
+        ntasi_smcgpio_mtp_reset_mask_any(pin, &mask) != NTASI_SMCGPIO_OK)
         status = STATUS_INVALID_PARAMETER;
     Context->MtpResetMaskStatus = status;
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
         Context->MtpResetMask = mask;
+        Context->AllowedPinMask |= (UINT64)mask;
+    }
+    if (NT_SUCCESS(evalStatus)) {
+        uint32_t stmPin = 0;
+        if (ntasi_agx_dsd_parse_named_u32(
+                output->Argument, argumentsSize, output->Count,
+                "ntasp,smc-gpio-pin-stm-reset", &stmPin) == NTASI_AGX_DSD_OK &&
+            ntasi_smcgpio_pin_valid(stmPin)) {
+            Context->AllowedPinMask |= (UINT64_C(1) << stmPin);
+        }
+    }
 
     status = evalStatus;
     if (NT_SUCCESS(status)) {
@@ -813,7 +825,9 @@ AppleSmcGpioReleaseResetPinsAtStart(
 
         if ((mask & (1UL << pin)) == 0)
             continue;
-        if (!ntasi_smcgpio_pin_allowed(pin) ||
+        if (!ntasi_smcgpio_pin_allowed_in_mask(
+                pin, Context->AllowedPinMask != 0 ? Context->AllowedPinMask
+                                                  : NTASI_SMCGPIO_ALLOWED_MASK) ||
             ntasi_smcgpio_key_for_pin_format(pin, Context->KeyFormat,
                                                  &smcKey) != NTASI_SMCGPIO_OK) {
             Context->ReleaseAtStartStatus = STATUS_INVALID_PARAMETER;
@@ -1080,8 +1094,11 @@ AppleSmcGpioConnectIoPins(
     }
     for (index = 0; index < ConnectParameters->PinCount; index++) {
         PIN_NUMBER pin = ConnectParameters->PinNumberTable[index];
+        uint64_t allowedMask = context->AllowedPinMask != 0
+                                   ? context->AllowedPinMask
+                                   : NTASI_SMCGPIO_ALLOWED_MASK;
 
-        if (!ntasi_smcgpio_pin_allowed(pin)) {
+        if (!ntasi_smcgpio_pin_allowed_in_mask(pin, allowedMask)) {
             SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
                         "refusing unpublished SMC GPIO pin %u\n",
                         (unsigned)pin);
@@ -1184,10 +1201,12 @@ AppleSmcGpioWriteGpioPinsUsingMask(
     /* The host-tested policy core refuses the whole request before any
      * pin is driven if it names an overlapping, unconnected, or
      * unpublished pin. */
-    plan = ntasi_smcgpio_plan_mask_write(WriteParameters->SetMask,
-                                         WriteParameters->ClearMask,
-                                         context->ConnectedMask, ops,
-                                         RTL_NUMBER_OF(ops), &count);
+    plan = ntasi_smcgpio_plan_mask_write_allowed(
+        WriteParameters->SetMask, WriteParameters->ClearMask,
+        context->ConnectedMask,
+        context->AllowedPinMask != 0 ? context->AllowedPinMask
+                                     : NTASI_SMCGPIO_ALLOWED_MASK,
+        ops, RTL_NUMBER_OF(ops), &count);
     if (plan == NTASI_SMCGPIO_ERR_REFUSED) {
         SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
                     "refusing write set=%llx clear=%llx connected=%llx\n",

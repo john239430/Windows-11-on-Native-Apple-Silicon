@@ -215,9 +215,40 @@ struct ntasi_tas2764_amp_desc {
 };
 
 #define NTASI_TAS2764_J414S_AMP_COUNT 6u
+#define NTASI_TAS2764_J413_AMP_COUNT  4u
+#define NTASI_TAS2764_J415_AMP_COUNT  6u
+#define NTASI_TAS2764_J493_AMP_COUNT  4u
+#define NTASI_TAS2764_J713_AMP_COUNT  4u
+#define NTASI_TAS2764_J715_AMP_COUNT  6u
+#define NTASI_TAS2764_J604_AMP_COUNT  6u
+#define NTASI_TAS2764_J614_J616_AMP_COUNT 6u
+#define NTASI_TAS2764_J773_AMP_COUNT  1u
 
 extern const struct ntasi_tas2764_amp_desc
     ntasi_tas2764_j414s_amps[NTASI_TAS2764_J414S_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j413_amps[NTASI_TAS2764_J413_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j415_amps[NTASI_TAS2764_J415_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j493_amps[NTASI_TAS2764_J493_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j713_amps[NTASI_TAS2764_J713_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j715_amps[NTASI_TAS2764_J715_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j604_amps[NTASI_TAS2764_J604_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j614_j616_amps[NTASI_TAS2764_J614_J616_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j773_amps[NTASI_TAS2764_J773_AMP_COUNT];
+
+/* Lookup verified TAS2764/SN012776 amp table by lowercase board codename
+ * across M1-M4 MacBook siblings (j314s/c, j316s/c, j413, j415, j493, j414s/c,
+ * j416s/c, j504, j613, j615, j514s/c/m, j516s/c/m, j713, j715, j604, j614s/c,
+ * j616s/c, j773g/s). Returns NULL for unknown boards. */
+const struct ntasi_tas2764_amp_desc *
+ntasi_tas2764_amps_for_board(const char *board, size_t *count_out);
 
 /* -- write-script representation ---------------------------------------- */
 

@@ -39,10 +39,15 @@ static PVOID AppleMcaJackBus(PNTASI_MCA_ADAPTER Adapter)
 
 static ULONG AppleMcaJackResetPin(PNTASI_MCA_ADAPTER Adapter)
 {
+    if (Adapter->J316s)
+        return NTASI_MCA_J316S_GPIO_NUB_JACK_RESET;
+    if (Adapter->JackResetNubGpioFromAcpi)
+        return Adapter->JackResetNubGpio;
+    if (Adapter->IsT6031)
+        return NTASI_MCA_T6031_GPIO_NUB_JACK_RESET;
     if (Adapter->IsT6030)
         return NTASI_MCA_T6030_GPIO_NUB_JACK_RESET;
-    return Adapter->J316s ? NTASI_MCA_J316S_GPIO_NUB_JACK_RESET
-                          : NTASI_MCA_GPIO_NUB_JACK_RESET;
+    return NTASI_MCA_GPIO_NUB_JACK_RESET;
 }
 
 BOOLEAN AppleMcaHeadphoneRouteSafe(PNTASI_MCA_ADAPTER Adapter)
@@ -444,6 +449,7 @@ NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter)
      * speaker path raises. */
     status = AppleMcaPmgrRaise(
         Adapter, Adapter->J316s ? NTASI_MCA_J316S_PS_I2C2 :
+                 Adapter->IsT6031 ? NTASI_MCA_T6031_PS_I2C2 :
                  Adapter->IsT6030 ? NTASI_MCA_T6030_PS_I2C2 : NTASI_MCA_PS_I2C2);
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.JackStatus = status;

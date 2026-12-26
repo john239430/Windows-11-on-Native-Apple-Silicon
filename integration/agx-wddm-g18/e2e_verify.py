@@ -13,9 +13,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]  # .../Glass
 UNIF_ROOT = ROOT.parent                      # .../j804/work/unification
-MESA_ROOT = UNIF_ROOT / "mesa"
-MU_ROOT = UNIF_ROOT / "mu"
-AURA_ROOT = UNIF_ROOT / "aura"
+MESA_ROOT = Path(os.environ.get("AURORA_MESA_ROOT", UNIF_ROOT / "mesa"))
+MESA_LIB_DIR = (
+    MESA_ROOT / "src/aurora/lib"
+    if (MESA_ROOT / "src/aurora/lib").is_dir()
+    else MESA_ROOT / "src/asahi/lib"
+)
+MU_ROOT = Path(os.environ.get("AURORA_MU_ROOT", UNIF_ROOT / "mu"))
+AURA_ROOT = Path(os.environ.get("AURORA_AURA_ROOT", UNIF_ROOT / "aura"))
 
 C_SOURCES = [
     ROOT / "integration/agx-wddm-g18/e2e_verify.c",
@@ -72,7 +77,7 @@ C_SOURCES = [
     ROOT / "drivers/AppleDisplay/AppleDisplayDirectSessionCore.c",
     ROOT / "drivers/AppleDisplay/AppleDisplayDirectScanoutCore.c",
     ROOT / "drivers/AppleDisplay/AppleDisplayModeCore.c",
-    MESA_ROOT / "src/asahi/lib/agx_d3dkmt_core.c",
+    MESA_LIB_DIR / "agx_d3dkmt_core.c",
 ]
 
 INCLUDES = [
@@ -96,19 +101,36 @@ INCLUDES = [
     ROOT / "drivers/AppleDcp",
     ROOT / "drivers/AppleRtkit",
     ROOT / "drivers/AppleDisplay",
-    MESA_ROOT / "src/asahi/lib",
+    MESA_LIB_DIR,
 ]
 
 
 def check_clean_room():
     forbidden = ["J804_PRIVATE_DATA", "tpmtfw-j804", "g18wddm.sys", "g18win.sys"]
+    mu_acpi_dxe = MU_ROOT / "Silicon/Apple/AppleSiliconPkg/Drivers/AcpiPlatformDxe"
+    mu_gpu_candidates = [
+        mu_acpi_dxe / "AuraGenericGpuDevice.c",
+        mu_acpi_dxe / "AuraJ804GpuDevice.c",
+    ]
+    mu_gpu_publishers = [p for p in mu_gpu_candidates if p.is_file()]
+    if mu_acpi_dxe.is_dir():
+        if not mu_gpu_publishers:
+            raise SystemExit(
+                f"MISSING MU GPU PUBLISHER: neither AuraGenericGpuDevice.c nor AuraJ804GpuDevice.c in {mu_acpi_dxe}"
+            )
+        combined = "\n".join(p.read_text(errors="ignore") for p in mu_gpu_publishers)
+        for table_id in ("AURA815F", "AURA815G"):
+            if table_id not in combined:
+                raise SystemExit(
+                    f"MISSING J804 TABLE ADMISSION: '{table_id}' not found in {[p.name for p in mu_gpu_publishers]}"
+                )
     scan_dirs = [
         ROOT / "drivers/AppleAgxWddm/core",
         ROOT / "drivers/AppleAgxWddm/km",
         ROOT / "integration/agx-wddm-g18",
         MU_ROOT / "Platform/J804BoardPkg/AcpiTables/GPUF.asl",
         MU_ROOT / "Platform/J804BoardPkg/AcpiTables/GPU.asl",
-        MU_ROOT / "Silicon/Apple/AppleSiliconPkg/Drivers/AcpiPlatformDxe/AuraJ804GpuDevice.c",
+        *mu_gpu_publishers,
         AURA_ROOT / "src/hv/windows/hv_borealis_j804.c",
         AURA_ROOT / "src/hv/windows/windows_gpu_fw.c",
     ]

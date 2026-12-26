@@ -3472,7 +3472,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             return Status;
         }
 
-        if (Head->IsDp2Hdmi) {
+        if (Head->PmgrPsCount > 0u) {
             DispExtEnsureHeadPmgrOn(Head);
         }
 

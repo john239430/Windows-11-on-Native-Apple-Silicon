@@ -84,6 +84,7 @@ def build(out: Path) -> None:
                     REPO / "drivers/AppleWifiCommon/WifiCountry.c",
                     REPO / "drivers/AppleWifiCommon/WifiCountry.h",
                     REPO / "drivers/AppleWifiCommon/WifiCountryWin.h",
+                    REPO / "common/adt/AppleAdtCore.h",
                     REPO / "tools/driver",
                     Path(__file__).resolve(), Path(__file__).with_name("verify-apple-centauri.py").resolve()}
     platform_sources = [REPO / "drivers/AppleCentauriCommon" / name

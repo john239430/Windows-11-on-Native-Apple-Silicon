@@ -420,6 +420,29 @@ static const ANE_SOC_PROFILE g_ProfileT6031 = {
     0u, 0u, 0u,
 };
 
+static const ANE_SOC_PROFILE g_ProfileT6034 = {
+    0x6034u, 15u, 0xe0u, 6u,
+    ANE_T6031_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6031_PMGR_BASE_PHYS, ANE_T6031_PMGR_MAP_SIZE,
+    FALSE, 0ULL, 0u,
+    3u, { 0x1800000u, 0x1810000u, 0x1820000u, 0u },
+    0x1804000u, ~3ULL,
+    0x1400044u, 0x1400048u, 0x1408000u,
+    0x1840050u, 0x1844000u, 0x184c000u, 0x1850000u,
+    FALSE, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE, FALSE,
+    0x0520u, 0x05a8u, 0x05a0u, 0x05b8u, 0x05c0u,
+    5u,
+    {
+        { 0x292280520ULL, 0x292280523ULL },
+        { 0x2922805a0ULL, 0x2922805c3ULL },
+        { 0x292829a9cULL, 0x292829a9fULL },
+        { 0x38d468000ULL, 0x38d468003ULL },
+        { 0x40a468000ULL, 0x40a468003ULL },
+    },
+    L"Apple H15 RTKit",
+    L"Apple M3 Max ANE (T6034 H15)",
+    0u, 0u, 0u,
+};
+
 static const ANE_SOC_PROFILE g_ProfileT8152 = {
     0x8152u, 18u, 0x310u, 10u,
     ANE_T8152_ENGINE_BASE_PHYS, ANE_T8152_ENGINE_MAP_SIZE, ANE_T8152_PMGR0_BASE_PHYS, 0x4000u,
@@ -3488,6 +3511,7 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
         Dev->FailStep = 9u;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    uint32_t detectedChip = AppleAdtDetectChipId((const uint8_t *)va, mapBytes);
     int ok = AppleAdtParseBuffer((const uint8_t *)va, mapBytes,
                                  adtPa, &Dev->Adt);
     MmUnmapIoSpace(va, mapBytes);
@@ -3496,7 +3520,9 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
             if (Dev->Adt.AneType == 0xc0u)
                 Dev->Profile = &g_ProfileT6030;
             else if (Dev->Adt.AneType == 0xe0u)
-                Dev->Profile = &g_ProfileT6031;
+                Dev->Profile = (detectedChip == 0x6034u) ? &g_ProfileT6034 : &g_ProfileT6031;
+        } else if (Dev->Profile == &g_ProfileT6031 && detectedChip == 0x6034u) {
+            Dev->Profile = &g_ProfileT6034;
         }
         return STATUS_SUCCESS;
     }

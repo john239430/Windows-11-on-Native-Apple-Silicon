@@ -296,6 +296,9 @@ struct asi_dcp_s2r_layout {
 extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8142;
 extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6030;
 extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031;
+extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8132;
+extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6040;
+extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6041;
 
 /*
  * Firmware-driven DCP S2R power transition (Linux PR 1941 dcp_s2r_run).

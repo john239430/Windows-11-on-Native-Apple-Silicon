@@ -30,6 +30,25 @@
 #define NTASI_AIC2_T6020_LINE_RANGE_COUNT 3u
 
 /*
+ * T6000 / T6001 (M1 Pro / M1 Max) /arm-io/apcie0 MSI bank from t600x-die0.dtsi:
+ *   msi-ranges = <&aic AIC_IRQ 0 1581 IRQ_TYPE_EDGE_RISING 32> -> [1581, 1613)
+ *   AIC2 die0 total lines nr_irq = 1806.
+ */
+#define NTASI_AIC2_T6000_MSI_FIRST   UINT32_C(1581)
+#define NTASI_AIC2_T6000_MSI_LAST    UINT32_C(1613)
+#define NTASI_AIC2_T6000_NR_IRQ      UINT32_C(1806)
+
+/*
+ * T8112 (M2: J413, J415, J493) /arm-io/apcie0 MSI bank from t8112.dtsi:
+ *   msi-ranges = <&aic AIC_IRQ 793 IRQ_TYPE_EDGE_RISING 32> -> [793, 825)
+ *   Carrier StandardPin must stop below 793 (32-aligned: 768).
+ */
+#define NTASI_AIC2_T8112_MSI_FIRST   UINT32_C(793)
+#define NTASI_AIC2_T8112_MSI_LAST    UINT32_C(825)
+#define NTASI_AIC2_T8112_NR_IRQ      UINT32_C(1184)
+#define NTASI_AIC2_T8112_CARRIER_MAX UINT32_C(768)
+
+/*
  * Windows' architectural GIC arbiter accepts fixed GSIVs 32..1019, while
  * T6020's native AIC2 exposes device lines above that range.  Mu publishes
  * these low, platform-reserved numbers and the HAL translates them through
@@ -161,8 +180,26 @@ struct ntasi_aic2_hal_line_range {
 static inline int ntasi_aic2_is_t6020_m2_pro_msi_profile(
     uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
 {
-    return generation == 2 && chip_id == UINT32_C(0x6020) &&
+    return generation == 2 &&
+           (chip_id == UINT32_C(0x6020) || chip_id == UINT32_C(0x6021)) &&
            nr_irq == NTASI_AIC2_T6020_NR_IRQ;
+}
+
+static inline int ntasi_aic2_is_t6000_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 2 &&
+           (chip_id == UINT32_C(0x6000) || chip_id == UINT32_C(0x6001)) &&
+           nr_irq >= NTASI_AIC2_T6000_MSI_LAST &&
+           nr_irq <= UINT32_C(4096);
+}
+
+static inline int ntasi_aic2_is_t8112_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 2 && chip_id == UINT32_C(0x8112) &&
+           nr_irq >= NTASI_AIC2_T8112_MSI_LAST &&
+           nr_irq <= UINT32_C(4096);
 }
 
 static inline int ntasi_aic2_t6020_msi_contains(uint32_t line)

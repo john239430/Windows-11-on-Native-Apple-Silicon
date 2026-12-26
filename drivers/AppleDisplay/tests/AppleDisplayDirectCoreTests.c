@@ -831,6 +831,60 @@ int main(void)
             CHECK(result.streams[2].attach_status ==
                   NTASI_DART_T8110_HANDOFF_MMIO_ERR_RANGE);
         }
+
+        /* M4 family (T8132 J713/J715/J604 and T6040/T6041 J614s/J616s/J614c/J616c)
+         * resource contract, lookup, detection, and framebuffer refinement. */
+        {
+            const struct asi_dcp_board_config *j713 =
+                asi_dcp_board_lookup(ASI_DCP_BOARD_J713);
+            const struct asi_dcp_board_config *j715 =
+                asi_dcp_board_lookup(ASI_DCP_BOARD_J715);
+            const struct asi_dcp_board_config *j604 =
+                asi_dcp_board_lookup(ASI_DCP_BOARD_J604);
+            const struct asi_dcp_board_config *j614s =
+                asi_dcp_board_lookup(ASI_DCP_BOARD_J614S);
+            const struct asi_dcp_board_config *j616s =
+                asi_dcp_board_lookup(ASI_DCP_BOARD_J616S);
+            const struct asi_dcp_board_config *j614c =
+                asi_dcp_board_lookup(ASI_DCP_BOARD_J614C);
+            const struct asi_dcp_board_config *j616c =
+                asi_dcp_board_lookup(ASI_DCP_BOARD_J616C);
+            struct asi_direct_range norm[ASI_DIRECT_RESOURCE_COUNT];
+
+            CHECK(j713 == &asi_dcp_board_j713 && j715 == &asi_dcp_board_j715 &&
+                  j604 == &asi_dcp_board_j604 && j614s == &asi_dcp_board_j614s &&
+                  j616s == &asi_dcp_board_j616s && j614c == &asi_dcp_board_j614c &&
+                  j616c == &asi_dcp_board_j616c);
+            CHECK(asi_dcp_board_detect_from_windows(
+                      j713->windows, ASI_DIRECT_RESOURCE_COUNT) == j713);
+            CHECK(asi_dcp_board_detect_from_windows(
+                      j616s->windows, ASI_DIRECT_RESOURCE_COUNT) == j614s);
+            CHECK(asi_direct_resources_validate_ex(
+                      j713, j713->windows, ASI_DIRECT_RESOURCE_COUNT, 0,
+                      norm) == ASI_DIRECT_OK);
+            CHECK(asi_direct_resources_validate_ex(
+                      j616s, j616s->windows, ASI_DIRECT_RESOURCE_COUNT, 0,
+                      norm) == ASI_DIRECT_OK);
+            /* T604x _CRS disp-0 is disjoint from disp-1 while D411 keeps full 0x4000000. */
+            CHECK(j616s->windows[ASI_DIRECT_DISP_0].start +
+                      j616s->windows[ASI_DIRECT_DISP_0].length <=
+                  j616s->windows[ASI_DIRECT_DISP_1].start);
+            CHECK(j616s->d411_regs[0].length == ASI_T604X_DISP_0_D411_LENGTH);
+            CHECK(j616s->bw_scratch_addr == ASI_T604X_BW_SCRATCH_BASE);
+            /* FB-length refinement within shared window families. */
+            CHECK(asi_dcp_board_refine_from_fb_length(
+                      j713, (uint64_t)j713->panel_stride * j713->panel_height) == j713);
+            CHECK(asi_dcp_board_refine_from_fb_length(
+                      j713, (uint64_t)j715->panel_stride * j715->panel_height) == j715);
+            CHECK(asi_dcp_board_refine_from_fb_length(
+                      j713, (uint64_t)j604->panel_stride * j604->panel_height) == j604);
+            CHECK(asi_dcp_board_refine_from_fb_length(
+                      j614s, (uint64_t)j614s->panel_stride * j614s->panel_height) == j614s);
+            CHECK(asi_dcp_board_refine_from_fb_length(
+                      j614s, (uint64_t)j616s->panel_stride * j616s->panel_height) == j616s);
+            CHECK(asi_dcp_board_refine_from_fb_length(
+                      j614c, (uint64_t)j616c->panel_stride * j616c->panel_height) == j616c);
+        }
     }
     puts("apple-display-j813: resource contract and read-only probe replay "
          "passed");

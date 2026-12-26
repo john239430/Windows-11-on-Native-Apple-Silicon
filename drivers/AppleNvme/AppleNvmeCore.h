@@ -313,6 +313,16 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST     UINT64_C(0x410)
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST_SYS UINT64_C(0x520)
 
+/* Verified from live 27.2 J713 ADT and Linux t8132-pmgr.dtsi / sleep.c.
+ * T8132 shares ASC base 0x481600000 and PMGR block 0x380700000 with T8142,
+ * but places ANS (+0x538), APCIE_ST (+0x540), and APCIE_SYS_ST (+0x548) at
+ * distinct offsets; APCIE_SYS_ST1 is absent. */
+#define NTASI_ANS_T8132_ASC_BASE                 UINT64_C(0x481600000)
+#define NTASI_ANS_PMGR_T8132_BASE                UINT64_C(0x380700000)
+#define NTASI_ANS_PMGR_T8132_OFFSET_ANS          UINT64_C(0x538)
+#define NTASI_ANS_PMGR_T8132_OFFSET_APCIE_ST     UINT64_C(0x540)
+#define NTASI_ANS_PMGR_T8132_OFFSET_APCIE_ST_SYS UINT64_C(0x548)
+
 /* Live-measured T8152/J804/J873 layout from /arm-io/pmgr-child (ps-group[0]
  * base 0x300700000). ANS (+0x8a0) and APCIE_ST0 (+0xea0) lie in page 0;
  * APCIE_SYS_ST0 (+0x1280 -> page 0x300701000 + 0x280) lies in page 1. */
@@ -337,6 +347,8 @@ struct ntasi_ans_pmgr_soc_layout {
     uint8_t policy[NTASI_ANS_PMGR_DOMAIN_COUNT];
     const char *domain_name[NTASI_ANS_PMGR_DOMAIN_COUNT];
     uint64_t domain_block[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    uint32_t chip_id;
+    uint32_t chip_id_alt;
 };
 
 static inline uint64_t
@@ -356,6 +368,18 @@ ntasi_ans_pmgr_domain_address(const struct ntasi_ans_pmgr_soc_layout *soc,
 
 const struct ntasi_ans_pmgr_soc_layout *
 ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base);
+
+/* Disambiguate SoCs that share an ASC base (T8132 vs T8142 both use
+ * 0x481600000) by chip ID when known, falling back to asc_base alone. */
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_asc_and_chip(uint64_t asc_base, uint32_t chip_id);
+
+/* Disambiguate SoCs sharing an ASC base using the _CRS PMGR addresses when
+ * firmware published them, falling back to asc_base alone. */
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_crs(uint64_t asc_base,
+                           const uint64_t *addresses,
+                           unsigned int count);
 
 struct ntasi_ans_pmgr_domain_step {
     enum ntasi_ans_pmgr_domain_id domain;

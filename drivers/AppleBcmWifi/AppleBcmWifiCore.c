@@ -2825,16 +2825,79 @@ struct manifest_platform {
 };
 
 static const struct manifest_platform kManifestPlatforms[] = {
+    /* M1 (BCM4378 / 14e4:4425) */
+    {"J313", "apple,j313", "apple,shikoku", "shikoku", "SHIKOKU",
+     "shikoku-X3", "14e4:4425", "14e4:5f69", "BCM4378"},
+    {"J293", "apple,j293", "apple,honshu", "honshu", "HONSHU",
+     "honshu", "14e4:4425", "14e4:5f69", "BCM4378"},
+    /* M2 13" MBP (BCM4378 / 14e4:4425) */
+    {"J493", "apple,j493", "apple,kyushu", "kyushu", "KYUSHU",
+     "kyushu", "14e4:4425", "14e4:5f69", "BCM4378"},
+    /* M1 Pro/Max & M2 Air (BCM4387 / 14e4:4433) */
+    {"J314s", "apple,j314s", "apple,maldives", "maldives", "MALDIVES",
+     "maldives", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J314c", "apple,j314c", "apple,maldives", "maldives", "MALDIVES",
+     "maldives", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J316s", "apple,j316s", "apple,madagascar", "madagascar", "MADAGASCAR",
+     "madagascar", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J316c", "apple,j316c", "apple,madagascar", "madagascar", "MADAGASCAR",
+     "madagascar", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J413", "apple,j413", "apple,hokkaido", "hokkaido", "HOKKAIDO",
+     "hokkaido", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J415", "apple,j415", "apple,snake", "snake", "SNAKE",
+     "snake", "14e4:4433", "14e4:5f71", "BCM4387"},
+    /* M2 Pro/Max (BCM4388 / 14e4:4434) */
     {"J414s", "apple,j414s", "apple,tokara", "tokara", "TOKARA", "tokara",
      "14e4:4434", "14e4:5f72", "BCM4388"},
-    {"J516c", "apple,j516c", "apple,jura", "jura", "JURA", "jura",
+    {"J414c", "apple,j414c", "apple,tokara", "tokara", "TOKARA", "tokara",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J416s", "apple,j416s", "apple,amami", "amami", "AMAMI", "amami",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J416c", "apple,j416c", "apple,amami", "amami", "AMAMI", "amami",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    /* M3 Air / Base MBP / Pro / Max (BCM4388 / 14e4:4434) */
+    {"J504", "apple,j504", "apple,tresco", "tresco", "TRESCO", "tresco",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J613", "apple,j613", "apple,dnieper", "dnieper", "DNIEPER", "dnieper",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J615", "apple,j615", "apple,tuzla", "tuzla", "TUZLA", "tuzla",
      "14e4:4434", "14e4:5f72", "BCM4388"},
     {"J514s", "apple,j514s", "apple,texa", "texa", "TEXA", "texa",
      "14e4:4434", "14e4:5f72", "BCM4388"},
-    {"J313", "apple,j313", "apple,shikoku", "shikoku", "SHIKOKU",
-     "shikoku-X3", "14e4:4425", "14e4:5f69", "BCM4378"},
-    {"J316s", "apple,j316s", "apple,madagascar", "madagascar", "MADAGASCAR",
-     "madagascar", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J514c", "apple,j514c", "apple,texa", "texa", "TEXA", "texa",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J514m", "apple,j514m", "apple,texa", "texa", "TEXA", "texa",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J516s", "apple,j516s", "apple,jura", "jura", "JURA", "jura",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J516c", "apple,j516c", "apple,jura", "jura", "JURA", "jura",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J516m", "apple,j516m", "apple,jura", "jura", "JURA", "jura",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    /* M4 Air / Base MBP / Pro / Max (BCM4388 / 14e4:4434) */
+    {"J713", "apple,j713", "apple,garden", "garden", "GARDEN", "garden",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J715", "apple,j715", "apple,kos", "kos", "KOS", "kos",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J604", "apple,j604", "apple,guam", "guam", "GUAM", "guam",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J614s", "apple,j614s", "apple,mriya", "mriya", "MRIYA", "mriya",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J614c", "apple,j614c", "apple,mriya", "mriya", "MRIYA", "mriya",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J616s", "apple,j616s", "apple,hostomel", "hostomel", "HOSTOMEL",
+     "hostomel", "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J616c", "apple,j616c", "apple,hostomel", "hostomel", "HOSTOMEL",
+     "hostomel", "14e4:4434", "14e4:5f72", "BCM4388"},
+    /* M5 Base MBP 14" (BCM4388 / 14e4:4434) */
+    {"J704", "apple,j704", "apple,linosa", "linosa", "LINOSA", "linosa",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+};
+
+struct manifest_dynamic_platform {
+    struct manifest_platform platform;
+    char board_token[APPLE_BCM_WIFI_MANIFEST_FIELD];
+    char board_token_upper[APPLE_BCM_WIFI_MANIFEST_FIELD];
 };
 
 static const struct manifest_platform *
@@ -2856,6 +2919,78 @@ ManifestPlatformFor(const struct apple_bcm_wifi_manifest *Manifest)
     return NULL;
 }
 
+static const struct manifest_platform *
+ManifestPlatformResolve(
+    const struct apple_bcm_wifi_manifest *Manifest,
+    const struct apple_bcm_wifi_adt_identity *LiveMachine,
+    struct manifest_dynamic_platform *DynStorage)
+{
+    const struct manifest_platform *known;
+
+    if (Manifest == NULL)
+        return NULL;
+
+    known = ManifestPlatformFor(Manifest);
+    if (LiveMachine != NULL && DynStorage != NULL &&
+        LiveMachine->target[0] != '\0' &&
+        LiveMachine->compatible[0] != '\0' &&
+        LiveMachine->board_type[0] != '\0' &&
+        strlen(Manifest->machine_target) == strlen(LiveMachine->target) &&
+        CaseInsensitiveEqualN(Manifest->machine_target, LiveMachine->target,
+                              strlen(LiveMachine->target)) &&
+        strcmp(Manifest->machine_compatible, LiveMachine->compatible) == 0 &&
+        strcmp(Manifest->machine_board_type, LiveMachine->board_type) == 0) {
+        const char *token;
+        size_t token_len;
+        const char *pci_wifi = NULL;
+        const char *pci_bt = NULL;
+        const char *chip = NULL;
+
+        /* Prefer known entry when present so board-specific file prefixes
+         * (e.g. shikoku-X3 on J313) are preserved verbatim. */
+        if (known != NULL)
+            return known;
+
+        if (strncmp(LiveMachine->board_type, "apple,", 6u) != 0)
+            return NULL;
+        token = LiveMachine->board_type + 6u;
+        token_len = strlen(token);
+        if (token_len == 0 || token_len >= sizeof(DynStorage->board_token))
+            return NULL;
+        if (strcmp(Manifest->pci_chip, "BCM4378") == 0) {
+            pci_wifi = "14e4:4425";
+            pci_bt = "14e4:5f69";
+            chip = "BCM4378";
+        } else if (strcmp(Manifest->pci_chip, "BCM4387") == 0) {
+            pci_wifi = "14e4:4433";
+            pci_bt = "14e4:5f71";
+            chip = "BCM4387";
+        } else if (strcmp(Manifest->pci_chip, "BCM4388") == 0) {
+            pci_wifi = "14e4:4434";
+            pci_bt = "14e4:5f72";
+            chip = "BCM4388";
+        } else {
+            return NULL;
+        }
+
+        memcpy(DynStorage->board_token, token, token_len + 1u);
+        ToUpperAscii(token, DynStorage->board_token_upper,
+                     sizeof(DynStorage->board_token_upper));
+        DynStorage->platform.target = Manifest->machine_target;
+        DynStorage->platform.compatible = Manifest->machine_compatible;
+        DynStorage->platform.board_type = Manifest->machine_board_type;
+        DynStorage->platform.board_token = DynStorage->board_token;
+        DynStorage->platform.board_token_upper = DynStorage->board_token_upper;
+        DynStorage->platform.board_file_prefix = DynStorage->board_token;
+        DynStorage->platform.pci_wifi = pci_wifi;
+        DynStorage->platform.pci_bluetooth = pci_bt;
+        DynStorage->platform.chip = chip;
+        return &DynStorage->platform;
+    }
+
+    return known;
+}
+
 static int
 SourceNameIsBoardFile(const char *SourceName, const char *Board,
                       const char *Extension)
@@ -2874,9 +3009,11 @@ SourceNameIsBoardFile(const char *SourceName, const char *Board,
 static int
 ValidateWifiNvramSourceName(const char *SourceName,
                             const struct apple_bcm_wifi_manifest *Manifest,
+                            const struct manifest_platform *Platform,
                             char *Error, size_t ErrorSize)
 {
-    const struct manifest_platform *platform = ManifestPlatformFor(Manifest);
+    const struct manifest_platform *platform =
+        Platform != NULL ? Platform : ManifestPlatformFor(Manifest);
     const char *p = SourceName;
     const char *board;
     size_t board_len;
@@ -2998,9 +3135,11 @@ ValidateWifiNvramSourceName(const char *SourceName,
 static int
 ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
                             const struct apple_bcm_wifi_manifest *Manifest,
+                            const struct manifest_platform *Platform,
                             char *Error, size_t ErrorSize)
 {
-    const struct manifest_platform *platform = ManifestPlatformFor(Manifest);
+    const struct manifest_platform *platform =
+        Platform != NULL ? Platform : ManifestPlatformFor(Manifest);
     const char *chip;
     size_t chip_len;
     size_t length = strlen(SourceName);
@@ -3097,9 +3236,10 @@ ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
 }
 
 int
-AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
-                          struct apple_bcm_wifi_manifest *Out, char *Error,
-                          size_t ErrorSize)
+AppleBcmWifiManifestParseForMachine(
+    const char *Json, size_t JsonLength,
+    const struct apple_bcm_wifi_adt_identity *LiveMachine,
+    struct apple_bcm_wifi_manifest *Out, char *Error, size_t ErrorSize)
 {
     struct json_cursor cursor;
     char c;
@@ -3107,6 +3247,7 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
     int have_machine = 0, have_pci = 0, have_otp = 0;
     int have_firmware_source = 0, have_files = 0;
     size_t role;
+    struct manifest_dynamic_platform dyn_platform;
     const struct manifest_platform *platform = NULL;
     char expected_family[APPLE_BCM_WIFI_MANIFEST_MAX_NAME];
     char revision_upper[APPLE_BCM_WIFI_MANIFEST_FIELD];
@@ -3269,7 +3410,7 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
         return 0;
     }
     if (have_machine)
-        platform = ManifestPlatformFor(Out);
+        platform = ManifestPlatformResolve(Out, LiveMachine, &dyn_platform);
     if (!have_machine || platform == NULL) {
         ManifestSetError(Error, ErrorSize, "machine identity mismatch");
         return 0;
@@ -3397,18 +3538,27 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
 
     if (!ValidateWifiNvramSourceName(
             Out->files[APPLE_BCM_WIFI_ROLE_WIFI_NVRAM].source_name, Out,
-            Error, ErrorSize))
+            platform, Error, ErrorSize))
         return 0;
     if (!ValidateBluetoothSourceName(
             Out->files[APPLE_BCM_WIFI_ROLE_BLUETOOTH_FIRMWARE].source_name,
-            "bin", Out, Error, ErrorSize))
+            "bin", Out, platform, Error, ErrorSize))
         return 0;
     if (!ValidateBluetoothSourceName(
             Out->files[APPLE_BCM_WIFI_ROLE_BLUETOOTH_PTB].source_name, "ptb",
-            Out, Error, ErrorSize))
+            Out, platform, Error, ErrorSize))
         return 0;
 
     return 1;
+}
+
+int
+AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
+                          struct apple_bcm_wifi_manifest *Out, char *Error,
+                          size_t ErrorSize)
+{
+    return AppleBcmWifiManifestParseForMachine(Json, JsonLength, NULL, Out,
+                                               Error, ErrorSize);
 }
 
 const struct apple_bcm_wifi_manifest_file *

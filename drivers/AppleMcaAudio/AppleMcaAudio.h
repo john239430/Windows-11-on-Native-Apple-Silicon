@@ -130,6 +130,22 @@
 #define NTASI_MCA_T6030_PMGR_WINDOW_OFFSET 0x1F8u
 #define NTASI_MCA_T6030_NCO_REF_HZ         900000000u
 
+/* T6031 (J516c) PMGR offsets from 0x292280000 and 900 MHz NCO ref clock.
+ * Verified against unredacted J516c ADT; MCA0 PMGR slice starts at +0x238
+ * (I2C1) to remain disjoint from KBL0 (FPWM0 +0x218), ISP0 (+0x208), and
+ * ANE0 (+0x520). */
+#define NTASI_MCA_T6031_PS_SIO             0x1F8u
+#define NTASI_MCA_T6031_PS_I2C1            0x238u
+#define NTASI_MCA_T6031_PS_I2C2            0x240u
+#define NTASI_MCA_T6031_PS_I2C3            0x248u
+#define NTASI_MCA_T6031_PS_AUDIO_P         0x288u
+#define NTASI_MCA_T6031_PS_SIO_ADMA        0x320u
+#define NTASI_MCA_T6031_PS_MCA0            0x4E8u
+#define NTASI_MCA_T6031_PS_MCA1            0x4F0u
+#define NTASI_MCA_T6031_PS_MCA2            0x4F8u
+#define NTASI_MCA_T6031_PMGR_WINDOW_OFFSET 0x238u
+#define NTASI_MCA_T6031_NCO_REF_HZ         900000000u
+
 /* T8103 (J313) PMGR offsets from pmgr reg[0] = 0x23b700000 (live IODeviceTree). */
 #define NTASI_MCA_T8103_PS_SIO_BUSIF 0x01C0u
 #define NTASI_MCA_T8103_PS_SIO       0x01C8u
@@ -183,6 +199,33 @@
 #define NTASI_MCA_T6030_GPIO_SPEAKER_IRQ    195u
 #define NTASI_MCA_T6030_GPIO_JACK_IRQ       196u
 #define NTASI_MCA_T6030_GPIO_NUB_JACK_RESET 21u
+
+/* J516c (T6031) GPIO pins from unredacted ADT (i2c1/i2c2 function-reset/interrupts). */
+#define NTASI_MCA_T6031_GPIO_SPEAKER_SDZ    28u
+#define NTASI_MCA_T6031_GPIO_SPEAKER_IRQ    29u
+#define NTASI_MCA_T6031_GPIO_JACK_IRQ       30u
+#define NTASI_MCA_T6031_GPIO_NUB_JACK_RESET 58u
+
+/* M4 family (T8132 / T6040 / T6041) PMGR I2C/SIO offsets and amp/jack GPIOs
+ * verified from live 27.2 J713/J773g & 26.6.2 J616s/J616c ADTs and Linux DTS.
+ * Note: M4 drives speakers via AOP + ADMAC (no AP MCA clusters); these
+ * constants document the verified I2C/GPIO hardware profile for shared code. */
+#define NTASI_MCA_T8132_PMGR_BASE           UINT64_C(0x380700000)
+#define NTASI_MCA_T8132_PS_SIO_CPU          0x268u
+#define NTASI_MCA_T8132_PS_I2C1             0x290u
+#define NTASI_MCA_T8132_PS_I2C2             0x298u
+#define NTASI_MCA_T8132_PS_I2C3             0x2A0u
+#define NTASI_MCA_T8132_GPIO_SPEAKER_SDZ    15u
+#define NTASI_MCA_T8132_GPIO_SPEAKER_IRQ    14u
+
+#define NTASI_MCA_T604X_PMGR_BASE           UINT64_C(0x502280000)
+#define NTASI_MCA_T604X_PS_SIO              0x120u
+#define NTASI_MCA_T604X_PS_SIO_CPU          0x130u
+#define NTASI_MCA_T604X_PS_I2C1             0x158u
+#define NTASI_MCA_T604X_PS_I2C2             0x160u
+#define NTASI_MCA_T604X_PS_I2C3             0x168u
+#define NTASI_MCA_T604X_GPIO_SPEAKER_SDZ    54u
+#define NTASI_MCA_T604X_GPIO_SPEAKER_IRQ    55u
 /* DT startup-delay-us on the SDZ regulator, plus tas2764.c's own 1-2 ms. */
 #define NTASI_MCA_SDZ_SETTLE_US  5000u
 #define NTASI_MCA_RESET_SETTLE_US 2000u
@@ -435,10 +478,19 @@ typedef struct _NTASI_MCA_ADAPTER {
     ULONG64             NcoRefHz;
     BOOLEAN             IsT8103;
     BOOLEAN             IsT6030;
+    BOOLEAN             IsT6031;
+    ULONG               SpeakerSdzGpio;
+    BOOLEAN             SpeakerSdzGpioFromAcpi;
+    ULONG               JackResetNubGpio;
+    BOOLEAN             JackResetNubGpioFromAcpi;
+    ULONG               Sgv2ProvisionedUnit;
     ULONG               AcpiSocId;
     ULONG               AdtChipId;
     CHAR                Board[NTASI_SGV2_BOARD_MAX];
     BOOLEAN             BoardValid;
+    const struct ntasi_tas2764_amp_desc *Tas2764Amps;
+    ULONG               Tas2764AmpCount;
+    struct ntasi_mca_capture_desc SenseDesc;
     UCHAR               UnitIdSha256[NTASI_SGV2_UNIT_ID_BYTES];
     BOOLEAN             UnitIdValid;
     ULONG               SpeakerId;
@@ -606,6 +658,23 @@ typedef struct _NTASI_MCA_ADAPTER {
     WDFSPINLOCK         HwLock;
     NTASI_MCA_TELEMETRY Telemetry;
 } NTASI_MCA_ADAPTER, *PNTASI_MCA_ADAPTER;
+
+static __forceinline const struct ntasi_tas2764_amp_desc *
+AppleMcaTas2764Amps(const NTASI_MCA_ADAPTER *Adapter)
+{
+    return (Adapter != NULL && Adapter->Tas2764Amps != NULL)
+               ? Adapter->Tas2764Amps
+               : ntasi_tas2764_j414s_amps;
+}
+
+static __forceinline ULONG
+AppleMcaTas2764AmpCount(const NTASI_MCA_ADAPTER *Adapter)
+{
+    return (Adapter != NULL && Adapter->Tas2764AmpCount != 0u &&
+            Adapter->Tas2764AmpCount <= NTASI_TAS2764_J414S_AMP_COUNT)
+               ? Adapter->Tas2764AmpCount
+               : NTASI_TAS2764_J414S_AMP_COUNT;
+}
 
 /* ---- AppleMcaHw.c: MMIO / PMGR / GPIO / I2C ---------------------------- */
 
@@ -797,6 +866,21 @@ VOID     AppleMcaAcxNotifyJackState(PNTASI_MCA_ADAPTER Adapter);
  * Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaAcxDeliverLocked(PNTASI_MCA_ADAPTER Adapter, const VOID *Frames,
                                   ULONG FrameCount);
+
+static __forceinline ULONG AppleMcaSpeakerSdzPin(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (Adapter->IsT8103)
+        return NTASI_MCA_T8103_GPIO_SPEAKER_RESET;
+    if (Adapter->J316s)
+        return NTASI_MCA_J316S_GPIO_SPEAKER_SDZ;
+    if (Adapter->SpeakerSdzGpioFromAcpi)
+        return Adapter->SpeakerSdzGpio;
+    if (Adapter->IsT6031)
+        return NTASI_MCA_T6031_GPIO_SPEAKER_SDZ;
+    if (Adapter->IsT6030)
+        return NTASI_MCA_T6030_GPIO_SPEAKER_SDZ;
+    return NTASI_MCA_GPIO_SPEAKER_SDZ;
+}
 
 /* ---- AppleMcaAudio.c: KMDF plumbing ------------------------------------ */
 

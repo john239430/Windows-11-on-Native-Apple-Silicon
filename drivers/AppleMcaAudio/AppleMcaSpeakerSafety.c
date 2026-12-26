@@ -61,17 +61,13 @@ ULONG64 AppleMcaSafetyNow(VOID)
 
 static ULONG AppleMcaSafetyResetPin(PNTASI_MCA_ADAPTER Adapter)
 {
-    if (Adapter->IsT8103) {
-        return NTASI_MCA_T8103_GPIO_SPEAKER_RESET;
-    }
-    return Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_SPEAKER_SDZ
-                            : NTASI_MCA_GPIO_SPEAKER_SDZ;
+    return AppleMcaSpeakerSdzPin(Adapter);
 }
 
 static unsigned int AppleMcaSafetySpeakerCount(PNTASI_MCA_ADAPTER Adapter)
 {
     return Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
-                            : NTASI_SPKSAFE_SPEAKER_COUNT;
+                            : (unsigned int)AppleMcaTas2764AmpCount(Adapter);
 }
 
 /*
@@ -119,13 +115,15 @@ static NTSTATUS AppleMcaSafetyWriteDvc(PNTASI_MCA_ADAPTER Adapter, unsigned int 
     }
 
     {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
         const struct ntasi_tas2764_amp_desc *amp;
         struct ntasi_tas2764_write script[2];
 
-        if (Index >= NTASI_TAS2764_J414S_AMP_COUNT) {
+        if (Index >= ampCount) {
             return STATUS_INVALID_PARAMETER;
         }
-        amp = &ntasi_tas2764_j414s_amps[Index];
+        amp = &amps[Index];
         bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
         if (bus == NULL) {
             return STATUS_DEVICE_NOT_READY;
@@ -273,8 +271,12 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
         return;
     }
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
         PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
         UCHAR latched = 0;
         UCHAR temp = 0;
@@ -295,6 +297,7 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
             Adapter->Telemetry.AmpTemp[i] = temp;
             ntasi_spksafe_supervisor_on_die_temp(&Adapter->Safety, i, temp);
         }
+    }
     }
 }
 
