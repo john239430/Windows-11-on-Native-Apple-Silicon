@@ -78,6 +78,21 @@ else
     bad 16 "returns: $returns (want only 'return 0;' and one 'return 2;')"
 fi
 
+# Row 19: on the J715 the driver key is found through the service AppleAgxWddmJ715's Enum key,
+# named once, and opened only when no ACPI key opened, after the loop over those keys.
+awk '/^tritonFdReadKey\(/ { on = 1 } on { print } on && /^}$/ { exit }' "$gate" > "$out/readkey-body.c"
+named=$(grep -c 'Services\\\\AppleAgxWddmJ715\\\\Enum' "$gate")
+loop=$(grep -n 'for (i = 0; i < ARRAYSIZE(g_fd_device_keys)' "$out/readkey-body.c" | cut -d: -f1)
+guard=$(grep -n 'if (!acpi_opened &&' "$out/readkey-body.c" | cut -d: -f1)
+opens=$(grep -n 'FD_J715_SERVICE_ENUM' "$out/readkey-body.c" | cut -d: -f1)
+if [ "$named" -eq 1 ] && [ -n "$loop" ] && [ -n "$guard" ] && [ -n "$opens" ] &&
+   [ "$(echo "$guard" | wc -l)" -eq 1 ] && [ "$(echo "$opens" | wc -l)" -eq 1 ] &&
+   [ "$loop" -lt "$guard" ] && [ "$opens" -ge "$guard" ] && [ "$opens" -le $((guard + 2)) ]; then
+    ok 19 "the J715 service Enum key is read only under !acpi_opened, after the ACPI keys"
+else
+    bad 19 "J715 service lookup: named=$named loop=${loop:-none} guard=${guard:-none} opens=${opens:-none}"
+fi
+
 flags="-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror"
 inc="-I$umd/compat -I$repo/drivers/AppleAgxWddm/core"
 srcs="$umd/compat/tritonFdGate.c $here/tritonFdGateTests.c"

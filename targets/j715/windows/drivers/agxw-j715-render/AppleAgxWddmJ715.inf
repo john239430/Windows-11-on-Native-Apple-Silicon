@@ -9,8 +9,16 @@
 ; User mode (step G3): the Vulkan driver vulkan_aurora.dll, Glass's Mesa (unified-windows, src/aurora) over the
 ; D3DKMT winsys, found by Windows' Khronos loader through VulkanDriverName and the HKLM Khronos driver list, as in
 ; AppleAgxWddmG17Render.inx. The name is vulkan_aurora.dll, not vulkan_asahi.dll, because agx16kmd ships a
-; vulkan_asahi.dll of its own. ARM64 only (no ARM64EC half): it serves native ARM64 processes. The Direct3D slots
-; keep the AgxwNoUmd placeholder, so no Direct3D runtime opens this adapter yet.
+; vulkan_asahi.dll of its own. ARM64 only (no ARM64EC half): it serves native ARM64 processes.
+; Direct3D (step G5), registered as AppleAgxWddmG17Render.inx does for the J815: AuroraD3D11Triton.dll (Glass's
+; D3D11 DDI over the UMD-safe DXVK 3.0.2 pair dxvk_d3d11.dll + dxvk_dxgi.dll, which it loads from beside itself,
+; and the Vulkan driver beneath them through Windows' vulkan-1.dll) in the DX10 and DX11 slots, and
+; AuroraD3D12.dll (Mesa's native D3D12 driver, OpenAdapter12, shaders through dxil-spirv and dxbc-spirv) in the
+; DX12 slot, ARM64 only like the Vulkan driver. The DX9 slot keeps the AgxwNoUmd placeholder. Triton admits a
+; process only through its first-draw switches in this device's driver key (AgxwFirstDrawAll, or AgxwFirstDrawTest
+; for aurora-offscreen-test.exe, = 0x4631334A 'J13F'); this package sets none, so until a session sets one every
+; Direct3D 11 device on this adapter is refused. D3D11 needs submit private v6, which this start offers for
+; offscreen work only (AppleAgxWddm G5: no primary write).
 ; G16G user mappings do not snoop the CPU caches: the per-submit direct WriteBack flush is always on for profile 23
 ; (core/agxw_profile.c agxw_profile_skip_direct_flush), so this package sets no AgxwDirectFlushPolicy.
 ;
@@ -19,7 +27,7 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 12/25/2026,0.2.715.6
+DriverVer   = 12/26/2026,0.2.715.7
 CatalogFile = AppleAgxWddmJ715.cat
 PnpLockdown = 1
 
@@ -33,6 +41,10 @@ AgxwJ715_UMD   = 13
 ; Every file listed here must ship in the package directory, or the install fails.
 [SourceDisksFiles]
 AppleAgxWddm.sys       = 1,,
+AuroraD3D11Triton.dll  = 1,,
+AuroraD3D12.dll        = 1,,
+dxvk_d3d11.dll         = 1,,
+dxvk_dxgi.dll          = 1,,
 vulkan_aurora.dll      = 1,,
 aurora_d3dkmt_icd.json = 1,,
 
@@ -53,7 +65,13 @@ AddReg = AgxwJ715_Security_AddReg
 [AgxwJ715_Driver]
 AppleAgxWddm.sys
 
+; The user-mode drivers, all beside each other in the driver store: Triton loads its DXVK pair from its own
+; folder by absolute path, and the ICD manifest names vulkan_aurora.dll relative to itself.
 [AgxwJ715_UMD]
+AuroraD3D11Triton.dll,,,0
+AuroraD3D12.dll,,,0
+dxvk_d3d11.dll,,,0
+dxvk_dxgi.dll,,,0
 vulkan_aurora.dll,,,0
 aurora_d3dkmt_icd.json,,,0
 
@@ -62,9 +80,9 @@ aurora_d3dkmt_icd.json,,,0
 HKR,, AgxwStartMode, %REG_DWORD%, 0x47313752
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 23
 HKR,, AgxwUmaDedicatedVramMb, %REG_DWORD%, 0
-; No Direct3D user-mode driver: a placeholder in every D3D slot, so no runtime opens the adapter.
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AgxwNoUmd,AgxwNoUmd,AgxwNoUmd
-HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,AgxwNoUmd.dll,AgxwNoUmd.dll,AgxwNoUmd.dll
+; D3D slots DX9, DX10, DX11, DX12: the placeholder, Triton twice, then the D3D12 driver, by driver-store path.
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\aurora_d3dkmt_icd.json"
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M4 G16G"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M4 G16G"

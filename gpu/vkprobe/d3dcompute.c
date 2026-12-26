@@ -22,12 +22,19 @@
  *
  * Exit codes: 0 pass, 2 DLL/shader load failure, 3 missing export,
  * 4 a D3D12 call failed, 5 the computed values were WRONG, 6 no adapter
- * matched --adapter.
+ * matched --adapter/--luid.
  *
- * usage: d3dcompute [--adapter NAME] [--dxbc | SHADER.dxil]
+ * usage: d3dcompute [--adapter NAME] [--luid HIGH:LOW] [--dxbc | SHADER.dxil]
  *   --adapter NAME  create the device on the first DXGI adapter whose
- *                   description contains NAME (default: the default adapter,
- *                   which is the display adapter and may be WARP)
+ *                   description contains NAME, ASCII case-insensitive
+ *                   (default: the default adapter, which is the display
+ *                   adapter and may be WARP)
+ *   --luid HIGH:LOW the DXGI adapter with this LUID (hex, as vkprobe prints
+ *                   it); with --adapter both must hold
+ * After device creation one "identity:" line (d3dident.h) names the adapter's
+ * LUID, description, kernel driver and the DX12 user-mode driver the runtime
+ * loaded, then a "modules:" line; on the MacBook Air M4 that tells Glass's
+ * AppleAgxWddm adapter (--adapter AppleAgxWddm) from agx16kmd's.
  *   --dxbc          compile the same shader (01_cs_buffer_add.hlsl, embedded)
  *                   to cs_5_0 DXBC with the system d3dcompiler_47.dll instead
  *                   of reading a DXIL container: for drivers that also take
@@ -44,6 +51,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "d3dident.h"
 
 #define NUM_ELEMS 64
 
@@ -79,11 +88,11 @@ static HMODULE load_sibling(const char *dll)
     return LoadLibraryA(path);
 }
 
-/* The first DXGI adapter whose description contains name, or NULL. */
-static IDXGIAdapter1 *find_adapter(const char *name)
+/* Lists every DXGI adapter. Returns the first that matches pick (or adapter
+ * 0, the default, when pick is empty) with its description in *chosen, or
+ * NULL. */
+static IDXGIAdapter1 *find_adapter(const struct d3dident_pick *pick, DXGI_ADAPTER_DESC1 *chosen)
 {
-    WCHAR want[128];
-    if (MultiByteToWideChar(CP_UTF8, 0, name, -1, want, 128) == 0) return NULL;
     HMODULE dxgi = LoadLibraryExA("dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!dxgi) { printf("adapter: cannot load dxgi.dll\n"); return NULL; }
     PFN_CreateDXGIFactory1_ create =
@@ -100,7 +109,11 @@ static IDXGIAdapter1 *find_adapter(const char *name)
                    i, d.Description, d.VendorId, d.DeviceId,
                    (unsigned long)d.AdapterLuid.HighPart, (unsigned long)d.AdapterLuid.LowPart,
                    d.Flags);
-            if (!hit && wcsstr(d.Description, want)) { hit = a; continue; }
+            if (!hit && (d3dident_any(pick) ? d3dident_matches(pick, &d) : i == 0)) {
+                hit = a;
+                *chosen = d;
+                continue;
+            }
         }
         IDXGIAdapter1_Release(a);
     }
@@ -181,11 +194,15 @@ static HRESULT make_buffer(ID3D12Device *dev, UINT64 bytes, D3D12_HEAP_TYPE heap
 int main(int argc, char **argv)
 {
     const char *dxil_path = "01_cs_buffer_add.dxil";
-    const char *adapter_name = NULL;
+    struct d3dident_pick pick;
     int use_dxbc = 0;
+    memset(&pick, 0, sizeof pick);
+    setvbuf(stdout, NULL, _IONBF, 0);
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--adapter") && i + 1 < argc) adapter_name = argv[++i];
-        else if (!strcmp(argv[i], "--dxbc")) use_dxbc = 1;
+        int took = d3dident_take_arg(argc, argv, &i, &pick);
+        if (took < 0) return 6;
+        if (took) continue;
+        if (!strcmp(argv[i], "--dxbc")) use_dxbc = 1;
         else dxil_path = argv[i];
     }
     printf("d3dcompute -- full D3D12 execution path, %s\n",
@@ -199,11 +216,14 @@ int main(int argc, char **argv)
     printf("%s: %llu bytes, magic %.4s\n", use_dxbc ? "DXBC" : "DXIL",
            (unsigned long long)dxil_len, (char *)dxil);
 
-    IDXGIAdapter1 *adapter = NULL;
-    if (adapter_name) {
-        adapter = find_adapter(adapter_name);
-        if (!adapter) { printf("FAIL: no adapter matches \"%s\"\n", adapter_name); return 6; }
-    }
+    /* Every adapter is listed; with no choice the device goes on the default
+     * adapter (NULL, as before) and the identity line describes adapter 0. */
+    DXGI_ADAPTER_DESC1 chosen;
+    memset(&chosen, 0, sizeof chosen);
+    d3dident_print_pick(&pick);
+    IDXGIAdapter1 *adapter = find_adapter(&pick, &chosen);
+    if (!adapter && d3dident_any(&pick)) { printf("FAIL: no adapter matches the choice\n"); return 6; }
+    if (adapter && !d3dident_any(&pick)) { IDXGIAdapter1_Release(adapter); adapter = NULL; }
 
     HMODULE h = load_sibling("d3d12.dll");
     if (!h) { printf("FAIL: cannot load d3d12.dll\n"); return 2; }
@@ -216,6 +236,8 @@ int main(int argc, char **argv)
 
     ID3D12Device *dev = NULL;
     HRESULT hr = pCreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev);
+    d3dident_print(&chosen, D3DIDENT_UMD_DX12);
+    d3dident_print_modules();
     if (FAILED(hr) || !dev) { printf("FAIL: D3D12CreateDevice 0x%08lx\n", (unsigned long)hr); return 4; }
     printf("device: created\n");
 

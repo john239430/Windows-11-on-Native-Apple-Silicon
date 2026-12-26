@@ -25,6 +25,7 @@ all: vkprobe-x64.exe vkprobe-arm64.exe d3dprobe-x64.exe d3dprobe-arm64.exe \
      d3dcompute-x64.exe d3dcompute-arm64.exe \
      d3dgolden-x64.exe d3dgolden-arm64.exe icdprobe-x64.exe icdprobe-arm64.exe \
      d3d11probe-x64.exe d3d11probe-arm64.exe \
+     d3d11clear-x64.exe d3d11clear-arm64.exe \
      loadprobe-x64.exe loadprobe-arm64.exe
 
 # loadprobe: trisects a LoadLibrary failure into image / relocation /
@@ -73,19 +74,19 @@ d3dprobe-arm64.exe: d3dprobe.c
 	$(CC_ARM64) $(CFLAGS) -o $@ $< -ldxguid -lole32
 	$(STRIP) $@
 
-d3dcompute-x64.exe: d3dcompute.c
+d3dcompute-x64.exe: d3dcompute.c d3dident.h
 	$(CC_X64) $(CFLAGS) -o $@ $< -ldxguid -lole32
 	$(STRIP) $@
 
-d3dcompute-arm64.exe: d3dcompute.c
+d3dcompute-arm64.exe: d3dcompute.c d3dident.h
 	$(CC_ARM64) $(CFLAGS) -o $@ $< -ldxguid -lole32
 	$(STRIP) $@
 
-d3dgolden-x64.exe: d3dgolden.c
+d3dgolden-x64.exe: d3dgolden.c d3dident.h
 	$(CC_X64) $(CFLAGS) -o $@ $< -ldxguid -lole32
 	$(STRIP) $@
 
-d3dgolden-arm64.exe: d3dgolden.c
+d3dgolden-arm64.exe: d3dgolden.c d3dident.h
 	$(CC_ARM64) $(CFLAGS) -o $@ $< -ldxguid -lole32
 	$(STRIP) $@
 
@@ -102,11 +103,22 @@ d3dgolden-arm64.exe: d3dgolden.c
 # delay only after compute readback has been numerically verified, allowing a
 # live-but-already-satisfied CDM->VDM barrier to be isolated without changing
 # command or barrier semantics.
-d3d11probe-x64.exe: d3d11probe.c
+d3d11probe-x64.exe: d3d11probe.c d3dident.h
 	$(CC_X64) $(CFLAGS) -o $@ $< -ldxguid -luuid
 	$(STRIP) $@
 
-d3d11probe-arm64.exe: d3d11probe.c
+d3d11probe-arm64.exe: d3d11probe.c d3dident.h
+	$(CC_ARM64) $(CFLAGS) -o $@ $< -ldxguid -luuid
+	$(STRIP) $@
+
+# d3d11clear: the smallest D3D11 proof on a chosen adapter (--adapter/--luid,
+# d3dident.h): clear a 4096-texel target, CopyResource to staging, Map, count
+# the texels equal to the clear colour (4096/4096). System32 runtime only.
+d3d11clear-x64.exe: d3d11clear.c d3dident.h
+	$(CC_X64) $(CFLAGS) -o $@ $< -ldxguid -luuid
+	$(STRIP) $@
+
+d3d11clear-arm64.exe: d3d11clear.c d3dident.h
 	$(CC_ARM64) $(CFLAGS) -o $@ $< -ldxguid -luuid
 	$(STRIP) $@
 
@@ -116,6 +128,7 @@ check: all
 	          d3dcompute-x64.exe d3dcompute-arm64.exe \
      d3dgolden-x64.exe d3dgolden-arm64.exe icdprobe-x64.exe icdprobe-arm64.exe \
      d3d11probe-x64.exe d3d11probe-arm64.exe \
+     d3d11clear-x64.exe d3d11clear-arm64.exe \
      loadprobe-x64.exe loadprobe-arm64.exe; do \
 	  echo "== $$f"; file $$f; \
 	  $(OBJDUMP) -p $$f | grep -i 'DLL Name' | sed 's/^/   /'; \
@@ -132,6 +145,7 @@ clean:
 	      d3dgolden-x64.exe d3dgolden-arm64.exe \
 	      icdprobe-x64.exe icdprobe-arm64.exe \
 	      d3d11probe-x64.exe d3d11probe-arm64.exe \
+	      d3d11clear-x64.exe d3d11clear-arm64.exe \
      loadprobe-x64.exe loadprobe-arm64.exe
 
 .PHONY: all check clean

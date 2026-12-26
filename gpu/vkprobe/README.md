@@ -212,3 +212,54 @@ and performs D3D12 device, feature, and command-queue validation only.
 As with `vkprobe`, the ARM64 binary is the same source and recipe but **cannot
 be executed on an x64 host**, so it stays unverified-by-execution until the M1
 arrives.
+
+---
+
+# Which adapter answered: `--adapter`, `--luid` and the identity line (d3dcompute, d3dgolden, d3d11probe, d3d11clear)
+
+On the MacBook Air 15" M4 (J715) one GPU has two WDDM adapters, agx16kmd's ("Apple M4 Metal Graphics", D3D
+user-mode driver `agx16umd.dll`) and Glass's AppleAgxWddm render-only adapter (`ROOT\AGXWJ715R`, "Apple M4 GPU
+(AppleAgxWddm WDDM 2, J715, test)"), and both can answer a Direct3D device. The four Direct3D probes take the same
+two choices (`d3dident.h`):
+
+```
+--adapter NAME    the first DXGI adapter whose description contains NAME (ASCII case-insensitive)
+--luid HIGH:LOW   the DXGI adapter with this LUID, in hex, as vkprobe's identity line prints it
+```
+
+and print, after device creation (or its failure), one line for the adapter they used and one for the driver
+modules loaded in the process:
+
+```
+identity: luid=HHHHHHHH:LLLLLLLL desc=[...] vendor=0x.... device=0x.... wddm=2.1 adapterString=[Apple M4 G16G] kmd=[AppleAgxWddm chip=0x8132 G16G rev=0x.. contract=3 submit_max=6] umd=[C:\Windows\System32\DriverStore\...\AuroraD3D11Triton.dll] umdLoaded=1
+modules: AuroraD3D11Triton.dll=[...] dxvk_d3d11.dll=[...] dxvk_dxgi.dll=[...] vulkan-1.dll=[...] vulkan_aurora.dll=[...]
+```
+
+`wddm`, `adapterString`, `kmd` and `umd` come from the kernel thunks for that LUID (`D3DKMTOpenAdapterFromLuid`,
+`D3DKMTQueryAdapterInfo`: driver version, registry info, the 48-byte private identity, and the DX11 or DX12
+user-mode driver name). AppleAgxWddm answers its `agxw_adapter_identity` (`submit_max` is the highest submit-private
+version it takes; 6 on J715's render-only start since G5), agx16kmd its own record (`kmd=[agx16kmd chip=0x8132
+gpu_ready=N]`). `umdLoaded` is 1 when a module with the registered path is in the process. A query that fails prints
+its NTSTATUS (`?c00000bb`).
+
+`d3dcompute` and `d3dgolden` are D3D12; with no signed DXIL at hand, `--dxbc` compiles the same HLSL to `cs_5_0`
+with the system `d3dcompiler_47.dll` (`d3dgolden --dxbc` skips `03_cs_wave`, whose wave operations need SM 6, and
+prints an `ORACLE` line for each shader with an exact answer: 01 `3i`, 02 `63-i`, 04 the atomics' counts and
+permutation). `d3d11probe --system-hardware` and `d3d11clear` go through Microsoft's System32 D3D11 runtime, so the
+adapter's registered user-mode driver is what answers.
+
+## d3d11clear — the smallest D3D11 proof
+
+```
+d3d11clear-arm64.exe --adapter AppleAgxWddm      # or --luid HIGH:LOW; --warp for the control run
+```
+
+Creates a device on the chosen adapter through System32's `d3d11.dll` and `dxgi.dll` (never an app-local pair),
+clears a 64×64 `R8G8B8A8_UNORM` target (4096 texels) to `k/255` channel values (bytes `10 80 e0 ff`, exact under
+UNORM8 conversion), copies it to a `STAGING` texture with `CopyResource`, maps it and counts the texels equal to the
+clear colour. A pass is `PASS d3d11clear 4096/4096`. Exit codes: 0 pass, 2 a DLL failed to load, 3 a missing
+export, 4 a D3D11/DXGI call failed, 5 texels differ, 6 no adapter matched.
+
+None of these has run on the Air yet (session 190 is the first). x64 builds come from the same sources (`make`);
+an ARM64EC or x64 run on the Air would also need x64 builds of the user-mode drivers, which the J715 package does
+not carry.

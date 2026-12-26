@@ -4002,6 +4002,13 @@ typedef struct _AGXW_ADAPTER {
     /* Closed until the unified primary allocation/start transaction is
      * implemented. No current start path or registry value enables this. */
     BOOLEAN G17PrimaryWriteContract;
+    /* J715's render-only start only (agxw_profile_offscreen_v6, set once in
+     * StartDevice): submit private v6 without the primary-write contract,
+     * for offscreen work. The identity reports v6; v6 submits that declare
+     * a primary write are refused by the profile; v1/v3/v5 still pass.
+     * Never set together with G17PrimaryWriteContract. Takes padding before
+     * the next pointer: no offset change. */
+    BOOLEAN G17OffscreenV6;
     PVOID G17PrimaryWriteQuarantine; /* retained through loss until reboot */
     ULONG G17PrimaryWriteQuarantineCount;
     PVOID G17PrimaryPool; /* bounded pre-publication NC backing; session-owned */

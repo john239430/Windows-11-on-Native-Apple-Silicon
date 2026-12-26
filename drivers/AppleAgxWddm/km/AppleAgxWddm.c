@@ -1829,6 +1829,15 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * under the lift the identity says so, so the UMD sends v6. */
     if (Unified && adapter->J813FirstDrawLift)
         adapter->Identity.submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
+    /* G5: J715's render-only start offers v6 for offscreen work (D3D11's
+     * runtime-device bridge needs it) without the primary-write contract:
+     * no display here, so a v6 submit declaring a primary write is refused
+     * by the profile, and v1/v3/v5 submits keep working. Every other
+     * profile and start: unchanged (FALSE, the identity's v5 stays). */
+    adapter->G17OffscreenV6 =
+        agxw_profile_offscreen_v6(AgxwHardwareProfile(adapter), Unified) ? TRUE : FALSE;
+    if (adapter->G17OffscreenV6)
+        adapter->Identity.submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
     /* The dxgkrnl-facing half: VM/context backends, 42-bit root geometry,
      * allocation transaction pool, DDI journal. Nothing is rolled back. */
     status = AgxwG17RenderInitialize(adapter);

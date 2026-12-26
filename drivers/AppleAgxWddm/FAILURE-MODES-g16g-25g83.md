@@ -22,7 +22,7 @@ The G15C (26B123) to G16G (25G83) value differences are in `G16G-25G83-DELTA.md`
 - **untested on the Air**: everything without a named session.
 
 Later steps of the M4 port named below (their session numbers are planned, not run): G3, Vulkan
-through AppleAgxWddm (s188); G4, same-boot recovery (s189); G6, render coverage, firmware timestamps
+through AppleAgxWddm (s188); G4, same-boot recovery (s189); G5, Direct3D offscreen (s190); G6, render coverage, firmware timestamps
 and soft faults (s191); G9, the completion interrupt, then pipelining (s195). s185 is the staged GPU
 p-state test on agx16kmd.
 
@@ -149,6 +149,23 @@ What agx16 encodes today: one layer; 1, 2 or 4 samples; 16 or 32 px utiles; TPC 
 | F7 | The hand-off's census mapping fails in the incoming VM. | `map_census` | Refusal MAPPING, the job unchanged. The KMD contains it to that VM (CONTAIN_HANDOFF). | host: open. |
 | F8 | A queue whose USC base is not 2^40, the G16G shader base. | `agxw_profile_context_private_validate` | Context creation is refused. | agxw-g16-job "context: USC base 2^40 admitted", "... 0x4c_0000_0000 refused", "... 2^41 refused" (G2). |
 
+## H. Submit private v6 for offscreen work (G5)
+
+D3D11 on this adapter goes through Mesa's runtime-device bridge (the Vulkan driver beneath DXVK
+beneath AuroraD3D11Triton.dll submits on the D3D runtime's own device), and Mesa enters that mode
+only when the adapter identity offers submit private v6 (`agx_d3dkmt_identity_is_unified_v6`).
+Decision (a) of the plan's G5 section: J715's render-only start offers v6 for offscreen work, with
+no primary write, instead of waiting for one adapter to own the panel (G7).
+
+| # | Failure | Detection | Outcome | Proof |
+|---|---|---|---|---|
+| V1 | J715's G17R start reported submit private v5 and refused v6 three times over: `AgxwSubmitArgumentsValidate` (v6 needs the primary-write contract), `AgxwSubmitG17Locked` (the contract must equal "v6"), `AgxwPrimaryWritesAcquireLocked` (v6 without the contract: NOT_SUPPORTED). D3D11 could never get a device. | – | (G5) `agxw_profile_offscreen_v6` is true for J715's render-only start only; StartDevice sets `G17OffscreenV6` from it and the identity then says 6. With `G17OffscreenV6` the three gates let v6 through; the primary-write contract (`G17PrimaryWriteContract`, the primary pool, scanout) stays off, so v1, v3 and v5 still pass. Every other profile and start: the flag is FALSE and the three conditions are the old ones. | agxw-g16-job "G5: J715's render-only start (G17R) offers v6 offscreen", "... only J715 G17R gets the offscreen v6 offer". On the Air: s190. |
+| V2 | A v6 submit that declares a primary write on an adapter with no primary. Mesa declares one for a BO the KMD flagged PRIMARY or DIRECT_SCANOUT, its conservative fallback included (every mapped primary of the VM). | `agxw_profile_submit_private_validate`: on J715 any `primary_write_range_count` above 0 is -1, checked only after the layout check proved a whole v6 record. `AgxwSubmitG17Locked` journals PRIVATE_DATA (STATUS_INVALID_PARAMETER); `AgxwPrimaryWritesAcquireLocked` checks it again. | Refusal, contained: nothing reaches the firmware; Mesa loses that device. The render-only adapter has no VidPN source, so no primary allocation is expected [inference]; a PRIVATE_DATA refusal in s190 would mean one exists. | agxw-g16-job "G5: J715 refuses a v6 submit with 1/20 primary write(s) ...", "... the same record is valid v6 on J813", "a 24-byte v6 record is refused on J715" (ASan/UBSan: nothing read past it). |
+| V3 | Every Mesa client on this adapter now negotiates v6, Vulkan included: Mesa decides from the identity alone. hk's v6 paths run on G16G for the first time: `AGX_BO_EXPLICIT_CPU_SYNC` command memory, read sets that name only shared and shareable BOs plus the explicitly CPU-dirty ranges, deferred submits, one command per submit. G3's Vulkan run (v3) is no longer what runs. | – | While shadow slabs are live the KMD copies CPU-authoritative shadow pages in before every job: for v3 every such allocation (the read list is not used); for v6 every allocation but the `EXPLICIT_CPU_SYNC` ones, and of those only the declared ranges (`AgxwSyncExplicitSubmitReadRangesForGpuLocked`), or all of them when Mesa sets `SYNC_EXPLICIT_CPU_SHADOWS`. WRITEBACK coherence stays C3's InvalidateCache contract (J715 still advertises no `DIRECT_WB_CLEAN`, so Mesa keeps calling InvalidateCache for WRITEBACK BOs). | s190 reruns s188's Vulkan rungs (vkcompute, vkcube offscreen, every vkladder rung, aurora-offscreen-test) beside the Direct3D probes. |
+| V4 | Clients that send v1, v3 or v5 (g16cc, tools built before G5). | – | Still taken: no contract, so no REVISION_MISMATCH. | agxw-g16-job "G5: J715 still takes v1, v3 and v5"; s190's g16cc regression. |
+| V5 | Triton admits a process only by switches in the adapter's driver key, which it found through fixed ACPI device keys. J715's adapter is the root device ROOT\AGXWJ715R, whose instance ID PnP picks at install: every D3D11 device would be refused. | – | (G5) Triton reads `Services\AppleAgxWddmJ715\Enum` (value 0) when no ACPI key exists, then that instance's `Driver` (umd/compat/FAILURE-MODES-test-admission.md row 19). The package sets no switch: a session sets `AgxwFirstDrawAll` (or `AgxwFirstDrawTest` for aurora-offscreen-test.exe) = 0x4631334A on the render device's driver key, as it sets `AgxwRenderArm`. | umd/tests/run-fdgate-tests.sh row 19 (source check). On the Air: s190. |
+| V6 | DXVK inside Triton makes its Vulkan device on the first adapter its own DXGI lists, in the Khronos loader's order. If agx16kmd's `vulkan_asahi.dll` lists a device in the armed boot (agx16kmd `GpuBoot` 0), D3D11 on the Glass adapter could run on agx16kmd's Vulkan device. | The probes' "modules:" line (which Vulkan drivers are loaded) and DXVK's log ("Found device"). | open: if it happens, DXVK's device filter (`DXVK_FILTER_DEVICE_NAME`, or `dxvk.conf` `dxvk.deviceFilter`) or a LUID-matched choice in the patched DXVK closes it. | s190. |
+
 ## What G4 changes, and what proves it
 
 - agx16 (windows-boot-air `agx16/`, copied byte for byte to `g16/`): `agx16_session_recover` and its
@@ -176,6 +193,23 @@ What agx16 encodes today: one layer; 1, 2 or 4 samples; 16 or 32 px utiles; TPC 
   first read of the selected bank each makes a check fail (agx16_recover_check for agx16's drain;
   agxw-g16-job for the job layer's drain, and for agx16's TPC clear and first read through `g16/`). On the Air: session 189 (`windows-driver/xfer-s119/s189.ps1`:
   a USC window without bit 40, a kernel that never ends, a second process, the next jobs, the TDR timing).
+
+## What G5 changes, and what proves it
+
+- `core/agxw_profile.c`: `agxw_profile_offscreen_v6` (J715 and not the unified start), and in
+  `agxw_profile_submit_private_validate` J715's v6 rule: no primary-write range, read after the layout
+  check. Every other profile's answer is the old one (checked record by record against the pre-G5 rule).
+- `km/AppleAgxWddm.c` (StartDevice, after `AgxwG17PublishParams`): `G17OffscreenV6` and the identity's
+  `submit_private_max_version` 6 for that start. `km/AppleAgxWddmSubmitSync.c`
+  (`AgxwSubmitArgumentsValidate`, `AgxwSubmitG17Locked`) and `km/AppleAgxWddmMemoryCdd.c`
+  (`AgxwPrimaryWritesAcquireLocked`): v6 passes when `G17OffscreenV6` is set; the conditions are
+  unchanged when it is not.
+- `umd/compat/tritonFirstDraw.c`: the J715 driver key through the service's Enum key (V5).
+- Proof: host-tested (`agxw-g16-job`, plain and ASan/UBSan; `umd/tests/run-fdgate-tests.sh` row 19).
+  Mutation-checked: an offer for every profile, for the unified start too, or for none; no write rule,
+  the rule on every profile, a rule that refuses all v6, the rule on the read count, the rule read before
+  the layout check (ASan); each makes a check fail. The KMD's three gates are not host-linked: they are
+  checked by review and by s190. AppleAgxWddm.sys builds with 0 warnings. Untested on the Air (s190).
 
 ## What G2 changes, and what proves it
 

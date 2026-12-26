@@ -22,6 +22,15 @@ static const WCHAR *const g_fd_device_keys[] = {
     L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0",
     L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\NTAS0024\\0",
 };
+/* J715 (MacBook Air 15" M4): the render-only adapter is the root device
+ * ROOT\AGXWJ715R, whose instance ID PnP picks at install (ROOT\SYSTEM\000n),
+ * so no fixed key names it. Its service, AppleAgxWddmJ715
+ * (targets/j715/windows/drivers/agxw-j715-render/AppleAgxWddmJ715.inf),
+ * lists the instance under Enum while the driver runs. Read only when no key
+ * above exists (row 19 of FAILURE-MODES-test-admission.md). */
+#define FD_J715_SERVICE_ENUM \
+    L"SYSTEM\\CurrentControlSet\\Services\\AppleAgxWddmJ715\\Enum"
+#define FD_ENUM_ROOT L"SYSTEM\\CurrentControlSet\\Enum\\"
 #define FD_CLASS_ROOT L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
 #define FD_ENV "HONEYKRISP_RT_DEVICE"
 #define FD_LINE_CAP 2000
@@ -70,6 +79,7 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
     DWORD size;
     HKEY key;
     LONG status = ERROR_FILE_NOT_FOUND;
+    BOOL acpi_opened = FALSE;
     size_t i;
 
     (void)once; (void)param; (void)ctx;
@@ -77,6 +87,7 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
     for (i = 0; i < ARRAYSIZE(g_fd_device_keys); ++i) {
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_fd_device_keys[i], 0,
                           KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+            acpi_opened = TRUE;
             g_fd_step = "read Driver";
             size = sizeof(driver);
             status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
@@ -84,6 +95,40 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
             RegCloseKey(key);
             if (status == ERROR_SUCCESS)
                 break;
+        }
+    }
+    /* J715 only when no ACPI key above exists and the J715 service does:
+     * every other machine keeps its status and step exactly as before. */
+    if (!acpi_opened &&
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, FD_J715_SERVICE_ENUM, 0,
+                      KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        /* The instance its service runs, then that instance's Driver. */
+        WCHAR instance[200], device[256];
+
+        g_fd_step = "read AppleAgxWddmJ715 Enum 0";
+        size = sizeof(instance);
+        status = RegGetValueW(key, NULL, L"0", RRF_RT_REG_SZ, NULL,
+                              instance, &size);
+        RegCloseKey(key);
+        if (status == ERROR_SUCCESS &&
+            (instance[0] == L'\0' ||
+             wcslen(FD_ENUM_ROOT) + wcslen(instance) >= ARRAYSIZE(device))) {
+            g_fd_step = "AppleAgxWddmJ715 instance shape";
+            status = ERROR_BAD_FORMAT;
+        }
+        if (status == ERROR_SUCCESS) {
+            wcscpy(device, FD_ENUM_ROOT);
+            wcscat(device, instance);
+            g_fd_step = "open AppleAgxWddmJ715 device key";
+            status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, device, 0,
+                                   KEY_QUERY_VALUE, &key);
+        }
+        if (status == ERROR_SUCCESS) {
+            g_fd_step = "read Driver";
+            size = sizeof(driver);
+            status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
+                                  driver, &size);
+            RegCloseKey(key);
         }
     }
     if (status == ERROR_SUCCESS &&
