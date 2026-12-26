@@ -87,7 +87,7 @@ flowchart LR
 | B · Compute | ✅ On 2026-12-25 (session 184), on the Air: `AppleAgxWddm` started as a WDDM 2.1 render-only adapter (`ROOT\AGXWJ715R`, start mode `G17R`), booted the GPU firmware and ran compute jobs from user mode through D3DKMT on its G16G job backend ([`core/agxw_g16_job.c`](../../drivers/AppleAgxWddm/core/agxw_g16_job.c)): two processes, 41 fences each, every shader result exact, including queued bursts of 8 and jobs after 30 s idle. 0 refusals, no GPU MMU fault. The Air ran the build from before the December 25 merge; the merged build (J715 profile 23) hasn't run yet. |
 | C · Render | 🟡 The first renders through `AppleAgxWddm` on the Air (session 184): 10 of 10 exact (a 32×32 triangle, every pixel right). Vulkan through this driver is next. |
 | D · Display | ❌ |
-| E · Mesa UMDs | ❌ (Glass's Mesa already treats G16G as a native AGX3 chip) |
+| E · Mesa UMDs | 🟡 Vulkan built, not yet run on the Air: `vulkan_aurora.dll` (Glass's Mesa `unified-windows` over the D3DKMT winsys) ships in the render package ([`agxw-j715-render`](windows/drivers/agxw-j715-render/README.md), 0.2.715.5), and the J715 GET_PARAMS reply passes that Mesa's winsys core and chip table on the host (`gpu/honeykrisp-port/tests`, `hk-j715-params`). Direct3D 12 and 11 come later. |
 
 ## Hardware facts
 

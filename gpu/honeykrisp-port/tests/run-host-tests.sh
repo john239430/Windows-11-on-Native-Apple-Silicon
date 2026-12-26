@@ -30,8 +30,14 @@ if [ ! -d "$MESA_SOURCE" ]; then
     exit 2
 fi
 mesa_source=$(CDPATH= cd -- "$MESA_SOURCE" && pwd)
-lib_src=$mesa_source/src/asahi/lib
-scanout_src=$mesa_source/src/asahi/vulkan
+# unified-windows Mesa keeps the driver in src/aurora; older branches in
+# src/asahi.
+mesa_driver=src/asahi
+if [ -d "$mesa_source/src/aurora/lib" ]; then
+    mesa_driver=src/aurora
+fi
+lib_src=$mesa_source/$mesa_driver/lib
+scanout_src=$mesa_source/$mesa_driver/vulkan
 
 for source in \
     "$lib_src/agx_d3dkmt_core.c" \
@@ -85,6 +91,25 @@ build_and_run_sanitized() {
     "$out/$name-san"
 }
 
+# Mesa's chip table for the J715 suite: agx_chip.c and the small probe beside
+# the test, built with Mesa's warning level (its agx_chip.h and asahi_drm.h are
+# not -Wpedantic clean) into $out/j715-<tag>-<unit>.o, and linked into the
+# strictly built test.
+j715_chip_objects() {
+    tag=$1
+    if [ "$tag" = san ]; then
+        set -- "$sanitizer" -fsanitize=address,undefined -fno-omit-frame-pointer
+    else
+        set -- "$compiler"
+    fi
+    for unit in "$here/HkJ715ChipAdmission.c" "$lib_src/agx_chip.c"; do
+        "$@" -std=c11 -Wall -Wextra -Werror -pthread \
+            -I"$mesa_source/include" -I"$mesa_source/src" -I"$lib_src" \
+            -I"$wddm_core" -I"$uat_core" -c "$unit" \
+            -o "$out/j715-$tag-$(basename "$unit" .c).o" || return 1
+    done
+}
+
 suites() {
     runner=$1
 
@@ -105,6 +130,31 @@ suites() {
             "$here/HkJ813ParamsTests.c"
     else
         echo "==> SKIPPED: hk-j813-params (no J813 Mesa or KMD params builder)"
+    fi
+    # J715 (M4, profile 23) GET_PARAMS from the KMD's builder through the
+    # unified-windows winsys core and Mesa's chip table: identity, admission,
+    # the native-AGX3 VM plan around both J715 driver ranges, the context at
+    # 2^40, binds and a v3 submit the profile validator admits. Needs a
+    # src/aurora Mesa (agx3c_va.h) and a core with the J715 profile.
+    if [ -f "$lib_src/agx3c_va.h" ] && [ -f "$lib_src/agx_chip.c" ] &&
+       [ -f "$wddm_core/agxw_agx3_params.c" ] &&
+       grep -q 'AGXW_PROFILE_J715' "$wddm_core/agxw_profile.h"; then
+        j715_tag=plain
+        if [ "$runner" = build_and_run_sanitized ]; then
+            j715_tag=san
+        fi
+        j715_chip_objects "$j715_tag" || return 1
+        "$runner" hk-j715-params \
+            -I"$uat_core" -I"$here" \
+            "$lib_src/agx_d3dkmt_core.c" \
+            "$wddm_core/agxw_contract.c" \
+            "$wddm_core/agxw_agx3_params.c" \
+            "$wddm_core/agxw_profile.c" \
+            "$here/HkJ715ParamsTests.c" \
+            "$out/j715-$j715_tag-HkJ715ChipAdmission.o" \
+            "$out/j715-$j715_tag-agx_chip.o"
+    else
+        echo "==> SKIPPED: hk-j715-params (no src/aurora Mesa or no J715 profile)"
     fi
     if [ "$have_scanout" = 1 ]; then
         "$runner" aurora-scanout-stride \
