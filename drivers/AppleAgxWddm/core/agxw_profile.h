@@ -84,6 +84,16 @@ int agxw_profile_is_agx3_dual(const struct agxw_hardware_profile *profile);
 int agxw_profile_is_g18(const struct agxw_hardware_profile *profile);
 int agxw_profile_is_single_asc(const struct agxw_hardware_profile *profile);
 int agxw_profile_needs_uat_clean(const struct agxw_hardware_profile *profile);
+/* The per-submit direct WriteBack flush policy behind AgxwSkipDirectFlush: nonzero when the KMD
+ * may skip cleaning a WRITEBACK (CPU-cached) page the GPU reads. `policy` is the driver-key
+ * tunable AgxwDirectFlushPolicy as the KMD keeps it: -1 automatic (absent or out of range), 0
+ * always clean, 1 skip. Automatic skips on every generation but 13, as upstream decided: G15C and
+ * G17G user leaves (UAT AttrIndex 2) snoop the CPU's caches, and G13 showed stale CPU-written
+ * atlas pages. J715 never skips, whatever the policy says: its G16G user leaves do not snoop
+ * (agx16, session 140: CPU-uploaded textures showed old memory through a cached view).
+ * `profile` may be NULL (no profile selected yet). */
+int agxw_profile_skip_direct_flush(const struct agxw_hardware_profile *profile,
+                                   uint32_t gpu_generation, int32_t policy);
 uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_gpu_generation(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_chip_variant(const struct agxw_hardware_profile *profile);

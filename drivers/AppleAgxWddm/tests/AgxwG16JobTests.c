@@ -6,6 +6,9 @@
  * driver-range rule). Open and census, command checks, submit/busy/service/retire with the tag,
  * the proofs and timestamps, hand-off to a second VM (a new binding generation) and back, the
  * attachment lists, a TTBAT mismatch, a timeout that faults the boot and stops the ASC.
+ *
+ * G2 (FAILURE-MODES-g16g-25g83.md; the case names are the document's):
+ *   - flush (C3): J715 never skips the direct WriteBack flush; other profiles keep upstream's rule.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -172,6 +175,30 @@ static void compute_payload(uint8_t *p, uint64_t base, uint64_t end)
     memcpy(p + 16, &end, 8);
 }
 
+/* C3: the per-submit direct WriteBack flush (AgxwSkipDirectFlush) */
+static void flush_policy_tests(void)
+{
+    const struct agxw_hardware_profile *j715 = agxw_profile_lookup(AGXW_PROFILE_J715);
+    for (int32_t policy = -1; policy <= 1; policy++)
+        for (uint32_t gen = 13; gen <= 17; gen += 3)
+            CHECK(agxw_profile_skip_direct_flush(j715, gen, policy) == 0,
+                  "flush: J715 never skips (policy %d, generation %u)", policy, gen);
+    CHECK(agxw_profile_gpu_generation(j715) == 16, "flush: J715 is generation 16");
+    CHECK(agxw_profile_skip_direct_flush(agxw_profile_lookup(AGXW_PROFILE_T6000_G13), 13, -1) == 0,
+          "flush: other profiles unchanged: auto cleans on G13");
+    CHECK(agxw_profile_skip_direct_flush(agxw_profile_lookup(AGXW_PROFILE_G14), 14, -1) == 1 &&
+              agxw_profile_skip_direct_flush(agxw_profile_lookup(AGXW_PROFILE_J516C), 15, -1) == 1 &&
+              agxw_profile_skip_direct_flush(agxw_profile_lookup(AGXW_PROFILE_J813), 17, -1) == 1,
+          "flush: other profiles unchanged: auto skips on G14, G15C, G17G");
+    CHECK(agxw_profile_skip_direct_flush(agxw_profile_lookup(AGXW_PROFILE_T8132), 16, -1) == 1,
+          "flush: other profiles unchanged: upstream's T8132 profile (26B123) keeps upstream's rule");
+    CHECK(agxw_profile_skip_direct_flush(NULL, 16, -1) == 1 && agxw_profile_skip_direct_flush(NULL, 13, -1) == 0,
+          "flush: other profiles unchanged: no profile yet, the generation decides");
+    CHECK(agxw_profile_skip_direct_flush(agxw_profile_lookup(AGXW_PROFILE_G14), 14, 0) == 0 &&
+              agxw_profile_skip_direct_flush(agxw_profile_lookup(AGXW_PROFILE_T6000_G13), 13, 1) == 1,
+          "flush: other profiles unchanged: the registry decides (0 cleans, 1 skips)");
+}
+
 int main(void)
 {
     ram = aligned_alloc(0x4000, RAM_BYTES);
@@ -323,6 +350,9 @@ int main(void)
     rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x3000);
     CHECK(rc == AGXW_G17_JOB_ERR_STATE && sess.job.kind == 0 && sess.c_jobs == before, "TTBAT mismatch: STATE (%d)", rc);
     rc = agxw_g17_boot_replace_context(&boot, 5, ttbA, 0);
+
+    /* G2 (FAILURE-MODES-g16g-25g83.md C3) */
+    flush_policy_tests();
 
     /* a job that never retires: agx16's host timeout (AGX16_JOB_TIMEOUT_US, 5 s) faults the job and the boot */
     rc = agxw_g17_job_submit_compute_ex(&job, pay, sizeof pay, NULL, 0x4000);

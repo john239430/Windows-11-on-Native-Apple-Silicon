@@ -4483,12 +4483,15 @@ typedef struct _AGXW_ADAPTER {
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
- * here, after handoff, so cold start and retained restart agree. */
+ * here, after handoff, so cold start and retained restart agree. The rule is
+ * agxw_profile_skip_direct_flush (host-tested): J715's G16G user leaves do not
+ * snoop, so J715 never skips, whatever AgxwDirectFlushPolicy says. */
 static __forceinline BOOLEAN AgxwSkipDirectFlush(PAGXW_ADAPTER Adapter)
 {
     LONG policy = InterlockedCompareExchange(&Adapter->TunableDirectFlushPolicy, 0, 0);
-    return policy < 0 ? Adapter->Identity.gpu_generation != AGXW_T6000_GPU_GENERATION
-                      : policy != 0;
+    return agxw_profile_skip_direct_flush(Adapter->HardwareProfile,
+                                          Adapter->Identity.gpu_generation,
+                                          (int32_t)policy) != 0;
 }
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u

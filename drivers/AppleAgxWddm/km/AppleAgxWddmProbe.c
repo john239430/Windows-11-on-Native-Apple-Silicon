@@ -480,7 +480,9 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
      * direct WriteBack KeFlushIoBuffers there, while keeping G13/M1 Pro
      * conservative (flush enabled by default) to avoid stale CPU-written
      * Direct2D/WinUI3 dynamic atlas pages. Registry override
-     * AgxwDirectFlushPolicy remains available on all generations. */
+     * AgxwDirectFlushPolicy remains available on all generations but J715,
+     * whose G16G AttrIndex-2 leaves do not snoop: there the flush always runs
+     * (agxw_profile_skip_direct_flush). */
     value = 0xffffffffu;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwDirectFlushPolicy", &value);

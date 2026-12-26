@@ -430,6 +430,18 @@ int agxw_profile_needs_uat_clean(const struct agxw_hardware_profile *profile)
            profile->id == AGXW_PROFILE_T6050_D;
 }
 
+int agxw_profile_skip_direct_flush(const struct agxw_hardware_profile *profile,
+                                   uint32_t gpu_generation, int32_t policy)
+{
+    /* J715 (T8132 G16G on the agx16 backend): the registry cannot turn the clean off. Upstream's
+     * T8132 profile (12, firmware 26B123) keeps upstream's rule below. */
+    if (agxw_profile_valid(profile) && profile->id == AGXW_PROFILE_J715)
+        return 0;
+    if (policy < 0)
+        return gpu_generation != AGXW_T6000_GPU_GENERATION;
+    return policy != 0;
+}
+
 uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile)
 {
     if (!agxw_profile_valid(profile))
