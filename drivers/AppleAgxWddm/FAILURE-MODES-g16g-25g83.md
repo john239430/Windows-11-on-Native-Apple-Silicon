@@ -239,3 +239,43 @@ timestamps and soft faults are its second part.
   failures, the resync); `run-host-tests.sh` with the grown `agxw-g16-job` suite, plain and ASan/UBSan
   ("G6 ..." and "recovery (G6) ..."). Mutation-checked (the list is in the G6 commit messages). Untested on the
   Air: session 191 (a 6-layer cube map, a scene that needs PB growth, output pixel-exact against agx16kmd).
+
+## G. Timestamps and soft faults (G6, part 2)
+
+Before G6 the backend timed every job on the CPU counter (CNTVCT_EL0, 1 GHz on the M4: AgxwTicksPerUs 1000 in
+s184 and s188) and GET_PARAMS advertised neither GPU_TIMESTAMPS_PUBLISHED nor SOFT_FAULTS, so Mesa keeps its own
+timestamps (`hk_own_timestamps`) and its bounds checks. G6 adds both behind two experiment gates in the render
+device's driver key, read once at the start (`AgxwJ715ApplyGates`, from `AgxwG17PublishParams`), both off by
+default: `AgxwJ715GpuTimestamps` = 0x47365453 ('G6TS') and `AgxwJ715SoftFaults` = 0x47365346 ('G6SF'). Absent or
+any other value: the rows' pre-G6 behaviour, byte for byte. Session 191 sets them for its test boot only.
+
+| # | Failure | Detection | Containment | Test |
+|---|---|---|---|---|
+| T1 | CPU-counter timestamps are not the GPU's time: one span from before the post to the poll that sees the retirement covers TA and FS together, and includes the encoding, the wait for the 250 µs poll tick and the settle. TA, FS, the gap between them and a job's real length are unknown. | – | Gate off: as before (the spans, at `counter_hz`; Mesa keeps its own timestamps). (G6) Gate on: the firmware's interface timestamps (ITS): compute start/end; TA start/end and FS start/end of a render, kept for the last 64 generations of each kind (G15C's cache), converted by the KMD at `AGXW_G16_JOB_ITS_HZ` (`agxw_g16_job_timestamp_hz`, `AgxwG17rTimestampHz`); GET_PARAMS advertises GPU_TIMESTAMPS_PUBLISHED. | agxw-g16-job "G6 timestamps: gate off ...", "... gate on: ..." |
+| T2 | The ITS rate on 25G83 is unverified. 24 MHz is an inference: aura's logged repeated compute runs (runs/agx16-aura-multi-1, -multi-300, -alternate-20, -mandel*, -data-window) report ITS ticks that equal (last job's end − first job's start) at 24.0 MHz within about 0.3 %. A wrong rate scales every timestamp. | (G6) Every sampled retirement is measured against the boot counter (`struct agxw_g16_ts_calib`): the rate is bounded by the first and the latest sample (ITS from the first start to the latest end, over the counter from the latest post − first retirement to the latest retirement − first post), and each job's ITS span at 24 MHz is checked against its counter window (`outside`). | Gate off by default. With it the record is persisted at every journal flush: `AgxwJ715TsCalib` (REG_BINARY), `AgxwJ715TsSamples`, `...TsMissing`, `...TsBackwards`, `...TsOutside`, `...TsHzLow`, `...TsHzHigh` (DWORD); `targets/j715/tools/decode-j715-tscalib.py` decodes it. The CPU counter can itself step between vCPUs (I3): a window that reads backwards is no sample. | agxw-g16-job "G6 timestamps: calibration ..." (bounds around a 24 MHz fake firmware, a 25 MHz one outside them). On the Air: s191. |
+| T3 | The firmware writes an ITS start only into an empty cell (inference from the same logs: repeated jobs keep the first job's start; G15C clears its ITS before every job). Without a clear every compute after the first reports the first job's start: spans that only grow. | – | (G6) agx16's `its_per_job` (set with the gate): every compute post clears both cells of the compute unit's ITS (G_CU_ITS) and writes them back first. A render's cells (its scene's +0x600..+0x640, where the TA and FS works' internal pairs point) are cleared by every render already. Without the gate agx16 writes nothing new and reports no ITS. | agx16_its_check "compute 1/2: the post cleared ...", "default compute: the post leaves ..."; agxw-g16-job "G6 timestamps: each job's own start ...". |
+| T4 | A job that writes no ITS, or a pair whose end is before its start. The no-launch carrier job wrote none: s182 and s184 recorded `compute_ticks` 0. | At retirement: a cell 0, or the end before the start. | That pair reads 0, so the KMD writes its "no time" (1 ns) to the queries that wanted it; counted as `missing`. Never a refusal or a loss. | agx16_its_check "compute 3: no ITS written"; agxw-g16-job "G6 timestamps: a job that writes no ITS ...". |
+| T5 | ITS going backwards between jobs (a reset, or a clock per engine). Vulkan wants a queue's timestamps monotonic. | (G6) A sample whose start is before the previous sample's end (agx16 posts the next job only after the last retired). | Counted (`backwards`), not clamped: the record shows it. | agxw-g16-job "G6 timestamps: backwards ...". |
+| T6 | An ITS read before the firmware's write lands, or through a stale cache line. | – | agx16 reads the cells only at the retirement, after every completion sign held for the settle, behind the platform's invalidate. Unverified on 25G83: that the end cell is written before the completion stamps. A late write reads as T4. | agx16_its_check "... read after an invalidate of the cells". |
+| T7 | ITS-based query values and GET_TIME (CNTPCT at CNTFRQ in ns: Vulkan's calibrated timestamps) may not share an epoch. | The record keeps the first and the latest sample's raw ITS and counter values. | Recorded only; the decoder prints the offset. Differences, the usual use, do not depend on it. | the decoder (s191). |
+| T8 | The mode changing while jobs run, or the feature advertised without the mode. | – | The gate is read once, at the start, with the session idle (`agxw_g16_job_enable_firmware_timestamps` refuses a job in flight), and the mode is never turned off. GPU_TIMESTAMPS_PUBLISHED is advertised only when the mode is on (`agxw_g16_job_gated_features`); the record is persisted only then. | agxw-g16-job "G6 gates: ...". |
+| S1 | SOFT_FAULTS advertised although the firmware is not set up for it. The 25G83 word is GLOBALS +0xe28 = 3 (aurora; agx16 `AGX16_GLOBALS_SOFT_FAULTS`). | (G6) The word read from the session's GLOBALS at the publication. | (G6) Advertised only with the gate and the word at 3. | agxw-g16-job "G6 gates: soft faults ..."; agx16_its_check "InitData: the soft-fault word ...". |
+| S2 | Out-of-bounds reads still fault on 25G83 with the word at 3: soft faults are unverified there. With SOFT_FAULTS Mesa drops bounds checks it adds without it (`hk_shader.c`'s G16G paths), so robust-access shaders read unmapped memory. | A GPU fault: FirmwareData phase 1 (R1). | Gate off by default. With it a fault is recovered in place (G4): only that process loses its device. While SOFT_FAULTS is advertised the fault reports agx16 drained (event types 0, 4, 8) are persisted as `AgxwJ715FaultEvents` and the last one's words as `AgxwJ715FaultEvent`, the evidence of a soft fault that did not halt. | s191's out-of-bounds read test: zeros, no halt. |
+
+## What G6 part 2 (timestamps, soft faults) changes, and what proves it
+
+- agx16 (windows-boot-air `agx16/`, copied byte for byte to `g16/`): `its_per_job` in the session (opt-in): the
+  compute post's ITS clear and the retirement's ITS read (`agx16_job_result.its`); `AGX16_SCENE_ITS` names where the
+  render encoders point the TA and FS internal pairs (the encodings are unchanged); `AGX16_GLOBALS_SOFT_FAULTS` names
+  InitData's soft-fault word (InitData unchanged). `tests/agx16_its_check.c` runs in `make test`.
+- `core/agxw_g16_job.c`: the ITS cache by generation, the timestamp reads with the mode on, the measurement
+  (`agxw_g16_job_timestamp_calibration`), the enable, the rate, the soft-fault check, the gated features and the
+  fault-report count. With the mode off every old line runs as before.
+- `km/AppleAgxWddmJ715.c`: `AgxwJ715ApplyGates` (the two registry gates, the enable, `AgxwJ715GatesApplied`) and
+  `AgxwJ715PersistGated` (the record and the fault reports). `km/AppleAgxWddmUnifiedGpu.c`: one call in
+  `AgxwG17PublishParams`, before the identity takes the features. `km/AppleAgxWddmUnifiedRender.c`:
+  `AgxwG17rTimestampHz` asks the job layer, and one call in the journal flush.
+- Proof: host-tested. agx16's `make test` with `agx16_its_check`; `run-host-tests.sh` with the grown `agxw-g16-job`
+  suite (which now links `core/agxw_clock.c` for the KMD's conversion), plain and ASan/UBSan ("G6 timestamps ...",
+  "G6 gates ..."). Mutation-checked (the list is in the commit messages). Untested on the Air: session 191 (timestamp
+  sanity against CPU spans, the out-of-bounds read test).
