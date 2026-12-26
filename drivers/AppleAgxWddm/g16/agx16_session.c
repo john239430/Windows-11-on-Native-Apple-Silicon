@@ -516,6 +516,11 @@ static void drain_simple(struct agx16_session *s, const struct agx16_obj *st, co
             for (int i = 0; i < 4; i++)
                s->rec.last_fault_event[i] = s->last_event[i];
          }
+         /* G6 (session 191): which kinds came; the newest that is not a type-1 stage event, whole */
+         s->event_types[s->last_event[0] < 15 ? s->last_event[0] : 15]++;
+         if (s->last_event[0] != 1)
+            for (int i = 0; i < 18; i++)
+               s->last_other_event[i] = s->last_event[i];
       }
       read = (read + 1) % slots;
       n++;

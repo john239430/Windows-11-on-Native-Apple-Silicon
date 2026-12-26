@@ -253,6 +253,12 @@ struct agx16_session {
     * AGX16_SCENE_ITS) are cleared by every render already. agx16_session_poll then also reports the retired job's
     * ITS (agx16_job_result.its). Unset (the default): agx16 as before (agx16kmd, aura), nothing cleared, its[] 0. */
    bool its_per_job;
+   /* Session 191's evidence (G6, part 3): every event record the service drained, counted by its type word (type
+    * 15 and above at [15]), and the newest one whose type is not 1. On 25G83 the stage events of finished work are
+    * type-1 records (aurora g16 event.rs); a fault, timeout or channel error, or a kind agx16 does not answer (a PB
+    * growth request on another firmware) would be another type. Diagnostics only: nothing here acts on them. */
+   uint32_t event_types[16];
+   uint32_t last_other_event[18];
    /* the package whose mappings are installed (agx16_session_run_package replays it) */
    uint32_t pkg_backings;
    uint64_t pkg_size[64];
