@@ -31,6 +31,9 @@
  * only kernel32. Exit codes: 0 ok, 2 no LoadLibrary, 3 missing entry point,
  * 4 negotiate failed, 5 vkCreateInstance failed, 6 enumerate failed,
  * 7 zero physical devices.
+ *
+ * Each device gets vkprobe's "identity" line (adapter LUID, driver ID, name
+ * and info), so a device the loader lists can be matched to this ICD.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -133,6 +136,71 @@ typedef void (__stdcall *PFN_vkDestroyDevice)(VkDevice, const void *);
 typedef PFN_vkVoidFunction (__stdcall *PFN_vkGetDeviceProcAddr)(VkDevice,
     const char *);
 
+/* The identity line, as in vkprobe.c: Vulkan 1.1 (ID) and 1.2 (driver) properties. */
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 1000059001
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES 1000071004
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES 1000196000
+#define VK_LUID_SIZE 8
+#define VK_MAX_DRIVER_NAME_SIZE 256
+#define VK_MAX_DRIVER_INFO_SIZE 256
+#define VK_API_VERSION_1_0 (1u << 22)
+#define VK_API_VERSION_1_1 ((1u << 22) | (1u << 12))
+#define VK_API_VERSION_1_2 ((1u << 22) | (2u << 12))
+typedef struct { unsigned sType; void *pNext; VkPhysicalDeviceProperties_local properties; } VkPhysicalDeviceProperties2_local;
+typedef struct { unsigned sType; void *pNext; unsigned char deviceUUID[VK_UUID_SIZE];
+    unsigned char driverUUID[VK_UUID_SIZE]; unsigned char deviceLUID[VK_LUID_SIZE];
+    unsigned deviceNodeMask; unsigned deviceLUIDValid; } VkPhysicalDeviceIDProperties_local;
+typedef struct { unsigned sType; void *pNext; unsigned driverID;
+    char driverName[VK_MAX_DRIVER_NAME_SIZE]; char driverInfo[VK_MAX_DRIVER_INFO_SIZE];
+    unsigned char conformanceVersion[4]; } VkPhysicalDeviceDriverProperties_local;
+typedef VkResult (__stdcall *PFN_vkEnumerateInstanceVersion)(unsigned *);
+typedef void (__stdcall *PFN_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2_local *);
+
+static unsigned api_minor(unsigned v) { return (v >> 22) == 1 ? (v >> 12) & 0x3ff : 0; }
+
+/* A driver string for one line: no brackets or control characters. */
+static void clean(char *s, size_t n)
+{
+    s[n - 1] = '\0';
+    for (; *s; s++)
+        if (*s == '[' || *s == ']' || (unsigned char)*s < 0x20) *s = '?';
+}
+
+/* "identity   : deviceID=0x8132 luid=HHHHHHHH:LLLLLLLL luidValid=1 nodeMask=1
+ *  driverID=35 driverName=[...] driverInfo=[...]", or why it is missing.
+ * The ID properties need Vulkan 1.1 from both the instance and the device, the
+ * driver properties 1.2 from both. */
+static void print_identity(PFN_vkGetPhysicalDeviceProperties2 getProps2, unsigned inst_minor,
+                           VkPhysicalDevice dev, const VkPhysicalDeviceProperties_local *p)
+{
+    unsigned minor = api_minor(p->apiVersion) < inst_minor ? api_minor(p->apiVersion) : inst_minor;
+    if (!getProps2 || minor < 1) {
+        printf("  identity   : deviceID=0x%04x unavailable (instance 1.%u, device 1.%u)\n",
+               p->deviceID, inst_minor, api_minor(p->apiVersion));
+        return;
+    }
+    VkPhysicalDeviceDriverProperties_local drv;
+    VkPhysicalDeviceIDProperties_local id;
+    VkPhysicalDeviceProperties2_local p2;
+    memset(&drv, 0, sizeof drv);
+    memset(&id, 0, sizeof id);
+    memset(&p2, 0, sizeof p2);
+    drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    id.pNext = minor >= 2 ? &drv : NULL;
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &id;
+    getProps2(dev, &p2);
+    clean(drv.driverName, sizeof drv.driverName);
+    clean(drv.driverInfo, sizeof drv.driverInfo);
+    const unsigned char *l = id.deviceLUID;
+    unsigned low = l[0] | l[1] << 8 | l[2] << 16 | (unsigned)l[3] << 24;
+    unsigned high = l[4] | l[5] << 8 | l[6] << 16 | (unsigned)l[7] << 24;
+    printf("  identity   : deviceID=0x%04x luid=%08x:%08x luidValid=%u nodeMask=%u driverID=%u "
+           "driverName=[%s] driverInfo=[%s]\n", p->deviceID, high, low, id.deviceLUIDValid ? 1u : 0u,
+           id.deviceNodeMask, drv.driverID, drv.driverName, drv.driverInfo);
+}
+
 static const char *devtype(unsigned t)
 {
     switch (t) {
@@ -202,10 +270,19 @@ int main(int argc, char **argv)
         (PFN_vkCreateInstance)(void *)gipa(NULL, "vkCreateInstance");
     if (!createInstance) { printf("FAIL: no vkCreateInstance\n"); return 3; }
 
+    /* 1.0, or 1.2 when the ICD reports 1.2 or later (the identity line needs it). */
+    unsigned icd_version = VK_API_VERSION_1_0;
+    PFN_vkEnumerateInstanceVersion enumVersion =
+        (PFN_vkEnumerateInstanceVersion)(void *)gipa(NULL, "vkEnumerateInstanceVersion");
+    if (!enumVersion || enumVersion(&icd_version) != VK_SUCCESS)
+        icd_version = VK_API_VERSION_1_0;
+    printf("icd instance version: %u.%u.%u\n", (icd_version >> 22) & 0x7f,
+           (icd_version >> 12) & 0x3ff, icd_version & 0xfff);
     VkApplicationInfo app = {0};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "icdprobe";
-    app.apiVersion = (1u << 22); /* VK_API_VERSION_1_0 */
+    app.apiVersion = api_minor(icd_version) >= 2 ? VK_API_VERSION_1_2
+                   : api_minor(icd_version) == 1 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;
 
     VkInstanceCreateInfo ici = {0};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -240,6 +317,8 @@ int main(int argc, char **argv)
     PFN_vkGetPhysicalDeviceQueueFamilyProperties getQF =
         (PFN_vkGetPhysicalDeviceQueueFamilyProperties)(void *)gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties");
     if (!enumDevs || !getProps) { printf("FAIL: missing enumeration entry points\n"); return 3; }
+    PFN_vkGetPhysicalDeviceProperties2 getProps2 = api_minor(app.apiVersion) >= 1
+        ? (PFN_vkGetPhysicalDeviceProperties2)(void *)gipa(inst, "vkGetPhysicalDeviceProperties2") : NULL;
 
     unsigned n = 0;
     r = enumDevs(inst, &n, NULL);
@@ -262,6 +341,7 @@ int main(int argc, char **argv)
                (p.apiVersion >> 12) & 0x3ff, p.apiVersion & 0xfff);
         printf("  driverVer  : 0x%08x\n", p.driverVersion);
         printf("  vendorID   : 0x%04x  deviceID: 0x%04x\n", p.vendorID, p.deviceID);
+        print_identity(getProps2, api_minor(app.apiVersion), devs[i], &p);
 
         if (getQF) {
             unsigned q = 0;

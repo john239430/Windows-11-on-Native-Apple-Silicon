@@ -115,6 +115,24 @@ failed, `5` enumeration failed, `6` zero physical devices. The `6` case is the
 interesting one during bringup — it means the loader ran but rejected or never
 found our ICD, and `VK_LOADER_DEBUG=all` will say why.
 
+Each device also gets an `identity` line, and icdprobe prints the same line for
+the ICD it was given:
+
+```
+  identity   : deviceID=0x8132 luid=HHHHHHHH:LLLLLLLL luidValid=1 nodeMask=1 driverID=35 driverName=[Borealis] driverInfo=[Mesa 27.0.0-devel, Borealis]
+```
+
+That is the adapter LUID (`VkPhysicalDeviceIDProperties`, high:low) and the
+driver's ID, name and info string (`VkPhysicalDeviceDriverProperties`). When one
+GPU has two WDDM adapters, each with its own Vulkan driver (the J715 runs
+agx16kmd and AppleAgxWddm side by side), the device ID is the same for both;
+the LUID and driver info tell which adapter and driver answered, and a device
+the loader lists can be matched to a pinned ICD's. The probes ask for Vulkan 1.2
+when the loader (or ICD) reports 1.2 or later, else 1.1 or 1.0; without 1.1
+the line says `unavailable`. A `loader instance version` line (icdprobe: `icd
+instance version`) comes before `instance: created`. The observed run above
+predates both lines.
+
 ---
 
 # d3dprobe — headless Direct3D probe (DXVK / vkd3d-proton)
