@@ -104,6 +104,46 @@ struct agx16_job_blobs {
 #define AGX16_CDM_GVA    0x7040000000ull
 #define AGX16_OUT_GVA    0x7041000000ull
 
+/* Same-boot recovery: what the last attempts found and did (agx16_session_recover and its steps). Every field is
+ * diagnosis; nothing here decides anything after the attempt. */
+#define AGX16_RECOVER_RATE 32u /* handshakes in AGX16_RECOVER_RATE_US at most (Linux g16's rule) */
+struct agx16_recovery {
+   uint32_t attempts, recovered, failed; /* agx16_session_recover */
+   uint32_t handshakes;                  /* phase-1 halts answered (2, then 0 after the firmware's 3) */
+   uint32_t phantoms;                    /* handshakes that found no halt: nothing in flight, phase 0 for 50 ms */
+   uint32_t further_halts;               /* the last attempt: halts answered while it drained */
+   int32_t status;                       /* the last attempt or handshake: 0, or its code */
+   uint32_t step;                        /* where it ended: AGX16_RECOVER_STEP_* */
+   uint32_t phase_first, phase_last;     /* the last handshake: the phase it found, the last one it read */
+   uint64_t generation, generation_end;  /* FirmwareData +0x4fa0 at its phase 1 and at its phase 3 */
+   uint32_t halt_us, ack_us;             /* its entry to phase 1; its answer 2 to the firmware's 3 */
+   uint32_t drain_us, total_us;          /* the last attempt's drain and the whole of it */
+   uint32_t job_kind, job_n, job_target; /* the job in flight at the last phase 1 (kind 0: none) */
+   uint32_t ta_unfinished;               /* a render whose TA stage had not finished at phase 1 */
+   uint32_t tpc_cleared;                 /* bytes of its TPC storage cleared before the answer */
+   uint32_t fault_bank;                  /* first bank with a fault recorded at phase 1, or AGX16_FAULT_NONE */
+   uint32_t banks_read;                  /* banks scanned (0: no 64-bit register access in the platform) */
+   uint64_t fault_selector;              /* the bank selector as found; written back after the scan */
+   uint64_t fault_status[AGX16_FAULT_BANKS], fault_addr[AGX16_FAULT_BANKS]; /* addr: the register << 6 */
+   uint32_t snapshot_count;              /* nonzero entries of the FirmwareData snapshot at phase 1 */
+   uint32_t snapshot_index[4];
+   uint64_t snapshot[4];                 /* the first four nonzero entries */
+   int32_t snapshot_match;               /* the entry whose high word is the job's target stamp, or -1 */
+   uint32_t completion_lag[3];           /* TA, FS, compute: channel producer minus COMPLETION after the drain */
+   uint64_t job_list[3][2];              /* TA, FS, compute job lists (head, tail) after the drain */
+   uint32_t fault_events;                /* event records of type 0, 4 or 8 the service drained (Glass's G15C rule) */
+   uint32_t last_fault_event[4];
+};
+enum agx16_recover_step {
+   AGX16_RECOVER_STEP_OK = 0,
+   AGX16_RECOVER_STEP_PRECHECK = 1,  /* recovery not set, or the session not ready */
+   AGX16_RECOVER_STEP_HANDSHAKE = 2, /* phase 1 -> 2 -> 3 -> 0 */
+   AGX16_RECOVER_STEP_RATE = 3,      /* more than AGX16_RECOVER_RATE halts in AGX16_RECOVER_RATE_US */
+   AGX16_RECOVER_STEP_SNAPSHOT = 4,  /* recover_snapshot set and no entry names the job */
+   AGX16_RECOVER_STEP_HALTS = 5,     /* more than AGX16_RECOVER_MAX_HALTS further halts while draining */
+   AGX16_RECOVER_STEP_DRAIN = 6,     /* the queues did not drain in their window or the whole budget */
+};
+
 struct agx16_session {
    const struct agx16_platform_ops *ops;
    void *ctx;
@@ -138,6 +178,20 @@ struct agx16_session {
     * Glass's G15C backend does per VM switch (1..255, never 0). */
    uint8_t binding_generation;
    uint32_t pb_heap_blocks; /* PB heap in 128 KiB blocks (0: aurora's 512 = 64 MiB) */
+   /* Same-boot recovery, set by the platform before the first job (agx16_session_recover below). recover: a halt
+    * for recovery (FirmwareData phase 1) leaves the job in flight and the session ready, and agx16_session_poll
+    * returns AGX16_HALTED for the caller to recover; unset (the default), a halt is a loss as it always was.
+    * recover_snapshot: an attempt also needs the firmware's snapshot to name the job in flight (the snapshot's
+    * layout is unverified: keep it off until a hardware run shows it). */
+   bool recover, recover_snapshot;
+   struct agx16_recovery rec;
+   uint64_t rec_times[AGX16_RECOVER_RATE]; /* when the last AGX16_RECOVER_RATE handshakes answered */
+   uint32_t rec_next;
+   /* After a recovery the next compute and the next render install their units again: the UMA manager and pool
+    * (with the count every earlier job completed), the full work images and, for a render, a fresh PB epoch
+    * behind an InitBM. */
+   bool c_fresh, r_fresh;
+   uint32_t r_posts; /* renders posted on render pair 0, retired or not (the FS queue is new only for the first) */
    uint32_t r_draws; /* renders retired on render pair 0 */
    uint8_t *rscratch; /* 32 KiB of render encoding scratch (heap) */
    uint64_t r_submitted;               /* the render UMA descriptor's submitted count */
@@ -153,15 +207,18 @@ struct agx16_session {
       uint32_t n, target;            /* compute job ordinal or render pair draw; its stamp */
       uint32_t head, ta_head, fs_head;
       uint64_t submitted, tilemap_dirty, heap_dirty; /* render state committed at retirement */
+      uint64_t tpc_dirty;            /* render: the TPC bytes it uses (cleared at a halt before its TA ends) */
       uint64_t start_us, stable_us;
    } job;
    char why[96];
    /* agx16_session_ready succeeded: the firmware holds the GPU on (IDLE_POWER_OFF 0), so the GPU's registers
     * answer. agx16 clears it when the firmware's state becomes unknown: a firmware crash seen on the mailbox (-30,
     * from any call), a halt for recovery (-35, -63, -85) or a registration or job that ran out of time (-51, -64,
-    * -86); each of those also publishes S1 again in the GLOBALS selectors (upstream aurora's write-back after a
-    * fail-stop). A platform that powers the GPU off, or finds it off (Windows back from hibernation), clears it
-    * too, and should publish S1 itself (agx16_session_set_pstate): agx16 cannot see the GPU's power. */
+    * -86), or a recovery that failed (-90 .. -94, -104 .. -106); each of those also publishes S1 again in the GLOBALS
+    * selectors (upstream aurora's write-back after a fail-stop). With `recover` set a halt (phase 1) is not one of
+    * them: it stays ready for agx16_session_recover. A platform that powers the GPU off, or finds it off (Windows
+    * back from hibernation), clears it too, and should publish S1 itself (agx16_session_set_pstate): agx16 cannot
+    * see the GPU's power. */
    bool ready;
 };
 
@@ -241,7 +298,9 @@ int agx16_session_run_package(struct agx16_session *s, const uint8_t *pkg, uint6
  * retired (and settled), 0 while it runs or there is none, negative when it failed (halt -63/-85,
  * the completion signs still not all holding AGX16_JOB_TIMEOUT_US after the post -64/-86, mailbox -30); the job is
  * then dropped, the firmware's state is unknown, the session is no longer ready (s->ready cleared) and S1 is published
- * again in the GLOBALS selectors (as every agx16 failure that clears ready does).
+ * again in the GLOBALS selectors (as every agx16 failure that clears ready does). With s->recover set, a halt at
+ * phase 1 is AGX16_HALTED instead, the job kept in flight and the session ready for agx16_session_recover (below);
+ * phase 3 there, which only follows the host's answer, stays a loss.
  * (Added 2026-12-11. Its first run on hardware is session 184; every synchronous call above goes through it.) */
 #define AGX16_JOB_COMPUTE 1
 #define AGX16_JOB_RENDER  2
@@ -262,6 +321,46 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
 int agx16_session_poll(struct agx16_session *s, struct agx16_job_result *res);
 /* The job in flight, if any: AGX16_JOB_COMPUTE, AGX16_JOB_RENDER or 0. */
 static inline uint32_t agx16_session_busy(const struct agx16_session *s) { return s->job.kind; }
+
+/* ---- Same-boot recovery (25G83; the G4 step of the M4 port, 2026-12-25) -------------------------------------
+ * With s->recover set, a job whose firmware halts for recovery (FirmwareData phase 1) is not a loss:
+ * agx16_session_poll returns AGX16_HALTED with the job still in flight and the session ready, and the caller runs
+ * agx16_session_recover (or its three steps, in order: handshake, drain until quiet, resync). After it the job in
+ * flight has ended (its work aborted by the firmware, never retired), the session is ready and the next job runs.
+ * Any failure on the way is a loss as before: the session is no longer ready and S1 is published again.
+ * A job that times out without a phase 1 (-64, -86) stays a loss. Built and host-tested only: untested on the Air. */
+#define AGX16_HALTED (-89)
+#define AGX16_RECOVER_RATE_US 10000000u  /* the window of AGX16_RECOVER_RATE handshakes */
+#define AGX16_RECOVER_PHASE_US 1000000u  /* one handshake: phase 1 (with a job in flight) and phase 3, from its start */
+#define AGX16_RECOVER_PHANTOM_US 50000u  /* nothing in flight and phase 0 this long: no halt (a phantom report) */
+#define AGX16_RECOVER_TOTAL_US 1500000u  /* the whole attempt (a caller under dxgkrnl's 2 s TdrDelay) */
+#define AGX16_RECOVER_WINDOW_US 500000u  /* the drain after each handshake */
+#define AGX16_RECOVER_IDLE_US 20000u     /* consumed and idle this long: drained (aborted work writes no stamps) */
+#define AGX16_RECOVER_MAX_HALTS 32u      /* further halts answered while draining */
+/* The FirmwareData phase word: 0 running, 1 halted, 2 answered, 3 aborted; 0 before prepare. */
+uint32_t agx16_session_phase(struct agx16_session *s);
+/* All of it: the handshake, the drain (answering at most AGX16_RECOVER_MAX_HALTS further halts, within
+ * AGX16_RECOVER_TOTAL_US), the resync. 0: recovered, or there was no halt (nothing in flight and phase 0 for
+ * AGX16_RECOVER_PHANTOM_US). Negative: a loss (-30 a crash on the mailbox, -90 not ready or recover not set, -91 a
+ * phase out of order, -92 the generation changed, -93 no phase 1 (a job in flight) or no phase 3 in
+ * AGX16_RECOVER_PHASE_US, -94 the rate limit, -104 the drain did not end, -105 too many further halts, -106 the
+ * snapshot names no job (recover_snapshot only)). s->rec records the attempt. */
+int agx16_session_recover(struct agx16_session *s);
+/* Step 1, one handshake. At phase 1, before the answer: the generation, the 8 fault banks (the selector restored
+ * after), the snapshot, and a render in flight whose TA stage has not finished gets its TPC storage cleared; then
+ * on_phase1(ctx) when not NULL. has_inflight: a job of the caller's is in flight (then phase 0 is waited on for a
+ * phase 1 up to AGX16_RECOVER_PHASE_US; without one, phase 0 for AGX16_RECOVER_PHANTOM_US is a phantom). Returns 0
+ * answered (the firmware runs again), 1 no halt (phantom), or a loss as above. */
+int agx16_session_recover_handshake(struct agx16_session *s, bool has_inflight, void (*on_phase1)(void *ctx),
+                                    void *ctx);
+/* Step 2's test, after the handshake: 2 drained (every queue consumed, every channel caught up, every completion
+ * stamp at its target), 1 consumed and idle with a stamp short (an aborted job never writes its stamps: drained
+ * once it holds AGX16_RECOVER_IDLE_US), 0 not yet. */
+int agx16_session_recover_quiet(struct agx16_session *s);
+/* Step 3, once drained: the job in flight ends (its ordinal used), every completion sign it never wrote gets the
+ * value a finished job leaves, the compute unit and pass slot 0 are scrubbed, and the next compute and render
+ * install their units again (UMA with the completed count, a fresh PB epoch behind an InitBM). */
+void agx16_session_recover_resync(struct agx16_session *s);
 
 /* Service the mailbox and drain the receive rings once. */
 int agx16_session_service(struct agx16_session *s);

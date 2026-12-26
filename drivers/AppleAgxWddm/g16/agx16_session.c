@@ -458,6 +458,13 @@ static void drain_simple(struct agx16_session *s, const struct agx16_obj *st, co
          for (int i = 0; i < 18; i++)
             s->last_event[i] = agx16_get32(ring->cpu, read * AGX16_EVENT_RECORD + i * 4);
          s->events++;
+         /* a fault, timeout or channel-error report, as Glass's G15C code reads types 0, 4 and 8 (type 4 with the
+          * pipe's event in word 3 came with the 2026-12-03 GMMU fault on the Air): counted for the recovery record */
+         if (s->last_event[0] == 0 || s->last_event[0] == 4 || s->last_event[0] == 8) {
+            s->rec.fault_events++;
+            for (int i = 0; i < 4; i++)
+               s->rec.last_fault_event[i] = s->last_event[i];
+         }
       }
       read = (read + 1) % slots;
       n++;
@@ -574,6 +581,14 @@ static int devctl_submit(struct agx16_session *s, uint32_t opcode, uint32_t arg0
       if (o32(s, d, AGX16_STATE_READ) == next && o32(s, d, AGX16_STATE_COMPLETION) == next)
          return 0;
       uint32_t phase = o32(s, &s->obj[AGX16_FIRMWARE_DATA], AGX16_FD_PHASE);
+      /* A halt after READY with recovery set: answer it and keep waiting for the control in its 2 s (every control
+       * today is one of the boot's, before READY, where a halt is still the boot's loss). */
+      if (phase == AGX16_PHASE_HALTED && s->recover && s->ready) {
+         const int rc = agx16_session_recover_handshake(s, s->job.kind != 0, 0, 0);
+         if (rc < 0)
+            return rc;
+         continue;
+      }
       if (phase == 1 || phase == 3)
          return lost(s, "agx16: firmware halted awaiting a control", -35);
       if (s->ops->now_us(s->ctx) - start > 2000000)
@@ -861,11 +876,16 @@ static int compute_post(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm
    const uint32_t n = s->c_jobs + 1;            /* this job's ordinal on compute pipe 0 */
    const uint32_t slot = (n - 1) % AGX16_QUEUE_CAP, head = n % AGX16_QUEUE_CAP;
    const uint64_t counter_va = g[G_CU_UMA_PAGE].va + 0x100;
-   if (n == 1) {
-      /* A fresh unit: its UMA manager descriptor and pool; later jobs leave both to the firmware. */
+   /* The pipe's first job installs the unit, and so does the first after a recovery (c_fresh). */
+   const bool fresh = n == 1 || s->c_fresh;
+   if (fresh) {
+      /* A fresh unit: its UMA manager descriptor and pool; later jobs leave both to the firmware. After a
+       * recovery the descriptor counts every earlier job completed (Glass's G15C resync: completed = the
+       * ordinal), the aborted one included. */
       uint8_t b[AGX16_UMA_DESCRIPTOR_SIZE];
       agx16_uma_manager_image(b, g[G_CU_WORK].va, AGX16_COMPUTE_UMA_SLOT, g[G_CU_POOL_STATE].client,
                               g[G_CU_PAGE_LIST].client, counter_va);
+      agx16_put64(b, AGX16_UMA_COMPLETED, n - 1);
       wbytes(s, &g[G_CU_UMA_PAGE], 0, b, sizeof(b));
       agx16_uma_pool_freelist(g[G_CU_POOL_STATE].cpu, g[G_CU_POOL].client);
       s->ops->clean(s->ctx, g[G_CU_POOL_STATE].cpu, AGX16_FREELIST_BYTES);
@@ -892,7 +912,7 @@ static int compute_post(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm
    if (agx16_compute_encode_att(&r, cdm_base, cdm_end, att, n_att, ctx, 1, ts, work, seq))
       return fail(s, "agx16: compute encoding refused its inputs", -61);
    wbytes(s, &g[G_CU_SEQ], 0, seq, AGX16_SEQ_SIZE);
-   if (n == 1) {
+   if (fresh) {
       wbytes(s, &g[G_CU_WORK], 0, work, AGX16_BODY_ACTIVE_END);
    } else {
       /* Same unit, previous job retired: the static notifier (0xc00..0xd18) and tail
@@ -919,6 +939,7 @@ static int compute_post(struct agx16_session *s, uint64_t cdm_base, uint64_t cdm
    s->job.target = agx16_stamp(n);
    s->job.head = head;
    s->job.start_us = s->ops->now_us(s->ctx);
+   s->c_fresh = false;
    return 0;
 }
 
@@ -995,6 +1016,10 @@ int agx16_session_poll(struct agx16_session *s, struct agx16_job_result *res)
    } else {
       s->job.stable_us = 0;
    }
+   /* With recovery set, phase 1 is the firmware's halt waiting for the host: the job stays in flight and the session
+    * ready, for agx16_session_recover. Phase 3 only answers the host's 2, which no recovery is giving now. */
+   if (phase == AGX16_PHASE_HALTED && s->recover)
+      return AGX16_HALTED;
    if (phase == 1 || phase == 3) {
       s->job.kind = 0;
       return kind == AGX16_JOB_COMPUTE ? lost(s, "agx16: firmware halted for recovery during the compute job", -63)
@@ -1008,12 +1033,17 @@ int agx16_session_poll(struct agx16_session *s, struct agx16_job_result *res)
    return 0;
 }
 
-/* Post, then poll until the job retires: the synchronous calls. */
+/* Post, then poll until the job retires: the synchronous calls. A halt with recovery set is recovered here: the
+ * call returns AGX16_HALTED once the firmware aborted the job and runs again, or the recovery's loss. */
 static int wait_job(struct agx16_session *s, struct agx16_job_result *res)
 {
    const uint32_t step = !s->job.first && s->poll_us ? s->poll_us : 1000;
    for (;;) {
       const int rc = agx16_session_poll(s, res);
+      if (rc == AGX16_HALTED) {
+         const int rr = agx16_session_recover(s);
+         return rr < 0 ? rr : AGX16_HALTED;
+      }
       if (rc)
          return rc < 0 ? rc : 0;
       s->ops->udelay(s->ctx, step);
@@ -1109,8 +1139,11 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
    /* A first render installs the allocator unit and a fresh PB epoch (InitBM). A later one, after
     * the previous retired, reuses both as aurora does for the same VM's retired epoch of the slot
     * (pools.rs reusable_for_mask_mode: no InitBM) and the pass slot's clean same-VM reuse
-    * (slots.rs claim_pass_in, PassSlot::scrub_clean; full work false). */
+    * (slots.rs claim_pass_in, PassSlot::scrub_clean; full work false). The first render after a
+    * recovery installs both again (r_fresh), as Glass's G15C resync does (a new PB epoch, InitBM),
+    * and keeps the pair's ordinals: its FS queue is not new and its settle is not the first's. */
    const bool first = s->r_draws == 0;
+   const bool fresh = first || s->r_fresh;
    if (agx16_render_check(cmd, n_vertex_att, n_fragment_att))
       return fail(s, "agx16: render geometry outside what agx16 handles", -82);
 
@@ -1121,8 +1154,9 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
    const uint32_t heap_blocks = pb_blocks(s);
    const uint64_t heap = g[G_PB_HEAP].client;
 
-   if (first) {
-   /* render allocator unit 0 (pools.rs Allocator::new_at + slots.rs init_uma_pool) */
+   if (fresh) {
+   /* render allocator unit 0 (pools.rs Allocator::new_at + slots.rs init_uma_pool); after a
+    * recovery its descriptor counts every earlier render completed (Glass's G15C resync) */
    agx16_uma_pool_freelist(g[G_RU_STATE].cpu, g[G_RU_POOL].client);
    s->ops->clean(s->ctx, g[G_RU_STATE].cpu, AGX16_FREELIST_BYTES);
    agx16_uma_pool_table(g[G_RU_LIST].cpu, g[G_RU_POOL].client);
@@ -1130,6 +1164,7 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
    uint8_t d[AGX16_UMA_DESCRIPTOR_SIZE];
    agx16_render_uma_manager_image(d, g[G_RU_DESCRIPTOR].va, AGX16_RENDER_UMA_SLOT + k,
                                   g[G_RU_STATE].client, g[G_RU_LIST].client, g[G_RU_SUBMITTED].va);
+   agx16_put64(d, AGX16_UMA_COMPLETED, s->r_submitted);
    wbytes(s, &g[G_RU_DESCRIPTOR], 0, d, sizeof(d));
 
    /* PB epoch on slot k (pools.rs PbEpoch::prepare_with_scs_for) */
@@ -1223,7 +1258,7 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
    agx16_encode_fs(&r, &p, cmd, no_ts, ctx, usc_base, target, &geo, fs, fq, AGX16_FS_SEQ_SIZE);
    agx16_render_attachments(tq, 0, AGX16_TA_FINALIZE, vertex_att, n_vertex_att);
    agx16_render_attachments(fq, 1, AGX16_FS_FINALIZE, fragment_att, n_fragment_att);
-   if (first) {
+   if (fresh) {
       agx16_fill_scene(&r, &p, scene, AGX16_SCENE_SIZE);
       agx16_scene_render(&r, &p, no_ts, ctx, target, true, scene);
       wbytes(s, &g[G_PS_TA_WORK], 0, ta, AGX16_TA_WORK_SIZE);
@@ -1262,7 +1297,7 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
 
    /* TA ring: InitBM (fresh PB only), then the TA work */
    uint8_t rec[AGX16_RENDER_BARRIER_SIZE];
-   if (first) {
+   if (fresh) {
       agx16_initbm(rec, ctx, r.parameter_id, pb_mgr, target);
       wbytes(s, &g[G_PB_CACHED], AGX16_PB_INITBM_OFF, rec, AGX16_INITBM_SIZE);
       w64(s, &g[G_TA_RING], 8 * ta_head, g[G_PB_CACHED].va + AGX16_PB_INITBM_OFF);
@@ -1285,7 +1320,8 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
    w32(s, &g[G_TA_QSTATE], AGX16_QSTATE_WRITE, ta_head);
    w32(s, &g[G_FS_QSTATE], AGX16_QSTATE_WRITE, fs_head);
    const uint64_t now = s->ops->now_us(s->ctx);
-   post_record(s, AGX16_CH_FS, g[G_FS_QINFO].va, (uint16_t)fs_head, AGX16_FS_EVENT, first, now);
+   /* the FS queue is new with the pair's first post, the one a recovery may have ended included */
+   post_record(s, AGX16_CH_FS, g[G_FS_QINFO].va, (uint16_t)fs_head, AGX16_FS_EVENT, s->r_posts == 0, now);
    post_record(s, AGX16_CH_TA, g[G_TA_QINFO].va, (uint16_t)ta_head, AGX16_TA_EVENT, 0, now);
    fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_CHANNEL(AGX16_CH_FS));
    fw_send(s, AGX16_EP_DOORBELL, AGX16_DB_CHANNEL(AGX16_CH_TA));
@@ -1302,7 +1338,10 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
    s->job.submitted = r.uma_submitted;
    s->job.tilemap_dirty = geo.tilemap_bytes;
    s->job.heap_dirty = cmd->layers > 1 ? 0x1000 : 0x200;
+   s->job.tpc_dirty = geo.tpc_bytes;
    s->job.start_us = s->ops->now_us(s->ctx);
+   s->r_posts++;
+   s->r_fresh = false;
    return 0;
 }
 
@@ -1406,4 +1445,376 @@ int agx16_session_run_package(struct agx16_session *s, const uint8_t *pkg, uint6
    if (!rc)
       s->ops->invalidate(s->ctx, (void *)*target, *target_bytes);
    return rc;
+}
+
+/* ---- same-boot recovery (25G83) ------------------------------------------------------------------
+ *
+ * The firmware's handshake as Glass's G15C backend answers it on 26B123 (core/agxw_g15_boot.c and
+ * agxw_g15_job.c, MIT), at the 25G83 FirmwareData offsets (agx16.h): at phase 1 the firmware has
+ * halted the GPU; the host captures what it needs, clears the unfinished TA's TPC storage and answers
+ * 2; the firmware aborts the work in flight and writes 3 with the generation unchanged; the host
+ * writes 0. The queues then drain without the aborted work's completion stamps, and the host gives
+ * every completion sign the value a finished job leaves and installs the units again. Built and
+ * host-tested; untested on the Air (the first hardware run is session 189). */
+
+static uint64_t o64(struct agx16_session *s, const struct agx16_obj *o, uint64_t off)
+{
+   s->ops->invalidate(s->ctx, o->cpu + (off & ~63ull), 64);
+   return (uint64_t)agx16_get32(o->cpu, off) | (uint64_t)agx16_get32(o->cpu, off + 4) << 32;
+}
+
+/* Microseconds since `since`: another CPU's counter may read a little behind, never wrap. */
+static uint64_t elapsed_us(struct agx16_session *s, uint64_t since)
+{
+   const uint64_t t = s->ops->now_us(s->ctx);
+   return t > since ? t - since : 0;
+}
+
+uint32_t agx16_session_phase(struct agx16_session *s)
+{
+   const struct agx16_obj *fd = &s->obj[AGX16_FIRMWARE_DATA];
+   return fd->cpu ? o32(s, fd, AGX16_FD_PHASE) : 0;
+}
+
+/* A recovery that cannot go on: the firmware's state is unknown, as after any loss (the job dropped, ready
+ * cleared, S1 published again). */
+static int rec_lost(struct agx16_session *s, uint32_t step, const char *why, int code)
+{
+   s->rec.status = code;
+   s->rec.step = step;
+   s->rec.failed++;
+   s->job.kind = 0;
+   return lost(s, why, code);
+}
+
+/* The GPU MMU's 8 fault banks, the selector written back after (Glass's capture_gmmu_fault_banks). */
+static void scan_fault_banks(struct agx16_session *s)
+{
+   struct agx16_recovery *r = &s->rec;
+   r->fault_bank = AGX16_FAULT_NONE;
+   r->banks_read = 0;
+   r->fault_selector = 0;
+   agx16_memset(r->fault_status, 0, sizeof(r->fault_status));
+   agx16_memset(r->fault_addr, 0, sizeof(r->fault_addr));
+   if (!s->ops->rd64 || !s->ops->wr64 || !s->r.sgx)
+      return;
+   const uint64_t sel = s->r.sgx + AGX16_SGX_FAULT_BANK, st = s->r.sgx + AGX16_SGX_FAULT_STATUS,
+                  ad = s->r.sgx + AGX16_SGX_FAULT_ADDR;
+   const uint64_t saved = s->ops->rd64(s->ctx, sel);
+   r->fault_selector = saved;
+   /* a fault in the bank selected already is the first one reported */
+   if ((s->ops->rd64(s->ctx, st) & 1) && saved < AGX16_FAULT_BANKS)
+      r->fault_bank = (uint32_t)saved;
+   for (uint32_t b = 0; b < AGX16_FAULT_BANKS; b++) {
+      s->ops->wr64(s->ctx, sel, b);
+      r->fault_status[b] = s->ops->rd64(s->ctx, st);
+      r->fault_addr[b] = s->ops->rd64(s->ctx, ad) << 6;
+      if (r->fault_bank == AGX16_FAULT_NONE && (r->fault_status[b] & 1))
+         r->fault_bank = b;
+   }
+   s->ops->wr64(s->ctx, sel, saved);
+   r->banks_read = AGX16_FAULT_BANKS;
+}
+
+/* The firmware's snapshot at phase 1: counted, the first entries kept, and the entry whose high word is the job's
+ * target stamp found (the one 2026-12-03 entry's high word was its job's target). */
+static void read_snapshot(struct agx16_session *s)
+{
+   struct agx16_recovery *r = &s->rec;
+   const struct agx16_obj *fd = &s->obj[AGX16_FIRMWARE_DATA];
+   const uint64_t lo = AGX16_FD_SNAPSHOT & ~63ull, end = AGX16_FD_SNAPSHOT + 8ull * AGX16_FD_SNAPSHOT_ENTRIES;
+   r->snapshot_count = 0;
+   r->snapshot_match = -1;
+   agx16_memset(r->snapshot, 0, sizeof(r->snapshot));
+   agx16_memset(r->snapshot_index, 0, sizeof(r->snapshot_index));
+   if (!fd->cpu || fd->size < end)
+      return;
+   s->ops->invalidate(s->ctx, fd->cpu + lo, ((end + 63) & ~63ull) - lo);
+   for (uint32_t i = 0; i < AGX16_FD_SNAPSHOT_ENTRIES; i++) {
+      const uint64_t off = AGX16_FD_SNAPSHOT + 8ull * i;
+      const uint32_t w0 = agx16_get32(fd->cpu, off), w1 = agx16_get32(fd->cpu, off + 4);
+      if (!w0 && !w1)
+         continue;
+      if (r->snapshot_count < 4) {
+         r->snapshot_index[r->snapshot_count] = i;
+         r->snapshot[r->snapshot_count] = (uint64_t)w1 << 32 | w0;
+      }
+      r->snapshot_count++;
+      if (r->snapshot_match < 0 && s->job.kind && w1 == s->job.target)
+         r->snapshot_match = (int32_t)i;
+   }
+}
+
+/* A render whose TA stage has not finished leaves its TPC storage half written; the next render of the pass
+ * slot would start from it (Glass's G15C on_phase1, before the answer). */
+static void clear_unfinished_tpc(struct agx16_session *s)
+{
+   struct agx16_recovery *r = &s->rec;
+   struct agx16_obj *g = s->g;
+   r->ta_unfinished = 0;
+   r->tpc_cleared = 0;
+   if (s->job.kind != AGX16_JOB_RENDER || !g[G_TA_FW_STAMP].cpu || !g[G_PS_TPC].cpu)
+      return;
+   if (o32(s, &g[G_TA_FW_STAMP], 0) == s->job.target)
+      return;
+   r->ta_unfinished = 1;
+   const uint64_t n = s->job.tpc_dirty < g[G_PS_TPC].size ? s->job.tpc_dirty : g[G_PS_TPC].size;
+   if (n) {
+      agx16_memset(g[G_PS_TPC].cpu, 0, n);
+      s->ops->clean(s->ctx, g[G_PS_TPC].cpu, n);
+   }
+   r->tpc_cleared = (uint32_t)n;
+}
+
+/* At most AGX16_RECOVER_RATE answered halts in AGX16_RECOVER_RATE_US: rec_times holds when the last ones were
+ * answered, rec_next the oldest once it is full. */
+static bool rate_allows(const struct agx16_session *s, uint64_t t)
+{
+   if (s->rec.handshakes < AGX16_RECOVER_RATE)
+      return true;
+   const uint64_t oldest = s->rec_times[s->rec_next];
+   return t > oldest && t - oldest >= AGX16_RECOVER_RATE_US;
+}
+
+int agx16_session_recover_handshake(struct agx16_session *s, bool has_inflight, void (*on_phase1)(void *ctx),
+                                    void *ctx)
+{
+   struct agx16_recovery *r = &s->rec;
+   const struct agx16_obj *fd = &s->obj[AGX16_FIRMWARE_DATA];
+   if (!s->recover || !s->ready || !fd->cpu)
+      return rec_lost(s, AGX16_RECOVER_STEP_PRECHECK, "agx16: no recovery without a running session that allows it",
+                      -90);
+   const uint64_t start = s->ops->now_us(s->ctx);
+   uint64_t answered_at = 0;
+   bool answered = false;
+   for (uint32_t polls = 0;; polls++) {
+      if (agx16_session_service(s)) {
+         /* a crash on the mailbox: the service published S1 and cleared ready */
+         r->status = -30;
+         r->step = AGX16_RECOVER_STEP_HANDSHAKE;
+         r->failed++;
+         s->job.kind = 0;
+         return -30;
+      }
+      const uint32_t phase = o32(s, fd, AGX16_FD_PHASE);
+      if (!polls)
+         r->phase_first = phase;
+      r->phase_last = phase;
+      const uint64_t since = elapsed_us(s, start);
+      if (!answered && phase == AGX16_PHASE_HALTED) {
+         const uint64_t t = s->ops->now_us(s->ctx);
+         if (!rate_allows(s, t))
+            return rec_lost(s, AGX16_RECOVER_STEP_RATE, "agx16: more halts than the recovery rate allows", -94);
+         r->halt_us = (uint32_t)since;
+         r->generation = o64(s, fd, AGX16_FD_GENERATION);
+         r->generation_end = 0;
+         r->job_kind = s->job.kind;
+         r->job_n = s->job.kind ? s->job.n : 0;
+         r->job_target = s->job.kind ? s->job.target : 0;
+         scan_fault_banks(s);
+         read_snapshot(s);
+         if (s->recover_snapshot && s->job.kind && r->snapshot_match < 0)
+            return rec_lost(s, AGX16_RECOVER_STEP_SNAPSHOT, "agx16: the firmware's snapshot names no job in flight",
+                            -106);
+         clear_unfinished_tpc(s);
+         if (on_phase1)
+            on_phase1(ctx);
+         w32(s, fd, AGX16_FD_PHASE, AGX16_PHASE_GO);
+         s->rec_times[s->rec_next] = t;
+         s->rec_next = (s->rec_next + 1) % AGX16_RECOVER_RATE;
+         answered = true;
+         answered_at = s->ops->now_us(s->ctx);
+         say(s, "agx16: firmware halted for recovery (phase 1): answered 2");
+         continue;
+      }
+      if (answered && phase == AGX16_PHASE_ABORTED) {
+         r->generation_end = o64(s, fd, AGX16_FD_GENERATION);
+         if (r->generation_end != r->generation)
+            return rec_lost(s, AGX16_RECOVER_STEP_HANDSHAKE,
+                            "agx16: the recovery generation changed between phase 1 and phase 3", -92);
+         w32(s, fd, AGX16_FD_PHASE, 0);
+         r->ack_us = (uint32_t)elapsed_us(s, answered_at);
+         r->handshakes++;
+         r->status = 0;
+         r->step = AGX16_RECOVER_STEP_OK;
+         say(s, "agx16: the firmware aborted the work (phase 3): resumed with 0");
+         return 0;
+      }
+      if ((!answered && phase != 0) || (answered && phase != AGX16_PHASE_GO))
+         return rec_lost(s, AGX16_RECOVER_STEP_HANDSHAKE, "agx16: recovery phase out of order", -91);
+      /* phase 0 and nothing of the caller's in flight: a trailing report on an idle GPU, nothing to answer */
+      if (!answered && !has_inflight && since >= AGX16_RECOVER_PHANTOM_US) {
+         r->phantoms++;
+         r->status = 0;
+         r->step = AGX16_RECOVER_STEP_OK;
+         return 1;
+      }
+      if (since >= AGX16_RECOVER_PHASE_US)
+         return rec_lost(s, AGX16_RECOVER_STEP_HANDSHAKE,
+                         answered ? "agx16: no recovery phase 3 within 1 s of the answer"
+                                  : "agx16: no recovery phase 1 within 1 s",
+                         -93);
+      s->ops->udelay(s->ctx, 100);
+   }
+}
+
+int agx16_session_recover_quiet(struct agx16_session *s)
+{
+   struct agx16_obj *g = s->g;
+   static const int chans[3] = {AGX16_CH_TA, AGX16_CH_FS, AGX16_CH_COMPUTE};
+   static const int qstate[3] = {G_TA_QSTATE, G_FS_QSTATE, G_C_QSTATE};
+   bool consumed = true, stamped = true;
+   for (int i = 0; i < 3; i++) {
+      const int ch = chans[i];
+      if (s->chan_state[ch].cpu) {
+         if (o32(s, &s->chan_state[ch], AGX16_STATE_READ) != s->producer[ch])
+            consumed = false;
+         else if (o32(s, &s->chan_state[ch], AGX16_STATE_COMPLETION) != s->producer[ch])
+            stamped = false;
+      }
+      if (g[qstate[i]].cpu &&
+          o32(s, &g[qstate[i]], AGX16_QSTATE_READ) != o32(s, &g[qstate[i]], AGX16_QSTATE_WRITE))
+         consumed = false;
+   }
+   const uint32_t cn = s->job.kind == AGX16_JOB_COMPUTE ? s->job.n : s->c_jobs;
+   const uint32_t rn = s->job.kind == AGX16_JOB_RENDER ? s->job.n : s->r_draws;
+   if (cn && g[G_C_FW_STAMP].cpu && o32(s, &g[G_C_FW_STAMP], 0) != agx16_stamp(cn) &&
+       o32(s, &g[G_C_USER_STAMP], 0) != agx16_stamp(cn))
+      stamped = false;
+   if (rn && g[G_TA_FW_STAMP].cpu &&
+       ((o32(s, &g[G_TA_FW_STAMP], 0) != agx16_stamp(rn) && o32(s, &g[G_TA_USER_STAMP], 0) != agx16_stamp(rn)) ||
+        (o32(s, &g[G_FS_FW_STAMP], 0) != agx16_stamp(rn) && o32(s, &g[G_FS_USER_STAMP], 0) != agx16_stamp(rn))))
+      stamped = false;
+   return !consumed ? 0 : stamped ? 2 : 1;
+}
+
+/* Zeroed and written back, as prepare left it for a first job. */
+static void scrub(struct agx16_session *s, int i)
+{
+   struct agx16_obj *o = &s->g[i];
+   if (!o->cpu || !o->size)
+      return;
+   agx16_memset(o->cpu, 0, o->size);
+   s->ops->clean(s->ctx, o->cpu, o->size);
+}
+
+void agx16_session_recover_resync(struct agx16_session *s)
+{
+   struct agx16_obj *g = s->g;
+   struct agx16_recovery *r = &s->rec;
+   static const int chans[3] = {AGX16_CH_TA, AGX16_CH_FS, AGX16_CH_COMPUTE};
+   static const int lists[3] = {G_TA_JOB_LIST, G_FS_JOB_LIST, G_C_JOB_LIST};
+   /* the job in flight ends here and keeps its ordinal: the next job takes the next one and the next stamp, so
+    * the stamps given below can never pass for its retirement */
+   if (s->job.kind == AGX16_JOB_COMPUTE) {
+      s->c_jobs = s->job.n;
+   } else if (s->job.kind == AGX16_JOB_RENDER) {
+      s->r_draws = s->job.n;
+      s->r_submitted = s->job.submitted;
+   }
+   s->job.kind = 0;
+   /* what the drain left, for the record */
+   for (int i = 0; i < 3; i++) {
+      const struct agx16_obj *st = &s->chan_state[chans[i]];
+      r->completion_lag[i] = st->cpu ? (s->producer[chans[i]] + AGX16_RING_SLOTS -
+                                        o32(s, st, AGX16_STATE_COMPLETION) % AGX16_RING_SLOTS) % AGX16_RING_SLOTS
+                                     : 0;
+      r->job_list[i][0] = g[lists[i]].cpu ? o64(s, &g[lists[i]], 0) : 0;
+      r->job_list[i][1] = g[lists[i]].cpu ? o64(s, &g[lists[i]], 8) : 0;
+   }
+   /* every completion sign the aborted work never wrote gets the value a finished job leaves (Glass's G15C
+    * resync: service and firmware stamps at their targets); a channel the firmware consumed but whose completion
+    * stayed behind is caught up */
+   if (s->c_jobs && g[G_C_USER_STAMP].cpu) {
+      w32(s, &g[G_C_USER_STAMP], 0, agx16_stamp(s->c_jobs));
+      w32(s, &g[G_C_FW_STAMP], 0, agx16_stamp(s->c_jobs));
+   }
+   if (s->r_draws && g[G_TA_USER_STAMP].cpu) {
+      static const int stamps[4] = {G_TA_USER_STAMP, G_TA_FW_STAMP, G_FS_USER_STAMP, G_FS_FW_STAMP};
+      for (int i = 0; i < 4; i++)
+         w32(s, &g[stamps[i]], 0, agx16_stamp(s->r_draws));
+   }
+   for (int i = 0; i < 3; i++) {
+      const struct agx16_obj *st = &s->chan_state[chans[i]];
+      if (st->cpu && r->completion_lag[i] && o32(s, st, AGX16_STATE_READ) == s->producer[chans[i]])
+         w32(s, st, AGX16_STATE_COMPLETION, s->producer[chans[i]]);
+   }
+   /* the compute unit and pass slot 0 as a first job finds them (Glass's G15C unit scrub); the TPC, tilemap and
+    * heap whole, so nothing of the aborted pass is left to reuse */
+   static const int units[] = {G_CU_ITS, G_CU_AUX, G_CU_CONTEXT_STORE, G_CU_PREEMPT, G_RU_AUX, G_PB_NC,
+                               G_PS_AUX, G_PS_PRE0, G_PS_PRE1, G_PS_PRE2, G_PS_TPC, G_PS_TILEMAP, G_PS_HEAP,
+                               G_PS_SCENE_USER, G_PS_SCENE_LIST, G_PS_FS_SCRATCH, G_PS_TA_SCRATCH, G_PS_SCENE,
+                               G_PS_ITS, G_PS_UTS};
+   for (unsigned i = 0; i < sizeof(units) / sizeof(units[0]); i++)
+      scrub(s, units[i]);
+   s->r_tilemap_dirty = 0;
+   s->r_heap_dirty = 0;
+   /* the next compute and render install their units again; a new binding epoch (Glass's G15C bump) */
+   s->c_fresh = s->c_jobs != 0;
+   s->r_fresh = s->render && s->r_posts != 0;
+   const uint8_t b = (uint8_t)((s->binding_generation ? s->binding_generation : 1u) + 1u);
+   s->binding_generation = b ? b : 1u;
+   r->recovered++;
+}
+
+int agx16_session_recover(struct agx16_session *s)
+{
+   struct agx16_recovery *r = &s->rec;
+   const uint64_t start = s->ops->now_us(s->ctx);
+   r->attempts++;
+   r->further_halts = 0;
+   r->drain_us = r->total_us = 0;
+   int rc = agx16_session_recover_handshake(s, s->job.kind != 0, 0, 0);
+   if (rc) {
+      r->total_us = (uint32_t)elapsed_us(s, start);
+      return rc < 0 ? rc : 0; /* 1: no halt to answer */
+   }
+   const uint64_t drain = s->ops->now_us(s->ctx);
+   uint64_t window = drain, idle_since = 0;
+   bool idle = false;
+   for (;;) {
+      if (agx16_session_service(s)) {
+         r->status = -30;
+         r->step = AGX16_RECOVER_STEP_DRAIN;
+         r->failed++;
+         s->job.kind = 0;
+         return -30;
+      }
+      /* a halt first: the firmware aborts one piece of work per halt, and what is left may halt again
+       * (drained queues with the firmware halted again are not drained) */
+      if (agx16_session_phase(s) == AGX16_PHASE_HALTED) {
+         if (r->further_halts >= AGX16_RECOVER_MAX_HALTS)
+            return rec_lost(s, AGX16_RECOVER_STEP_HALTS, "agx16: too many halts while the queues drained", -105);
+         r->further_halts++;
+         if ((rc = agx16_session_recover_handshake(s, true, 0, 0)) < 0)
+            return rc;
+         window = s->ops->now_us(s->ctx);
+         idle = false;
+         continue;
+      }
+      const int q = agx16_session_recover_quiet(s);
+      if (q == 2)
+         break;
+      if (q == 1) {
+         /* consumed and idle: the aborted work's stamps never come; settled once it holds */
+         if (!idle) {
+            idle = true;
+            idle_since = s->ops->now_us(s->ctx);
+         } else if (elapsed_us(s, idle_since) >= AGX16_RECOVER_IDLE_US) {
+            break;
+         }
+      } else {
+         idle = false;
+      }
+      if (elapsed_us(s, start) >= AGX16_RECOVER_TOTAL_US || elapsed_us(s, window) >= AGX16_RECOVER_WINDOW_US)
+         return rec_lost(s, AGX16_RECOVER_STEP_DRAIN, "agx16: the queues did not drain after the recovery", -104);
+      s->ops->udelay(s->ctx, 100);
+   }
+   r->drain_us = (uint32_t)elapsed_us(s, drain);
+   agx16_session_recover_resync(s);
+   r->total_us = (uint32_t)elapsed_us(s, start);
+   r->status = 0;
+   r->step = AGX16_RECOVER_STEP_OK;
+   say(s, "agx16: recovered in place: the job in flight ended, the next one runs");
+   return 0;
 }
