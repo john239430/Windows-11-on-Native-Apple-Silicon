@@ -94,13 +94,29 @@ int agxw_profile_needs_uat_clean(const struct agxw_hardware_profile *profile);
  * `profile` may be NULL (no profile selected yet). */
 int agxw_profile_skip_direct_flush(const struct agxw_hardware_profile *profile,
                                    uint32_t gpu_generation, int32_t policy);
+/* The A/B switch for the offscreen v6 offer below: the driver-key DWORD AgxwJ715OffscreenV6, read
+ * once by StartDevice on J715's render-only start (absent or not a DWORD: the default). 0 turns
+ * the offer off: the start reports submit private v5 and refuses v6, exactly as before G5. Any
+ * other value is the default: the offer (G5, with G5b's write vector). */
+#define AGXW_OFFSCREEN_V6_OFF 0u
+#define AGXW_OFFSCREEN_V6_DEFAULT 1u
 /* Submit private v6 for offscreen work on an adapter without the primary-write contract: nonzero
- * only for J715 on its render-only start (G17R, unified_start 0). That adapter (ROOT\AGXWJ715R)
- * owns no display, so nothing on it is a primary: it reports submit_private_max_version 6, which
- * Mesa's runtime-device bridge needs for D3D11, keeps taking v1, v3 and v5, and refuses every v6
- * submit that declares a primary write (agxw_profile_submit_private_validate). Every other
- * profile and start: 0, as before. */
-int agxw_profile_offscreen_v6(const struct agxw_hardware_profile *profile, int unified_start);
+ * only for J715 on its render-only start (G17R, unified_start 0) with `policy` (the switch above)
+ * not AGXW_OFFSCREEN_V6_OFF. That adapter (ROOT\AGXWJ715R) owns no display and its allocation
+ * plans refuse every primary shape, so nothing on it is a primary: it reports
+ * submit_private_max_version 6 (agxw_profile_offscreen_v6_max_version), which Mesa's
+ * runtime-device bridge needs for D3D11, takes every well-formed v6 record, its write vector
+ * included (agxw_profile_submit_private_validate), and keeps taking v1, v3 and v5. Every other
+ * profile and start, whatever `policy` says: 0, as before G5. */
+int agxw_profile_offscreen_v6(const struct agxw_hardware_profile *profile, int unified_start,
+                              uint32_t policy);
+/* The identity's submit_private_max_version once a G17 start has decided the offer above:
+ * AGXW_SUBMIT_PRIVATE_VERSION_V6 when agxw_profile_offscreen_v6 offers, otherwise `reported`
+ * (what the start reported before: v5 from AddDevice, or v6 for T6000_G13 or under J813's
+ * first-draw lift) unchanged. With the switch at 0, J715's render-only start keeps v5. */
+uint32_t agxw_profile_offscreen_v6_max_version(const struct agxw_hardware_profile *profile,
+                                               int unified_start, uint32_t policy,
+                                               uint32_t reported);
 uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_gpu_generation(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_chip_variant(const struct agxw_hardware_profile *profile);
@@ -125,8 +141,10 @@ int agxw_profile_context_private_validate(const struct agxw_hardware_profile *pr
 /* G17 render path: submit private data v1 (flags 0) or v5 (read/clean ranges
  * sorted, non-overlapping, clean within read, inside the profile's user VA),
  * no syncs, no result allocation. v6 on the unified profiles and T6000_G13:
- * agxw_submit_private_validate_layout in this profile's VA; on J715 also no
- * primary-write range (agxw_profile_offscreen_v6). Returns 0 or -1. */
+ * agxw_submit_private_validate_layout in this profile's VA, J715 included:
+ * its write vector is every write the CPU or another device may observe
+ * (agxw_agreement.h, section 2), not a list of primaries, and is not refused
+ * (G5b; agxw_profile_offscreen_v6). Returns 0 or -1. */
 int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *profile,
                                          const struct agxw_submit_private *submit,
                                          uint32_t blob_size);

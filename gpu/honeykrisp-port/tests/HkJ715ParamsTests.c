@@ -12,7 +12,9 @@
  * ID_COUNTS_1 0x0011010a = one die, one cluster of 10 cores, core mask 0x3ff)
  * and the identity blob the KMD answers UMDRIVERPRIVATE with
  * (km/AppleAgxWddm.c, km/AppleAgxWddmUnifiedGpu.c AgxwG17PublishParams:
- * submit-private v5, no DIRECT_WB_CLEAN on J715, the gate-policy bit). They
+ * submit-private v5, as before G5 and with the driver-key switch
+ * AgxwJ715OffscreenV6 = 0 since G5b; section 8 takes the v6 the start offers
+ * by default; no DIRECT_WB_CLEAN on J715, the gate-policy bit). They
  * then drive the winsys core (src/aurora/lib/agx_d3dkmt_core.c) and Mesa's
  * chip table (agx_chip.c, through HkJ715ChipAdmission.c) as the first run
  * does:
@@ -28,7 +30,14 @@
  *      shader window, write-only and single-page mappings, each one a
  *      DriverProtection the KMD's validator accepts;
  *   7. a v3 submit as d3dkmt_submit() builds it, accepted by
- *      agxw_profile_submit_private_validate for profile 23.
+ *      agxw_profile_submit_private_validate for profile 23;
+ *   8. submit private v6, which the identity offers since G5 (render
+ *      package 0.2.715.7): records built with Mesa's own read-set rule,
+ *      write-set builder (agx_primary_write.h) and conservative-write
+ *      predicate, as d3dkmt_submit() builds them (a compute's conservative
+ *      set, a render into a CPU-mappable target, a deferred-clear fill, 20
+ *      write ranges), taken by Mesa's own check and by profile 23's (G5
+ *      refused every one with a write: session 190, G5b).
  *
  * Built and run by run-host-tests.sh against MESA_SOURCE (a unified-windows
  * Mesa, src/aurora) and this tree's contract core.
@@ -38,6 +47,7 @@
 #include "agx3c_va.h"
 #include "agxw_agx3_params.h"
 #include "agxw_profile.h"
+#include "agx_primary_write.h"
 #include "HkJ715ChipAdmission.h"
 
 #include <inttypes.h>
@@ -97,6 +107,35 @@ identity_blob(const struct agxw_g17_params_global *kmd,
    blob->submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
    agxw_g17_params_identity_fill(kmd, blob);
    blob->features |= AGXW_IDENTITY_FEAT_GATE_POLICY;
+}
+
+/* A v6 record as d3dkmt_submit() assembles it under the primary-write
+ * contract (agx_device_d3dkmt.c, the v6 branch): the version and flags of
+ * agxw_agreement.h section 2 plus HOST_WRITES_RELEASED, no syncs, the read
+ * ranges, then the write set's ranges. Returns its size in bytes. */
+struct hk_v6_record {
+   struct agxw_submit_private_v6 header;
+   struct agxw_submit_read_range
+      ranges[AGXW_MAX_READ_RANGES_PER_SUBMIT + AGXW_MAX_PRIMARY_WRITE_RANGES];
+};
+
+static uint32_t
+hk_v6_record(struct hk_v6_record *r, const struct agxw_submit_read_range *reads,
+             uint32_t read_count, const struct agx_primary_write_set *writes)
+{
+   memset(r, 0, sizeof(*r));
+   r->header.base.version = AGXW_AGREE_SUBMIT_VERSION;
+   r->header.base.struct_size = sizeof(r->header);
+   r->header.base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED;
+   r->header.read_range_count = read_count;
+   r->header.primary_write_range_count = writes->count;
+   memcpy(r->ranges, reads, read_count * sizeof(reads[0]));
+   for (uint32_t i = 0; i < writes->count; ++i) {
+      r->ranges[read_count + i].gpu_va = writes->ranges[i].address;
+      r->ranges[read_count + i].length = writes->ranges[i].size;
+   }
+   return (uint32_t)(sizeof(r->header) +
+                     (read_count + writes->count) * sizeof(r->ranges[0]));
 }
 
 int
@@ -399,8 +438,8 @@ main(void)
 
    /* 7. A submit whose read set names the zero page, a main-heap buffer and
     * a USC-window buffer: built and validated as d3dkmt_submit() does
-    * (version 3: the identity says v5 at most, and the standalone winsys
-    * never sends v6), then admitted by the KMD's profile validator. */
+    * (version 3: with a v5 identity the winsys never sends v6), then
+    * admitted by the KMD's profile validator. */
    struct {
       struct agxw_submit_private_v3 header;
       struct agxw_submit_read_range ranges[4];
@@ -463,6 +502,131 @@ main(void)
       CHECK(agxw_profile_submit_private_validate(
                j715, &bad.header.base,
                (uint32_t)(sizeof(bad.header) + sizeof(bad.ranges[0]))) != 0);
+   }
+
+   /* 8. Submit private v6, as the identity offers it since G5. With
+    * submit_private_max_version 6 the winsys turns the primary-write contract
+    * on (agx_d3dkmt_identity_is_unified_v6: generation 13 or later and
+    * version 6 or later), and every submit is a v6 record whose write vector
+    * declares every GPU write the CPU or another device may observe
+    * (agxw_agreement.h, section 2), not only primaries: J715 has none. */
+   {
+      struct agxw_adapter_identity blob6 = blob, id6;
+      struct agx_d3dkmt_policy p6;
+      blob6.submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
+      CHECK(agx_d3dkmt_parse_identity(&blob6, sizeof(blob6), &p6, &id6) ==
+            AGX_D3DKMT_OK);
+      CHECK(id6.gpu_generation >= 13u &&
+            id6.submit_private_max_version >= AGXW_AGREE_SUBMIT_VERSION);
+      /* Still no DIRECT_WB_CLEAN: Mesa keeps InvalidateCache for its
+       * WRITEBACK BOs under v6 as under v3. */
+      CHECK((id6.features & AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN) == 0);
+
+      /* vkcompute's buffers (gpu/vktests/vkcompute.c): hostIn and hostOut
+       * mapped (memory type 1), devIn and devOut device-local and never
+       * mapped, the shader in the USC window; and a shareable resource of the
+       * D3D11 bridge (a DXVK image or buffer). */
+      static const struct {
+         uint32_t flags;
+         bool cpu_mapped;
+         uint64_t va, size;
+      } bos[] = {
+         {0, true, UINT64_C(0x5000000000), UINT64_C(0x10000)},
+         {0, true, UINT64_C(0x5000040000), UINT64_C(0x10000)},
+         {AGX_D3DKMT_BO_NO_CPU_MAP, false, UINT64_C(0x5100000000), UINT64_C(0x10000)},
+         {AGX_D3DKMT_BO_NO_CPU_MAP, false, UINT64_C(0x5100040000), UINT64_C(0x10000)},
+         {AGX_D3DKMT_BO_EXEC | AGX_D3DKMT_BO_READONLY, true,
+          J715_USC_BASE + UINT64_C(0x80000000), UINT64_C(0x10000)},
+         {AGX_D3DKMT_BO_SHAREABLE, false, UINT64_C(0x5200000000), UINT64_C(0x40000)},
+      };
+      const uint32_t nbos = (uint32_t)(sizeof(bos) / sizeof(bos[0]));
+      struct agxw_submit_read_range reads[8];
+      uint32_t nreads = 0;
+      struct agx_primary_write_set writes;
+      static struct hk_v6_record rec;
+      uint32_t size;
+
+      /* The read set under the contract: the shareable BO, plus hostIn's
+       * range the CPU wrote (a tracked CPU write). */
+      for (uint32_t i = 0; i < nbos; ++i) {
+         const bool shared = (bos[i].flags & AGX_D3DKMT_BO_SHAREABLE) != 0;
+         if (agx_d3dkmt_read_set_names_bo(true, bos[i].cpu_mapped, shared))
+            CHECK(agx_d3dkmt_read_range_add_layout(&policy.layout, reads, &nreads,
+                                                   8, bos[i].va, bos[i].size) ==
+                  AGX_D3DKMT_OK);
+      }
+      CHECK(nreads == 1);
+      CHECK(agx_d3dkmt_read_range_add_layout(&policy.layout, reads, &nreads, 8,
+                                             bos[0].va, bos[0].size) ==
+            AGX_D3DKMT_OK && nreads == 2);
+
+      /* A compute outside a transfer scope (vkcompute's dispatch, the D3D
+       * probes' compute): the conservative set, every CPU-visible or shared
+       * writable BO (agx_device_d3dkmt.c), never the private, executable or
+       * read-only ones. */
+      memset(&writes, 0, sizeof(writes));
+      writes.conservative_primaries = true;
+      for (uint32_t i = 0; i < nbos; ++i) {
+         if (agx_d3dkmt_bo_is_conservative_writable(&policy, bos[i].flags,
+                                                    bos[i].cpu_mapped, bos[i].va,
+                                                    bos[i].size))
+            agx_primary_write_add(&writes, bos[i].va, bos[i].size);
+      }
+      CHECK(!writes.incomplete && writes.count == 3 &&
+            writes.ranges[0].address == bos[0].va &&
+            writes.ranges[1].address == bos[1].va &&
+            writes.ranges[2].address == bos[5].va);
+      size = hk_v6_record(&rec, reads, nreads, &writes);
+      CHECK(size == 32u + 5u * 16u);
+      CHECK(agxw_submit_private_validate_layout(&rec.header.base, size,
+                                                &policy.layout) == 0);
+      CHECK(agxw_profile_submit_private_validate(j715, &rec.header.base, size) == 0);
+
+      /* A render into a CPU-mappable LINEAR target (vkcube --linear): the
+       * attachment is declared. */
+      memset(&writes, 0, sizeof(writes));
+      agx_primary_write_add(&writes, UINT64_C(0x5300000000), UINT64_C(0x40000));
+      size = hk_v6_record(&rec, reads, nreads, &writes);
+      CHECK(writes.count == 1 &&
+            agxw_submit_private_validate_layout(&rec.header.base, size,
+                                                &policy.layout) == 0);
+      CHECK(agxw_profile_submit_private_validate(j715, &rec.header.base, size) == 0);
+
+      /* A deferred-clear fill (vkladder's clear-only pass): the whole image,
+       * private or not, at a byte offset Mesa widens to 16 KiB pages. */
+      memset(&writes, 0, sizeof(writes));
+      agx_primary_write_add(&writes, bos[2].va + 0x100u, UINT64_C(0x8000));
+      size = hk_v6_record(&rec, reads, 0, &writes);
+      CHECK(writes.count == 1 && writes.ranges[0].address == bos[2].va &&
+            writes.ranges[0].size == UINT64_C(0xc000));
+      CHECK(agxw_submit_private_validate_layout(&rec.header.base, size,
+                                                &policy.layout) == 0);
+      CHECK(agxw_profile_submit_private_validate(j715, &rec.header.base, size) == 0);
+
+      /* The most a write set holds: 20 ranges. */
+      memset(&writes, 0, sizeof(writes));
+      for (uint32_t i = 0; i < AGX_PRIMARY_WRITE_RANGES; ++i)
+         agx_primary_write_add(&writes, UINT64_C(0x5400000000) + i * UINT64_C(0x80000),
+                               UINT64_C(0x40000));
+      CHECK(!writes.incomplete && writes.count == AGXW_MAX_PRIMARY_WRITE_RANGES);
+      size = hk_v6_record(&rec, reads, nreads, &writes);
+      CHECK(agxw_submit_private_validate_layout(&rec.header.base, size,
+                                                &policy.layout) == 0);
+      CHECK(agxw_profile_submit_private_validate(j715, &rec.header.base, size) == 0);
+      /* A 21st does not fit Mesa's set: the command is never submitted. */
+      agx_primary_write_add(&writes, UINT64_C(0x5500000000), UINT64_C(0x4000));
+      CHECK(writes.incomplete);
+
+      /* Never into either driver range: Mesa's check and profile 23's agree. */
+      for (unsigned i = 0; i < 2; ++i) {
+         memset(&writes, 0, sizeof(writes));
+         agx_primary_write_add(&writes, driver_ranges[i][0], UINT64_C(0x4000));
+         size = hk_v6_record(&rec, reads, nreads, &writes);
+         CHECK(agxw_submit_private_validate_layout(&rec.header.base, size,
+                                                   &policy.layout) != 0);
+         CHECK(agxw_profile_submit_private_validate(j715, &rec.header.base,
+                                                    size) != 0);
+      }
    }
 
    if (failures) {

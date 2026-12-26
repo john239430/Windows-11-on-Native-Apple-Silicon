@@ -1830,14 +1830,29 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     if (Unified && adapter->J813FirstDrawLift)
         adapter->Identity.submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
     /* G5: J715's render-only start offers v6 for offscreen work (D3D11's
-     * runtime-device bridge needs it) without the primary-write contract:
-     * no display here, so a v6 submit declaring a primary write is refused
-     * by the profile, and v1/v3/v5 submits keep working. Every other
-     * profile and start: unchanged (FALSE, the identity's v5 stays). */
-    adapter->G17OffscreenV6 =
-        agxw_profile_offscreen_v6(AgxwHardwareProfile(adapter), Unified) ? TRUE : FALSE;
-    if (adapter->G17OffscreenV6)
-        adapter->Identity.submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
+     * runtime-device bridge needs it) without the primary-write contract.
+     * No display and no primary here: the profile takes every well-formed
+     * v6 record, its write vector included (G5b), and v1/v3/v5 submits keep
+     * working. The driver-key DWORD AgxwJ715OffscreenV6 (read here, on that
+     * start only; absent: AGXW_OFFSCREEN_V6_DEFAULT) at 0 turns the offer
+     * off: the identity keeps v5 and v6 is refused exactly as before G5, so
+     * a session can A/B the two without a rebuild. Every other profile and
+     * start: unchanged (FALSE, the identity as it was). */
+    {
+        ULONG offscreenV6 = AGXW_OFFSCREEN_V6_DEFAULT;
+
+        if (agxw_profile_offscreen_v6(AgxwHardwareProfile(adapter), Unified,
+                                      AGXW_OFFSCREEN_V6_DEFAULT))
+            (VOID)AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
+                                         L"AgxwJ715OffscreenV6", &offscreenV6);
+        adapter->G17OffscreenV6 =
+            agxw_profile_offscreen_v6(AgxwHardwareProfile(adapter), Unified,
+                                      offscreenV6) ? TRUE : FALSE;
+        adapter->Identity.submit_private_max_version =
+            agxw_profile_offscreen_v6_max_version(
+                AgxwHardwareProfile(adapter), Unified, offscreenV6,
+                adapter->Identity.submit_private_max_version);
+    }
     /* The dxgkrnl-facing half: VM/context backends, 42-bit root geometry,
      * allocation transaction pool, DDI journal. Nothing is rolled back. */
     status = AgxwG17RenderInitialize(adapter);

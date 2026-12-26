@@ -4003,11 +4003,14 @@ typedef struct _AGXW_ADAPTER {
      * implemented. No current start path or registry value enables this. */
     BOOLEAN G17PrimaryWriteContract;
     /* J715's render-only start only (agxw_profile_offscreen_v6, set once in
-     * StartDevice): submit private v6 without the primary-write contract,
-     * for offscreen work. The identity reports v6; v6 submits that declare
-     * a primary write are refused by the profile; v1/v3/v5 still pass.
-     * Never set together with G17PrimaryWriteContract. Takes padding before
-     * the next pointer: no offset change. */
+     * StartDevice unless the driver-key DWORD AgxwJ715OffscreenV6 is 0):
+     * submit private v6 without the primary-write contract, for offscreen
+     * work. The identity reports v6; the profile takes every well-formed v6
+     * record, its write vector included (there is no primary on this start,
+     * so the vector is checked for shape and unused, G5b); v1/v3/v5 still
+     * pass. FALSE: the pre-G5 rules (v5 identity, v6 refused). Never set
+     * together with G17PrimaryWriteContract. Takes padding before the next
+     * pointer: no offset change. */
     BOOLEAN G17OffscreenV6;
     PVOID G17PrimaryWriteQuarantine; /* retained through loss until reboot */
     ULONG G17PrimaryWriteQuarantineCount;

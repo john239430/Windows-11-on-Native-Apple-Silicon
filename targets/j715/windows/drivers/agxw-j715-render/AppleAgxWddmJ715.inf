@@ -18,16 +18,22 @@
 ; process only through its first-draw switches in this device's driver key (AgxwFirstDrawAll, or AgxwFirstDrawTest
 ; for aurora-offscreen-test.exe, = 0x4631334A 'J13F'); this package sets none, so until a session sets one every
 ; Direct3D 11 device on this adapter is refused. D3D11 needs submit private v6, which this start offers for
-; offscreen work only (AppleAgxWddm G5: no primary write).
-; G16G user mappings do not snoop the CPU caches: the per-submit direct WriteBack flush is always on for profile 23
-; (core/agxw_profile.c agxw_profile_skip_direct_flush), so this package sets no AgxwDirectFlushPolicy.
+; offscreen work (AppleAgxWddm G5). Since 0.2.715.11 (G5b) it takes every well-formed v6 record, its write vector
+; included: Mesa declares there every write the CPU may read back, and G5's refusal of any write was what failed
+; session 190. AgxwJ715OffscreenV6 (written as 1 below) is read at each start: 0 turns the offer off, and the start
+; reports submit private v5 and refuses v6 as before G5 (Vulkan and D3D12 then send v3, as in session 188; D3D11
+; gets no device). A session can set it beside AgxwRenderArm to compare the two without a rebuild.
+; G16G user mappings do not snoop the CPU caches. agxw_profile_skip_direct_flush never skips for profile 23, but this
+; start's submit path has no per-submit WriteBack clean (AppleAgxWddm failure model C4): ordinary allocations are
+; write-combined, and CPU-cached (WRITEBACK) ones are coherent only through the user-mode driver's
+; D3DKMTInvalidateCache. This package sets no AgxwDirectFlushPolicy.
 ;
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 12/26/2026,0.2.715.7
+DriverVer   = 12/26/2026,0.2.715.11
 CatalogFile = AppleAgxWddmJ715.cat
 PnpLockdown = 1
 
@@ -80,6 +86,8 @@ aurora_d3dkmt_icd.json,,,0
 HKR,, AgxwStartMode, %REG_DWORD%, 0x47313752
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 23
 HKR,, AgxwUmaDedicatedVramMb, %REG_DWORD%, 0
+; Submit private v6 for offscreen work (G5, G5b): 1 the offer, 0 the start as before G5 (v5).
+HKR,, AgxwJ715OffscreenV6, %REG_DWORD%, 1
 ; D3D slots DX9, DX10, DX11, DX12: the placeholder, Triton twice, then the D3D12 driver, by driver-store path.
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
