@@ -150,6 +150,48 @@ enum agx16_recover_step {
    AGX16_RECOVER_STEP_DRAIN = 6,     /* the queues did not drain in their window or the whole budget */
 };
 
+/* Render coverage (G6 of the M4 plan, 2026-12-26): layered targets and pass slot 0's growth. Opt-in through the first
+ * fields, set before prepare; all zero (the default) keeps agx16 as it was: layered renders refused (-82), a TPC or
+ * tilemap past pass slot 0's 1 MiB refused (-83), the PB heap as prepare made it (agx16kmd and aura keep that).
+ *   max_layers         layered renders (cube maps, arrays) up to this many layers, AGX16_MAX_LAYERS at most, in one
+ *                      TA/FS pass as the G16G encoders lay them out (agx16_render_geometry: tilemap and TPC per layer,
+ *                      the layer metadata at the pass heap's +0x200; aurora g16 encode.rs). 0 or 1: one layer.
+ *   grow[span]         4 MiB chunks the TPC, the tilemap and the PB heap may grow by, after retirement only
+ *                      (agx16_session_render_room), at most AGX16_GROW_*_MAX each. prepare fixes them in cap[].
+ *   partial_zs_store   a partial render stores depth and stencil: the FS work's partial-pass ZLS word (+0x938) gets
+ *                      the Z and S store bits whenever the plane is bound (Glass's G15C rule, "matching G17/M5
+ *                      PARTIAL_STORE"; the bits are Mesa's ZLS Control: S store 18, Z store 19). The register list's
+ *                      ZLS word, the render's own, keeps the command's value.
+ * A chunk is never freed or moved: chunks only add to a span, in client-GVA order after the span's prepared object (the
+ * TPC also in the firmware window, inside a range prepare reserved, because TA work +0x760 names it there), and stay
+ * mapped and owned for the session's life, so the most a session can hold is its prepared spans plus cap[] chunks each
+ * (the policy of Glass's FAILURE-MODES-target-rebuild.md: bounded, reused after retirement, never unbounded). A census
+ * that maps agx16's client objects into other VMs appends chunk[0 .. chunks) in that order after the g[] objects. Built
+ * and host-tested (tests/agx16_room_check.c); untested on the Air (session 191). */
+#define AGX16_MAX_LAYERS       2048u        /* D3D11's and Vulkan's array-layer maximum; layer_mode holds layers - 1 */
+#define AGX16_GROW_CHUNK       0x400000ull  /* 4 MiB */
+#define AGX16_GROW_TPC_MAX     3u           /* the TPC's client room: 16 MiB from PASS_BASE + 0x400000 to the tilemap */
+#define AGX16_GROW_TILEMAP_MAX 3u           /* as the TPC: 13 MiB with pass slot 0's 1 MiB */
+#define AGX16_GROW_PB_MAX      14u          /* 64 blocks (J715's heap) + 14 x 32 = 512, aurora's g16 heap */
+#define AGX16_GROW_CHUNKS      (AGX16_GROW_TPC_MAX + AGX16_GROW_TILEMAP_MAX + AGX16_GROW_PB_MAX)
+enum agx16_span { AGX16_SPAN_TPC, AGX16_SPAN_TILEMAP, AGX16_SPAN_PB, AGX16_SPANS };
+struct agx16_room {
+   /* the platform's, before prepare */
+   uint16_t max_layers;
+   uint8_t grow[AGX16_SPANS];
+   bool partial_zs_store;
+   /* agx16's */
+   uint8_t cap[AGX16_SPANS];                 /* grow[] as prepare fixed it (the TPC's firmware range is reserved) */
+   uint32_t chunks;                          /* chunk[] in the order they were added: a census appends them so */
+   uint8_t span[AGX16_GROW_CHUNKS];
+   struct agx16_obj chunk[AGX16_GROW_CHUNKS];
+   uint32_t grown[AGX16_SPANS];              /* chunks per span */
+   bool broken;                              /* a chunk could not be mapped: no growth from then on */
+   /* diagnosis only */
+   uint32_t calls, refused, alloc_failed;
+   uint32_t pb_short;                        /* blocks the last render wanted past the PB's bound: partial renders */
+};
+
 struct agx16_session {
    const struct agx16_platform_ops *ops;
    void *ctx;
@@ -202,6 +244,7 @@ struct agx16_session {
    uint8_t *rscratch; /* 32 KiB of render encoding scratch (heap) */
    uint64_t r_submitted;               /* the render UMA descriptor's submitted count */
    uint64_t r_tilemap_dirty, r_heap_dirty; /* pass slot 0 spans the last render dirtied */
+   struct agx16_room room; /* render coverage (G6): layered targets, growth; opt-in (above) */
    /* the package whose mappings are installed (agx16_session_run_package replays it) */
    uint32_t pkg_backings;
    uint64_t pkg_size[64];
@@ -273,6 +316,29 @@ struct agx16_render_status {
 /* The render command and attachment counts are within what agx16_session_render handles: 0, or
  * -82. */
 int agx16_render_check(const struct agx16_cmd_render *cmd, unsigned n_vertex_att, unsigned n_fragment_att);
+/* The same with layered targets of up to max_layers layers (0 or 1: one layer; at most AGX16_MAX_LAYERS): 0, or -82.
+ * agx16_render_check is this with max_layers 1; a session's own posts use its room.max_layers. */
+int agx16_render_check_layers(const struct agx16_cmd_render *cmd, unsigned n_vertex_att, unsigned n_fragment_att,
+                              unsigned max_layers);
+/* The bytes pass slot 0's TPC, tilemap or PB heap has now: its prepared object and its chunks (G6). */
+uint64_t agx16_span_bytes(const struct agx16_session *s, unsigned span);
+/* The PB blocks a render wants before it starts (Asahi's minimum, which Glass's J313 backend applies too: one 128 KiB
+ * block per 128 tiles of 32 x 32 pixels, rounded up to 8 blocks; layers do not count on one cluster). A scene that
+ * needs more than the heap has is the firmware's to finish in partial renders. */
+uint32_t agx16_render_pb_blocks(const struct agx16_cmd_render *cmd);
+/* G6: make room for the render cmd describes, with no job in flight (after the last one retired), before its post:
+ * the TPC and tilemap grow in 4 MiB chunks to what its geometry uses and the PB heap towards agx16_render_pb_blocks,
+ * each within its cap (room above). Every bound is checked before anything is allocated. A chunk is RAM from alloc,
+ * zeroed, mapped in agx16's own client context and, for the TPC, in the firmware window; a PB that grew is installed
+ * again with the next render (a fresh PB epoch behind an InitBM, as after a recovery). *added (may be NULL) says how
+ * many chunks this call added: a platform that maps agx16's client objects into its own VMs maps those before the post.
+ * Returns 0 (room; the PB may still be short of what the render wanted: room.pb_short, the firmware's partial renders;
+ * a PB chunk that failed, as -120 or -121 below, is no error once the TPC and tilemap fit), -80 (no render objects),
+ * -82 (geometry agx16 does not handle), -83 (a TPC or tilemap past its cap: nothing allocated), -88 (a job in flight:
+ * nothing allocated), -120 (no RAM for a TPC or tilemap chunk: the chunks added before it stay, the render does not fit
+ * yet) or -121 (a chunk could not be mapped: growth stops for good, and a render that needs more does not fit). Nothing
+ * reaches the firmware here. */
+int agx16_session_render_room(struct agx16_session *s, const struct agx16_cmd_render *cmd, unsigned *added);
 int agx16_session_render(struct agx16_session *s, const struct agx16_cmd_render *cmd,
                          const struct agx16_attachment *vertex_att, unsigned n_vertex_att,
                          const struct agx16_attachment *fragment_att, unsigned n_fragment_att,

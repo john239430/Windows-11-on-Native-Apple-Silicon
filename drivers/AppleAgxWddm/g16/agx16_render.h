@@ -45,6 +45,9 @@ extern "C" {
 #define AGX16_FS_SCENE_FIELD 0x54u
 #define AGX16_FS_HEAD_ACTIVE 0x470u
 #define AGX16_FS_TAIL_ACTIVE 0x780u
+#define AGX16_FS_PARTIAL_ZLS 0x938u /* the partial pass's ZLS control (G15C writes its store rule here; G6) */
+#define AGX16_ZLS_S_STORE    (1ull << 18) /* Mesa genxml ZLS Control */
+#define AGX16_ZLS_Z_STORE    (1ull << 19)
 #define AGX16_TS_RECORD      0x4cu
 #define AGX16_FS_SEQ_CAPACITY (AGX16_FS_SEQ_SIZE + 8u * AGX16_TS_RECORD)
 

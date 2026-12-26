@@ -116,6 +116,46 @@ static uint64_t gsize(const struct agx16_session *s, int i)
 /* Objects too large to write back in full at prepare (zeroed by alloc; the GPU fills them). */
 static bool bulk_object(int i) { return i == G_CU_POOL || i == G_RU_POOL || i == G_PB_HEAP; }
 
+/* ---- render coverage (G6): the growable spans of pass slot 0 ------------------------------------ */
+
+static const int span_object[AGX16_SPANS] = {G_PS_TPC, G_PS_TILEMAP, G_PB_HEAP};
+#define PB_CHUNK_BLOCKS ((uint32_t)(AGX16_GROW_CHUNK / AGX16_PB_BLOCK_BYTES)) /* 32 */
+
+/* The chunks a span may grow by, as prepare fixes them: the platform's grow[] within the span's own maximum, and for
+ * the PB within the block lists' 2048 blocks. 0 without render objects. */
+static uint8_t room_cap(const struct agx16_session *s, unsigned span)
+{
+   static const uint8_t hard[AGX16_SPANS] = {AGX16_GROW_TPC_MAX, AGX16_GROW_TILEMAP_MAX, AGX16_GROW_PB_MAX};
+   if (!s->render || span >= AGX16_SPANS)
+      return 0;
+   uint32_t c = s->room.grow[span] < hard[span] ? s->room.grow[span] : hard[span];
+   if (span == AGX16_SPAN_PB) {
+      const uint32_t left = (AGX16_PB_MAX_BLOCKS - pb_blocks(s)) / PB_CHUNK_BLOCKS;
+      c = c < left ? c : left;
+   }
+   return (uint8_t)c;
+}
+
+uint64_t agx16_span_bytes(const struct agx16_session *s, unsigned span)
+{
+   if (span >= AGX16_SPANS)
+      return 0;
+   return s->g[span_object[span]].bytes + (uint64_t)s->room.grown[span] * AGX16_GROW_CHUNK;
+}
+
+/* A TPC chunk's firmware leaves go into L3 tables publish has named already, made by map_host for the TPC itself or
+ * for the tilemap after it: the TPC's growth range, reserved right after the TPC (prepare), is shorter than a 32 MiB
+ * table's reach less a guard page, so every table it touches also maps the TPC's last page or the tilemap's first.
+ * map_host_room never makes a table (it refuses, -121), as no table may appear after publish. */
+_Static_assert(AGX16_GROW_TPC_MAX * AGX16_GROW_CHUNK + AGX16_PAGE < (1ull << 25),
+               "the TPC's firmware growth range shares its L3 tables with the TPC and the tilemap");
+
+/* PB blocks of this session: the heap prepare made and every chunk it grew by. */
+static uint32_t pb_total(const struct agx16_session *s)
+{
+   return pb_blocks(s) + s->room.grown[AGX16_SPAN_PB] * PB_CHUNK_BLOCKS;
+}
+
 /* ---- small helpers ---------------------------------------------------------------------- */
 
 static int fw_send(struct agx16_session *s, uint8_t ep, uint64_t msg)
@@ -265,6 +305,15 @@ int agx16_session_prepare(struct agx16_session *s, const struct agx16_job_blobs 
 {
    struct agx16_layout *lay = &s->lay;
    agx16_layout_build(lay);
+   /* G6: what the spans may grow by, fixed here; no chunk yet (a second prepare starts over) */
+   struct agx16_room *rm = &s->room;
+   rm->chunks = 0;
+   rm->broken = false;
+   agx16_memset(rm->chunk, 0, sizeof(rm->chunk));
+   agx16_memset(rm->span, 0, sizeof(rm->span));
+   agx16_memset(rm->grown, 0, sizeof(rm->grown));
+   for (unsigned sp = 0; sp < AGX16_SPANS; sp++)
+      rm->cap[sp] = room_cap(s, sp);
    for (int i = 0; i < G_COUNT; i++) {
       struct agx16_obj *o = &s->g[i];
       agx16_memset(o, 0, sizeof(*o));
@@ -273,7 +322,9 @@ int agx16_session_prepare(struct agx16_session *s, const struct agx16_job_blobs 
       o->pte = gdesc[i].pte;
       o->client = gdesc[i].client;
       o->lower = gdesc[i].lower;
-      o->va = gdesc[i].pte ? agx16_layout_alloc(lay, gsize(s, i)) : 0;
+      /* the TPC's firmware range takes its growth too (TA work +0x760 names it there): later objects move up */
+      const uint64_t reserve = i == G_PS_TPC ? (uint64_t)rm->cap[AGX16_SPAN_TPC] * AGX16_GROW_CHUNK : 0;
+      o->va = gdesc[i].pte ? agx16_layout_alloc(lay, gsize(s, i) + reserve) : 0;
    }
    /* backing */
    for (int i = 0; i < AGX16_OBJECT_COUNT; i++) {
@@ -1099,15 +1150,153 @@ static void render_status(struct agx16_session *s, struct agx16_render_status *s
    st->phase = o32(s, &s->obj[AGX16_FIRMWARE_DATA], AGX16_FD_PHASE);
 }
 
-int agx16_render_check(const struct agx16_cmd_render *cmd, unsigned n_vertex_att, unsigned n_fragment_att)
+int agx16_render_check_layers(const struct agx16_cmd_render *cmd, unsigned n_vertex_att, unsigned n_fragment_att,
+                              unsigned max_layers)
 {
-   if (!cmd->width_px || !cmd->height_px || !cmd->layers || cmd->layers > 1 ||
+   const unsigned layers = max_layers <= 1 ? 1 : max_layers < AGX16_MAX_LAYERS ? max_layers : AGX16_MAX_LAYERS;
+   if (!cmd->width_px || !cmd->height_px || !cmd->layers || cmd->layers > layers ||
        (cmd->samples != 1 && cmd->samples != 2 && cmd->samples != 4) ||
        (cmd->utile_width_px != 16 && cmd->utile_width_px != 32) ||
        (cmd->utile_height_px != 16 && cmd->utile_height_px != 32) ||
        n_vertex_att > 16 || n_fragment_att > 16)
       return -82;
    return 0;
+}
+
+int agx16_render_check(const struct agx16_cmd_render *cmd, unsigned n_vertex_att, unsigned n_fragment_att)
+{
+   return agx16_render_check_layers(cmd, n_vertex_att, n_fragment_att, 1);
+}
+
+/* ---- render coverage (G6): room for a render ---------------------------------------------------- */
+
+uint32_t agx16_render_pb_blocks(const struct agx16_cmd_render *cmd)
+{
+   const uint64_t tiles = (uint64_t)((cmd->width_px + 31u) / 32u) * ((cmd->height_px + 31u) / 32u);
+   const uint64_t blocks = ((tiles + 127) / 128 + 7) & ~7ull;
+   return blocks ? (uint32_t)blocks : 8;
+}
+
+/* Zero the first `bytes` of a span (its prepared object, then its chunks in GVA order) and write them back. */
+static void zero_span(struct agx16_session *s, unsigned span, uint64_t bytes)
+{
+   const struct agx16_obj *o = &s->g[span_object[span]];
+   uint64_t n = bytes < o->bytes ? bytes : o->bytes;
+   if (n && o->cpu) {
+      agx16_memset(o->cpu, 0, n);
+      s->ops->clean(s->ctx, o->cpu, n);
+   }
+   bytes -= n;
+   for (uint32_t i = 0; i < s->room.chunks && bytes; i++) {
+      const struct agx16_obj *c = &s->room.chunk[i];
+      if (s->room.span[i] != span)
+         continue;
+      n = bytes < c->bytes ? bytes : c->bytes;
+      agx16_memset(c->cpu, 0, n);
+      s->ops->clean(s->ctx, c->cpu, n);
+      bytes -= n;
+   }
+}
+
+/* A chunk's firmware leaves, in L3 tables prepare made (the static assertion above): never a new table after publish,
+ * and every leaf checked unused before any is written, so a refusal leaves the window as it was. */
+static uint8_t *l3_find(struct agx16_session *s, uint64_t va)
+{
+   const uint16_t index = (uint16_t)((va >> 25) & 2047);
+   for (int i = 0; i < s->l3_count; i++)
+      if (s->l3[i].index == index)
+         return s->l3[i].cpu;
+   return 0;
+}
+
+static int map_host_room(struct agx16_session *s, uint64_t va, uint64_t pa, uint64_t bytes, uint64_t pte)
+{
+   for (uint64_t off = 0; off < bytes; off += PAGE) {
+      const uint8_t *t = l3_find(s, va + off);
+      const uint64_t i2 = ((va + off) >> 14) & 2047;
+      if (!t || agx16_get32(t, i2 * 8) || agx16_get32(t, i2 * 8 + 4))
+         return -1;
+   }
+   for (uint64_t off = 0; off < bytes; off += PAGE) {
+      uint8_t *t = l3_find(s, va + off);
+      agx16_put64(t, (((va + off) >> 14) & 2047) * 8, ((pa + off) & AGX16_PA_MASK) | pte);
+      if (off + PAGE >= bytes || (((va + off + PAGE) >> 25) & 2047) != (((va + off) >> 25) & 2047))
+         s->ops->clean(s->ctx, t, PAGE);
+   }
+   return 0;
+}
+
+/* One 4 MiB chunk at the span's end: RAM, the firmware window (the TPC only), agx16's own client context. */
+static int room_chunk(struct agx16_session *s, unsigned span)
+{
+   struct agx16_room *rm = &s->room;
+   const struct agx16_obj *o = &s->g[span_object[span]];
+   struct agx16_obj *c = &rm->chunk[rm->chunks];
+   const uint64_t off = o->bytes + (uint64_t)rm->grown[span] * AGX16_GROW_CHUNK;
+   agx16_memset(c, 0, sizeof(*c));
+   if (rm->chunks >= AGX16_GROW_CHUNKS || alloc_obj(s, c, AGX16_GROW_CHUNK)) {
+      agx16_memset(c, 0, sizeof(*c));
+      rm->alloc_failed++;
+      return fail(s, "agx16: no RAM for a 4 MiB render chunk", -120);
+   }
+   c->client = o->client + off;
+   if (span == AGX16_SPAN_TPC) {
+      c->va = o->va + off;
+      c->pte = o->pte;
+   }
+   if ((c->va && map_host_room(s, c->va, c->pa, c->bytes, c->pte)) ||
+       agx16_session_map(s, c->client, c->pa, c->bytes)) {
+      rm->broken = true; /* the chunk stays where it is, counted nowhere: nothing names it */
+      return fail(s, "agx16: a render chunk could not be mapped", -121);
+   }
+   rm->span[rm->chunks++] = (uint8_t)span;
+   rm->grown[span]++;
+   return 0;
+}
+
+int agx16_session_render_room(struct agx16_session *s, const struct agx16_cmd_render *cmd, unsigned *added)
+{
+   struct agx16_room *rm = &s->room;
+   unsigned n = 0;
+   int rc = 0;
+   if (added)
+      *added = 0;
+   if (!s->render || !s->g[G_PS_TA_WORK].cpu)
+      return fail(s, "agx16: session prepared without render objects", -80);
+   if (s->job.kind)
+      return fail(s, "agx16: a job is already in flight", -88);
+   if (agx16_render_check_layers(cmd, 0, 0, rm->max_layers))
+      return fail(s, "agx16: render geometry outside what agx16 handles", -82);
+   rm->calls++;
+   struct agx16_geometry geo;
+   agx16_render_geometry(&geo, cmd, s->g[G_PS_HEAP].client, 1, 16);
+   const uint64_t want[AGX16_SPANS] = {geo.tpc_bytes, geo.tilemap_bytes,
+                                       (uint64_t)agx16_render_pb_blocks(cmd) * AGX16_PB_BLOCK_BYTES};
+   /* every bound first: a TPC or tilemap past its cap refuses the render before anything is allocated */
+   for (unsigned sp = AGX16_SPAN_TPC; sp <= AGX16_SPAN_TILEMAP; sp++)
+      if (want[sp] > s->g[span_object[sp]].bytes + (uint64_t)rm->cap[sp] * AGX16_GROW_CHUNK) {
+         rm->refused++;
+         return fail(s, "agx16: render geometry needs more TPC or tilemap than pass slot 0 may grow to", -83);
+      }
+   for (unsigned sp = 0; sp < AGX16_SPANS && !rc; sp++)
+      while (agx16_span_bytes(s, sp) < want[sp] && rm->grown[sp] < rm->cap[sp]) {
+         rc = rm->broken ? fail(s, "agx16: render growth stopped after a mapping failure", -121) : room_chunk(s, sp);
+         if (rc)
+            break;
+         n++;
+         if (sp == AGX16_SPAN_PB)
+            s->r_fresh = true; /* the PB manager and lists name the new blocks from the next InitBM on */
+      }
+   /* the PB is the render's to start with, not to fit: a heap short of what it wants is the firmware's partial
+    * renders, so a PB chunk that failed refuses nothing once the TPC and the tilemap fit */
+   if (rc && agx16_span_bytes(s, AGX16_SPAN_TPC) >= want[AGX16_SPAN_TPC] &&
+       agx16_span_bytes(s, AGX16_SPAN_TILEMAP) >= want[AGX16_SPAN_TILEMAP])
+      rc = 0;
+   const uint64_t pb = agx16_span_bytes(s, AGX16_SPAN_PB);
+   rm->pb_short = want[AGX16_SPAN_PB] > pb ? (uint32_t)((want[AGX16_SPAN_PB] - pb) / AGX16_PB_BLOCK_BYTES) : 0;
+   if (added)
+      *added = n;
+   return rc;
 }
 
 int agx16_session_render(struct agx16_session *s, const struct agx16_cmd_render *cmd,
@@ -1144,14 +1333,14 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
     * and keeps the pair's ordinals: its FS queue is not new and its settle is not the first's. */
    const bool first = s->r_draws == 0;
    const bool fresh = first || s->r_fresh;
-   if (agx16_render_check(cmd, n_vertex_att, n_fragment_att))
+   if (agx16_render_check_layers(cmd, n_vertex_att, n_fragment_att, s->room.max_layers))
       return fail(s, "agx16: render geometry outside what agx16 handles", -82);
 
    /* aurora prefix_render, member 0, render pair 0, no prior render, fresh PB epoch */
    const uint32_t pair_draw = s->r_draws + 1, draw = pair_draw;
    const uint32_t target = agx16_stamp(pair_draw), k = 0;
    const uint32_t ctx = ctx_in ? ctx_in : AGX16_CLIENT_CTX;
-   const uint32_t heap_blocks = pb_blocks(s);
+   const uint32_t heap_blocks = pb_total(s); /* the prepared heap and every chunk it grew by (G6) */
    const uint64_t heap = g[G_PB_HEAP].client;
 
    if (fresh) {
@@ -1183,10 +1372,8 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
    wbytes(s, &g[G_PB_CACHED], k * AGX16_PB_MANAGER_STRIDE, m, sizeof(m));
    } else {
       /* clean same-VM reuse: zero the tilemap span and heap header the last render dirtied */
-      if (s->r_tilemap_dirty) {
-         agx16_memset(g[G_PS_TILEMAP].cpu, 0, s->r_tilemap_dirty);
-         s->ops->clean(s->ctx, g[G_PS_TILEMAP].cpu, s->r_tilemap_dirty);
-      }
+      if (s->r_tilemap_dirty)
+         zero_span(s, AGX16_SPAN_TILEMAP, s->r_tilemap_dirty); /* into its chunks too (G6) */
       if (s->r_heap_dirty) {
          agx16_memset(g[G_PS_HEAP].cpu, 0, s->r_heap_dirty);
          s->ops->clean(s->ctx, g[G_PS_HEAP].cpu, s->r_heap_dirty);
@@ -1241,7 +1428,8 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
    };
    struct agx16_geometry geo;
    agx16_render_geometry(&geo, cmd, p.heap_gva, 1, 16);
-   if (geo.tpc_bytes > g[G_PS_TPC].size || geo.tilemap_bytes > g[G_PS_TILEMAP].size)
+   if (geo.tpc_bytes > agx16_span_bytes(s, AGX16_SPAN_TPC) ||
+       geo.tilemap_bytes > agx16_span_bytes(s, AGX16_SPAN_TILEMAP))
       return fail(s, "agx16: render geometry needs more TPC or tilemap than pass slot 0 has", -83);
 
    /* encode (full work: first use of the pass slot), in heap scratch (no large statics: aura's
@@ -1256,6 +1444,9 @@ int agx16_session_render_post(struct agx16_session *s, const struct agx16_cmd_re
    const uint64_t no_ts[4] = {0, 0, 0, 0};
    agx16_encode_ta(&r, &p, cmd, no_ts, ctx, target, &geo, ta, tq);
    agx16_encode_fs(&r, &p, cmd, no_ts, ctx, usc_base, target, &geo, fs, fq, AGX16_FS_SEQ_SIZE);
+   if (s->room.partial_zs_store) /* G6: a partial render keeps the depth and stencil it has drawn so far */
+      agx16_put64(fs, AGX16_FS_PARTIAL_ZLS, cmd->zls_ctrl | (cmd->depth.base ? AGX16_ZLS_Z_STORE : 0) |
+                                               (cmd->stencil.base ? AGX16_ZLS_S_STORE : 0));
    agx16_render_attachments(tq, 0, AGX16_TA_FINALIZE, vertex_att, n_vertex_att);
    agx16_render_attachments(fq, 1, AGX16_FS_FINALIZE, fragment_att, n_fragment_att);
    if (fresh) {
@@ -1572,11 +1763,9 @@ static void clear_unfinished_tpc(struct agx16_session *s)
    if (o32(s, &g[G_TA_FW_STAMP], 0) == s->job.target)
       return;
    r->ta_unfinished = 1;
-   const uint64_t n = s->job.tpc_dirty < g[G_PS_TPC].size ? s->job.tpc_dirty : g[G_PS_TPC].size;
-   if (n) {
-      agx16_memset(g[G_PS_TPC].cpu, 0, n);
-      s->ops->clean(s->ctx, g[G_PS_TPC].cpu, n);
-   }
+   const uint64_t span = agx16_span_bytes(s, AGX16_SPAN_TPC); /* the TPC's chunks too (G6) */
+   const uint64_t n = s->job.tpc_dirty < span ? s->job.tpc_dirty : span;
+   zero_span(s, AGX16_SPAN_TPC, n);
    r->tpc_cleared = (uint32_t)n;
 }
 
@@ -1782,6 +1971,8 @@ void agx16_session_recover_resync(struct agx16_session *s)
                                G_PS_ITS, G_PS_UTS};
    for (unsigned i = 0; i < sizeof(units) / sizeof(units[0]); i++)
       scrub(s, units[i]);
+   for (unsigned sp = AGX16_SPAN_TPC; sp <= AGX16_SPAN_TILEMAP; sp++) /* and their chunks (G6) */
+      zero_span(s, sp, agx16_span_bytes(s, sp));
    s->r_tilemap_dirty = 0;
    s->r_heap_dirty = 0;
    /* the next compute and render install their units again; a new binding epoch (Glass's G15C bump) */
